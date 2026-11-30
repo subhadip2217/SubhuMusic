@@ -8,7 +8,6 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -541,15 +540,10 @@ fun QueueListItem(
                         modifier = Modifier
                             .size(32.dp)
                             .padding(4.dp)
-                            .pointerInput(dragDropState) {
-                                if (dragDropState == null || index < 0) return@pointerInput
-                                detectDragGestures(
-                                    onDragStart = { offset ->
-                                        val item = dragDropState.lazyListState.layoutInfo.visibleItemsInfo.find { it.index == index }
-                                        if (item != null) {
-                                            dragDropState.onDragStart(Offset(offset.x, offset.y + item.offset))
-                                        }
-                                    },
+                            .pointerInput(dragDropState, song.id) {
+                                if (dragDropState == null) return@pointerInput
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = { dragDropState.onDragStart(song.id) },
                                     onDragEnd = { dragDropState.onDragInterrupted() },
                                     onDragCancel = { dragDropState.onDragInterrupted() },
                                     onDrag = { change, dragAmount ->
@@ -625,15 +619,24 @@ class DragDropState(
                 }
         }
 
+    fun onDragStart(itemKey: Any) {
+        lazyListState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.key == itemKey }
+            ?.let(::startDragging)
+    }
+
     fun onDragStart(offset: Offset) {
-        stopAutoScroll()
-        lastTargetIndex = null
         lazyListState.layoutInfo.visibleItemsInfo
             .firstOrNull { item -> offset.y.toInt() in item.offset..(item.offset + item.size) }
-            ?.also {
-                initiallyDraggedElement = it
-                currentIndexOfDraggedItem = it.index
-            }
+            ?.let(::startDragging)
+    }
+
+    private fun startDragging(item: LazyListItemInfo) {
+        stopAutoScroll()
+        lastTargetIndex = null
+        draggedDistance = 0f
+        initiallyDraggedElement = item
+        currentIndexOfDraggedItem = item.index
     }
 
     fun onDragInterrupted() {
