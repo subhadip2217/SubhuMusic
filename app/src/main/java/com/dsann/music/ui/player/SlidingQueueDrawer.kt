@@ -241,7 +241,7 @@ fun SlidingQueueDrawer(
                 ) {
                     itemsIndexed(
                         items = songList,
-                        key = { index, song -> "${song.id}_$index" },
+                        key = { _, song -> song.id },
                         contentType = { _, _ -> "queue-song" }
                     ) { index, song ->
                         val isPlaying = (index == currentSongIndex)
