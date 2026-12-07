@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".FeatureScreenshotActivity"
+            android:exported="true"
+            android:label="SubhuMusic Screenshot Preview"
+            android:theme="@style/Theme.SpatialFlow" />
+    </application>
+</manifest>
