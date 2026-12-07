@@ -100,6 +100,7 @@ import com.dsann.music.ui.PlayerBottomSheetCompose
 import com.dsann.music.ui.SettingsScreenContent
 import com.dsann.music.ui.SettingsViewModel
 import com.dsann.music.ui.player.TopAudioVisualizerPill
+import com.dsann.music.ui.player.SongRecognitionDialog
 import androidx.compose.ui.graphics.Color
 import com.dsann.music.ui.TagEditorScreenEntryPoint
 import com.dsann.music.ui.explore.ExploreScreen
@@ -231,6 +232,7 @@ class MainActivity : AppCompatActivity() {
                 val currentNavController = rememberNavController()
                 val rootTabRoutes = remember { setOf("explore", "library", "local_music", "settings") }
                 var topVisualizerSearchActive by remember { mutableStateOf(false) }
+                var showSongRecognitionDialog by remember { mutableStateOf(false) }
                 val rootTabStateHolder = rememberSaveableStateHolder()
                 var lastRootTab by remember { mutableStateOf("explore") }
                 LaunchedEffect(currentNavController) {
@@ -421,7 +423,8 @@ class MainActivity : AppCompatActivity() {
                                                     restoreState = true
                                                 }
                                             },
-                                            onSearchVisibilityChanged = { topVisualizerSearchActive = it }
+                                            onSearchVisibilityChanged = { topVisualizerSearchActive = it },
+                                            onOpenSongRecognizer = { showSongRecognitionDialog = true }
                                         )
                                         "library" -> LibraryScreen(
                                             viewModel = playerViewModel,
@@ -675,6 +678,13 @@ class MainActivity : AppCompatActivity() {
                         )
                         AudioFormatChoiceDialogHost()
 
+                        if (showSongRecognitionDialog) {
+                            SongRecognitionDialog(
+                                onDismiss = { showSongRecognitionDialog = false },
+                                onPlaySong = { playerViewModel.playSong(it) }
+                            )
+                        }
+
                         AnimatedVisibility(
                             visible = topVisualizerEnabled && currentSong != null &&
                                 (!topVisualizerHideOnSearch || !topVisualizerSearchActive),
@@ -698,7 +708,8 @@ class MainActivity : AppCompatActivity() {
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
-                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null
+                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null,
+                                    onPlayRecognizedSong = { playerViewModel.playSong(it) }
                                 )
                             }
                         }
