@@ -698,7 +698,8 @@ class MainActivity : AppCompatActivity() {
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
-                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null
+                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null,
+                                    onPlayRecognizedSong = { playerViewModel.playSong(it) }
                                 )
                             }
                         }
