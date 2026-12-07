@@ -158,7 +158,8 @@ fun ExploreScreen(
     viewModel: ExploreViewModel,
     playerSharedViewModel: PlayerSharedViewModel,
     onNavigateToLibrary: () -> Unit = {},
-    onSearchVisibilityChanged: (Boolean) -> Unit = {}
+    onSearchVisibilityChanged: (Boolean) -> Unit = {},
+    onOpenSongRecognizer: () -> Unit = {}
 ) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -752,6 +753,24 @@ fun ExploreScreen(
                                             isLandscape = isLandscape,
                                             onClearSearch = onSearchHeaderClearSearch
                                         )
+
+                                        if (!isSearchActive && searchQuery.isBlank()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 20.dp),
+                                                horizontalArrangement = Arrangement.End
+                                            ) {
+                                                OutlinedButton(onClick = onOpenSongRecognizer) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.MusicNote,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text("Identify a song")
+                                                }
+                                            }
+                                        }
 
                                         Box(modifier = Modifier.weight(1f)) {
                                             when {
