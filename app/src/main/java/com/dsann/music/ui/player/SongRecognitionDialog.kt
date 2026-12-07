@@ -32,6 +32,8 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.dsann.music.data.features.RecognizedSong
 import com.dsann.music.data.features.SongRecognitionService
+import com.dsann.music.data.innertube.SearchItem
+import com.dsann.music.data.innertube.YouTubeMusic
 import com.dsann.music.model.SongItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -46,18 +48,43 @@ internal fun SongRecognitionDialog(
     var isBusy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Play music nearby, then start recognition.") }
     var result by remember { mutableStateOf<RecognizedSong?>(null) }
+    var resolvedSong by remember { mutableStateOf<SongItem?>(null) }
 
     val startRecognition: () -> Unit = {
         if (!isBusy) {
             isBusy = true
             result = null
+            resolvedSong = null
             status = "Starting microphone…"
             scope.launch {
                 try {
-                    result = SongRecognitionService.recognize(context) { stage ->
+                    val match = SongRecognitionService.recognize(context) { stage ->
                         status = stage
                     }
-                    status = "Song identified."
+                    result = match
+                    resolvedSong = match.youtubeVideoId?.takeIf { it.isNotBlank() }?.let { videoId ->
+                        SongItem.createOnlineSong(
+                            videoId, match.title, match.artist, "", 0L,
+                            match.coverArtUrl, null, match.album
+                        )
+                    }
+                    if (resolvedSong == null) {
+                        status = "Searching the SubhuMusic catalogue…"
+                        val query = "${match.title} ${match.artist}".trim()
+                        val candidates = YouTubeMusic.search(query).getOrNull()?.items.orEmpty()
+                        val firstSong = candidates.filterIsInstance<SearchItem.Song>().firstOrNull()
+                        resolvedSong = firstSong?.song?.let { song ->
+                            SongItem.createOnlineSong(
+                                song.videoId, song.title, song.artist, "", song.durationMs,
+                                song.thumbnailUrl, song.artistId, song.albumName
+                            )
+                        }
+                    }
+                    status = if (resolvedSong != null) {
+                        "Song identified and matched in SubhuMusic."
+                    } else {
+                        "Song identified, but no playable catalogue match was found."
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -77,7 +104,7 @@ internal fun SongRecognitionDialog(
     }
 
     val matchedSong = result
-    val playableVideoId = matchedSong?.youtubeVideoId?.takeIf { it.isNotBlank() }
+    val playableSong = resolvedSong
 
     AlertDialog(
         onDismissRequest = { if (!isBusy) onDismiss() },
@@ -128,20 +155,10 @@ internal fun SongRecognitionDialog(
                             }
                         }
                     }
-                    if (playableVideoId != null) {
+                    if (playableSong != null) {
                         Button(
                             onClick = {
-                                val song = SongItem.createOnlineSong(
-                                    playableVideoId,
-                                    matchedSong.title,
-                                    matchedSong.artist,
-                                    "",
-                                    0L,
-                                    matchedSong.coverArtUrl,
-                                    null,
-                                    matchedSong.album
-                                )
-                                onPlaySong(song)
+                                onPlaySong(playableSong)
                                 onDismiss()
                             },
                             modifier = Modifier.fillMaxWidth()
