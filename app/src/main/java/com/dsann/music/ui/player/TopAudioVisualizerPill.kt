@@ -162,7 +162,8 @@ fun TopAudioVisualizerPill(
                 shadowElevation = 20.dp
             ) {
                 Column(
-                    modifier = Modifier.fillMaxSize().padding(if (fullScreen) 28.dp else 22.dp),
+                    modifier = (if (fullScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+                        .padding(if (fullScreen) 28.dp else 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(
