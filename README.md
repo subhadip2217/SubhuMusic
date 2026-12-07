@@ -68,6 +68,13 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
   <tr>
     <td align="center" colspan="2"><img src="AppScreenShot/13.png" alt="SubhuMusic screenshot 13" width="260"/><br/><sub>13</sub></td>
   </tr>
+  <tr>
+    <td align="center" width="50%"><img src="AppScreenShot/14-song-recognizer.png" alt="SubhuMusic song recognizer" width="260"/><br/><sub>Song Recognizer</sub></td>
+    <td align="center" width="50%"><img src="AppScreenShot/15-ai-lyrics-translation.png" alt="SubhuMusic AI lyrics translation" width="260"/><br/><sub>AI Lyrics Translation</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="AppScreenShot/16-fullscreen-visualizer.png" alt="SubhuMusic full-screen audio visualizer" width="260"/><br/><sub>Full-Screen Audio Visualizer</sub></td>
+  </tr>
 </table>
 
 </div>
