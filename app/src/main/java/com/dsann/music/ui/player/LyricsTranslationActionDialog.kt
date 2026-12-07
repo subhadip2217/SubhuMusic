@@ -42,6 +42,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun LyricsTranslationActionDialog(
     source: String,
+    onTranslated: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -92,6 +93,7 @@ internal fun LyricsTranslationActionDialog(
                 )
                 settings = activeSettings
                 translatedText = translated
+                onTranslated(translated)
                 statusMessage = "Translation complete."
                 apiKey = ""
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
