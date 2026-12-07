@@ -159,6 +159,15 @@ internal fun FullScreenLyricsOverlay(
     val compactLandscapeLyrics = LocalConfiguration.current.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
     var showProvidersSheet by remember { mutableStateOf(false) }
+    var showTranslationDialog by remember { mutableStateOf(false) }
+    val translationSource = remember(syncedLyrics, plainLyrics) {
+        when {
+            !syncedLyrics.isNullOrEmpty() -> syncedLyrics.joinToString("\n") { line ->
+                line.content.ifBlank { line.words.joinToString("") { word -> word.text } }
+            }
+            else -> plainLyrics.orEmpty()
+        }
+    }
     var syncOffsetMs by remember(currentSong?.id) { mutableStateOf(0L) }
     var showSyncControls by remember { mutableStateOf(false) }
     var syncControlActivity by remember { mutableStateOf(0) }
@@ -304,16 +313,31 @@ internal fun FullScreenLyricsOverlay(
                     )
                 }
 
-                IconButton(
-                    onClick = { showProvidersSheet = true },
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Change Lyrics Provider",
-                        tint = contentColor.copy(alpha = 0.8f),
-                        modifier = Modifier.size(24.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { showTranslationDialog = true },
+                        enabled = translationSource.isNotBlank(),
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) {
+                        Text(
+                            text = "A文",
+                            color = if (translationSource.isNotBlank()) contentColor.copy(alpha = 0.82f)
+                                else contentColor.copy(alpha = 0.25f),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                    IconButton(
+                        onClick = { showProvidersSheet = true },
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Change Lyrics Provider",
+                            tint = contentColor.copy(alpha = 0.8f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
 
@@ -391,7 +415,14 @@ internal fun FullScreenLyricsOverlay(
 
             // Do not tie the source selector to contentReady: provider switching temporarily
             // clears the visible lyrics while a new source is loading.
-            if (showProvidersSheet) {
+            if (showTranslationDialog && translationSource.isNotBlank()) {
+        LyricsTranslationActionDialog(
+            source = translationSource,
+            onDismiss = { showTranslationDialog = false }
+        )
+    }
+
+    if (showProvidersSheet) {
                 val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                 ModalBottomSheet(
                     onDismissRequest = { showProvidersSheet = false },
