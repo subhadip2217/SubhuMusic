@@ -69,10 +69,12 @@ fun TopAudioVisualizerPill(
     animationSpeed: Float = 1f,
     backgroundTint: Color? = null,
     modifier: Modifier = Modifier,
-    onPlayRecognizedSong: (SongItem) -> Unit = {}
+    onPlayRecognizedSong: (SongItem) -> Unit = {},
+    initiallyExpanded: Boolean = false,
+    initiallyFullScreen: Boolean = false
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    var fullScreen by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(initiallyExpanded) }
+    var fullScreen by remember { mutableStateOf(initiallyFullScreen) }
     var showSongRecognition by remember { mutableStateOf(false) }
     val accent = MaterialTheme.colorScheme.primary
     val safeScale = sizeScale.coerceIn(0.75f, 1.35f)
