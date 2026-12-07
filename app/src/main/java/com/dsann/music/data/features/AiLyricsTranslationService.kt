@@ -416,8 +416,8 @@ object AiLyricsTranslationService {
         } catch (_: Exception) {
             throw IllegalArgumentException("The API endpoint URL is invalid.")
         }
-        require(parsed.protocol == "https" || parsed.protocol == "http") {
-            "The API endpoint must use HTTP or HTTPS."
+        require(parsed.protocol == "https") {
+            "Custom translation endpoints must use HTTPS so your API key is protected in transit."
         }
         return value
     }
