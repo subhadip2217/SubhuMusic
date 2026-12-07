@@ -99,11 +99,11 @@ Song recognition and AI translation are optional features. Microphone permission
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.19
+### Latest release — v1.8.28
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.19** |
+| Version | **1.8.28** |
 | Package | `com.dsann.music` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |
