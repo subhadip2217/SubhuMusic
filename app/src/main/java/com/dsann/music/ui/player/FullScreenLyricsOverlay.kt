@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.dsann.music.R
 import com.dsann.music.data.lyrics.LyricLine
 import com.dsann.music.data.lyrics.LyricsResult
+import com.dsann.music.data.features.AiLyricsTranslationSession
 import com.dsann.music.model.SongItem
 import kotlin.math.hypot
 import kotlin.math.max
@@ -168,6 +169,15 @@ internal fun FullScreenLyricsOverlay(
             else -> plainLyrics.orEmpty()
         }
     }
+    var translatedLyricsText by remember(currentSong?.id) { mutableStateOf<String?>(null) }
+    var showTranslatedLyrics by remember(currentSong?.id) { mutableStateOf(false) }
+    val translatedSyncedLyrics = remember(syncedLyrics, translatedLyricsText) {
+        translatedLyricsText?.let { translated ->
+            AiLyricsTranslationSession.mapToSyncedLines(syncedLyrics, translated)
+        }
+    }
+    val displaySyncedLyrics = if (showTranslatedLyrics) translatedSyncedLyrics ?: syncedLyrics else syncedLyrics
+    val displayPlainLyrics = if (showTranslatedLyrics) translatedLyricsText ?: plainLyrics else plainLyrics
     var syncOffsetMs by remember(currentSong?.id) { mutableStateOf(0L) }
     var showSyncControls by remember { mutableStateOf(false) }
     var syncControlActivity by remember { mutableStateOf(0) }
@@ -315,16 +325,22 @@ internal fun FullScreenLyricsOverlay(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
-                        onClick = { showTranslationDialog = true },
+                        onClick = {
+                            if (translatedLyricsText != null) {
+                                showTranslatedLyrics = !showTranslatedLyrics
+                            } else {
+                                showTranslationDialog = true
+                            }
+                        },
                         enabled = translationSource.isNotBlank(),
                         interactionSource = remember { MutableInteractionSource() }
                     ) {
                         Text(
-                            text = "A文",
+                            text = if (showTranslatedLyrics) "ORIG" else "A文",
                             color = if (translationSource.isNotBlank()) contentColor.copy(alpha = 0.82f)
                                 else contentColor.copy(alpha = 0.25f),
                             fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
+                            fontSize = 11.sp
                         )
                     }
                     IconButton(
@@ -356,10 +372,10 @@ internal fun FullScreenLyricsOverlay(
 
                     !contentReady -> Unit
 
-                    !syncedLyrics.isNullOrEmpty() -> {
+                    !displaySyncedLyrics.isNullOrEmpty() -> {
                         SyncedLyricsCompose(
                             onSeekTo = onSeekTo,
-                            lyrics = syncedLyrics,
+                            lyrics = displaySyncedLyrics,
                             currentPositionProvider = effectivePositionProvider,
                             isPlaying = isPlaying,
                             contentColor = contentColor,
@@ -371,7 +387,7 @@ internal fun FullScreenLyricsOverlay(
                         )
                     }
 
-                    !plainLyrics.isNullOrBlank() -> {
+                    !displayPlainLyrics.isNullOrBlank() -> {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -379,7 +395,7 @@ internal fun FullScreenLyricsOverlay(
                                 .padding(horizontal = 16.dp, vertical = 28.dp)
                         ) {
                             Text(
-                                text = plainLyrics,
+                                text = displayPlainLyrics.orEmpty(),
                                 style = MaterialTheme.typography.titleLarge.copy(
                                     fontSize = MaterialTheme.typography.titleLarge.fontSize *
                                         if (compactLandscapeLyrics) 0.78f else 1f,
@@ -418,6 +434,10 @@ internal fun FullScreenLyricsOverlay(
             if (showTranslationDialog && translationSource.isNotBlank()) {
         LyricsTranslationActionDialog(
             source = translationSource,
+            onTranslated = { translated ->
+                translatedLyricsText = translated
+                showTranslatedLyrics = true
+            },
             onDismiss = { showTranslationDialog = false }
         )
     }
