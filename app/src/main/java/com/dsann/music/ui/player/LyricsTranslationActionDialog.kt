@@ -164,7 +164,7 @@ internal fun LyricsTranslationActionDialog(
                     OutlinedTextField(
                         value = settings.customEndpoint,
                         onValueChange = { settings = settings.copy(customEndpoint = it) },
-                        label = { Text("API endpoint") },
+                        label = { Text("API endpoint (HTTPS)") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
