@@ -1143,7 +1143,7 @@ fun FullPlayer(
                             style = playerButtonStyle,
                             icon = Icons.Default.NightsStay,
                             label = "Sleep timer",
-                            isSelected = sleepTimerEndTime != null,
+                            isSelected = sleepTimerEndTime > 0L,
                             onClick = { showSleepTimerDialog = true },
                             contentColor = contentColor,
                             accentColor = dynamicAccentColor,
