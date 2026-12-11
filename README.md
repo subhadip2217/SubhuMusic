@@ -83,11 +83,6 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
 - **Background playback** — keep listening while using other apps.
 - **Library organisation** — edit audio tags and manage downloaded music.
 - **Automatic updates** — check and install releases published on GitHub.
-- **Song recognition** — identify nearby music from a short microphone sample and open playable matches in SubhuMusic.
-- **AI lyrics translation** — translate or transliterate lyrics using configurable providers, models, and target languages; API keys are encrypted with Android Keystore.
-- **Full-screen audio visualizer** — expand the existing live spectrum visualizer into an immersive full-screen view without replacing its current settings.
-
-Song recognition and AI translation are optional features. Microphone permission is requested only when song recognition is started. Song recognition submits an audio fingerprint rather than the raw microphone sample. Translation sends the selected lyric text to the provider configured by the user; provider API keys are stored encrypted on-device.
 
 *Availability of online content, lyrics, and downloads can depend on the source, region, network, and the rights applicable to that content.*
 
@@ -99,11 +94,11 @@ Song recognition and AI translation are optional features. Microphone permission
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.28
+### Latest release — v1.8.29
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.28** |
+| Version | **1.8.29** |
 | Package | `com.dsann.music` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |

@@ -74,7 +74,6 @@ import androidx.compose.ui.unit.sp
 import com.dsann.music.R
 import com.dsann.music.data.lyrics.LyricLine
 import com.dsann.music.data.lyrics.LyricsResult
-import com.dsann.music.data.features.AiLyricsTranslationSession
 import com.dsann.music.model.SongItem
 import kotlin.math.hypot
 import kotlin.math.max
@@ -160,24 +159,6 @@ internal fun FullScreenLyricsOverlay(
     val compactLandscapeLyrics = LocalConfiguration.current.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
     var showProvidersSheet by remember { mutableStateOf(false) }
-    var showTranslationDialog by remember { mutableStateOf(false) }
-    val translationSource = remember(syncedLyrics, plainLyrics) {
-        when {
-            !syncedLyrics.isNullOrEmpty() -> syncedLyrics.joinToString("\n") { line ->
-                line.content.ifBlank { line.words.joinToString("") { word -> word.text } }
-            }
-            else -> plainLyrics.orEmpty()
-        }
-    }
-    var translatedLyricsText by remember(currentSong?.id) { mutableStateOf<String?>(null) }
-    var showTranslatedLyrics by remember(currentSong?.id) { mutableStateOf(false) }
-    val translatedSyncedLyrics = remember(syncedLyrics, translatedLyricsText) {
-        translatedLyricsText?.let { translated ->
-            AiLyricsTranslationSession.mapToSyncedLines(syncedLyrics, translated)
-        }
-    }
-    val displaySyncedLyrics = if (showTranslatedLyrics) translatedSyncedLyrics ?: syncedLyrics else syncedLyrics
-    val displayPlainLyrics = if (showTranslatedLyrics) translatedLyricsText ?: plainLyrics else plainLyrics
     var syncOffsetMs by remember(currentSong?.id) { mutableStateOf(0L) }
     var showSyncControls by remember { mutableStateOf(false) }
     var syncControlActivity by remember { mutableStateOf(0) }
@@ -323,37 +304,16 @@ internal fun FullScreenLyricsOverlay(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = {
-                            if (translatedLyricsText != null) {
-                                showTranslatedLyrics = !showTranslatedLyrics
-                            } else {
-                                showTranslationDialog = true
-                            }
-                        },
-                        enabled = translationSource.isNotBlank(),
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) {
-                        Text(
-                            text = if (showTranslatedLyrics) "ORIG" else "A文",
-                            color = if (translationSource.isNotBlank()) contentColor.copy(alpha = 0.82f)
-                                else contentColor.copy(alpha = 0.25f),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp
-                        )
-                    }
-                    IconButton(
-                        onClick = { showProvidersSheet = true },
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MoreVert,
-                            contentDescription = "Change Lyrics Provider",
-                            tint = contentColor.copy(alpha = 0.8f),
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
+                IconButton(
+                    onClick = { showProvidersSheet = true },
+                    interactionSource = remember { MutableInteractionSource() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Change Lyrics Provider",
+                        tint = contentColor.copy(alpha = 0.8f),
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
 
@@ -372,10 +332,10 @@ internal fun FullScreenLyricsOverlay(
 
                     !contentReady -> Unit
 
-                    !displaySyncedLyrics.isNullOrEmpty() -> {
+                    !syncedLyrics.isNullOrEmpty() -> {
                         SyncedLyricsCompose(
                             onSeekTo = onSeekTo,
-                            lyrics = displaySyncedLyrics,
+                            lyrics = syncedLyrics,
                             currentPositionProvider = effectivePositionProvider,
                             isPlaying = isPlaying,
                             contentColor = contentColor,
@@ -387,7 +347,7 @@ internal fun FullScreenLyricsOverlay(
                         )
                     }
 
-                    !displayPlainLyrics.isNullOrBlank() -> {
+                    !plainLyrics.isNullOrBlank() -> {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -395,7 +355,7 @@ internal fun FullScreenLyricsOverlay(
                                 .padding(horizontal = 16.dp, vertical = 28.dp)
                         ) {
                             Text(
-                                text = displayPlainLyrics.orEmpty(),
+                                text = plainLyrics,
                                 style = MaterialTheme.typography.titleLarge.copy(
                                     fontSize = MaterialTheme.typography.titleLarge.fontSize *
                                         if (compactLandscapeLyrics) 0.78f else 1f,
@@ -431,18 +391,7 @@ internal fun FullScreenLyricsOverlay(
 
             // Do not tie the source selector to contentReady: provider switching temporarily
             // clears the visible lyrics while a new source is loading.
-            if (showTranslationDialog && translationSource.isNotBlank()) {
-        LyricsTranslationActionDialog(
-            source = translationSource,
-            onTranslated = { translated ->
-                translatedLyricsText = translated
-                showTranslatedLyrics = true
-            },
-            onDismiss = { showTranslationDialog = false }
-        )
-    }
-
-    if (showProvidersSheet) {
+            if (showProvidersSheet) {
                 val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                 ModalBottomSheet(
                     onDismissRequest = { showProvidersSheet = false },

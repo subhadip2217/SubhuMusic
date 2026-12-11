@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,11 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import kotlin.math.max
 import kotlin.math.min
-import com.dsann.music.model.SongItem
 
 @Composable
 fun TopAudioVisualizerPill(
@@ -68,12 +65,9 @@ fun TopAudioVisualizerPill(
     animateColors: Boolean = true,
     animationSpeed: Float = 1f,
     backgroundTint: Color? = null,
-    modifier: Modifier = Modifier,
-    onPlayRecognizedSong: (SongItem) -> Unit = {}
+    modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var fullScreen by remember { mutableStateOf(false) }
-    var showSongRecognition by remember { mutableStateOf(false) }
     val accent = MaterialTheme.colorScheme.primary
     val safeScale = sizeScale.coerceIn(0.75f, 1.35f)
     val safeSpeed = animationSpeed.coerceIn(0.5f, 2f)
@@ -150,20 +144,16 @@ fun TopAudioVisualizerPill(
     }
 
     if (expanded) {
-        Dialog(
-            onDismissRequest = { expanded = false; fullScreen = false },
-            properties = DialogProperties(usePlatformDefaultWidth = !fullScreen)
-        ) {
+        Dialog(onDismissRequest = { expanded = false }) {
             Surface(
-                modifier = if (fullScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().widthIn(max = 380.dp),
-                shape = if (fullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(30.dp),
+                modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp),
+                shape = RoundedCornerShape(30.dp),
                 color = Color(0xFF10131D),
                 tonalElevation = 8.dp,
                 shadowElevation = 20.dp
             ) {
                 Column(
-                    modifier = (if (fullScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
-                        .padding(if (fullScreen) 28.dp else 22.dp),
+                    modifier = Modifier.fillMaxWidth().padding(22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(
@@ -179,39 +169,13 @@ fun TopAudioVisualizerPill(
                         )
                         Spacer(Modifier.weight(1f))
                         Text(
-                            "IDENTIFY",
-                            color = Color.White.copy(alpha = 0.76f),
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.7.sp,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable {
-                                    expanded = false
-                                    fullScreen = false
-                                    showSongRecognition = true
-                                }
-                                .padding(horizontal = 8.dp, vertical = 7.dp)
-                        )
-                        Text(
-                            if (fullScreen) "EXIT FULL SCREEN" else "FULL SCREEN",
-                            color = Color.White.copy(alpha = 0.70f),
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { fullScreen = !fullScreen }
-                                .padding(horizontal = 8.dp, vertical = 7.dp)
-                        )
-                        Text(
                             "CLOSE",
                             color = Color.White.copy(alpha = 0.70f),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .clickable { expanded = false; fullScreen = false }
+                                .clickable { expanded = false }
                                 .padding(horizontal = 10.dp, vertical = 7.dp)
                         )
                     }
@@ -261,7 +225,7 @@ fun TopAudioVisualizerPill(
                         accent = accent,
                         colorPhase = colorPhase,
                         animateColors = animateColors,
-                        modifier = Modifier.fillMaxWidth().height(if (fullScreen) 320.dp else 138.dp * safeScale)
+                        modifier = Modifier.fillMaxWidth().height(138.dp * safeScale)
                     )
                     Spacer(Modifier.height(14.dp))
                     Text(
@@ -274,13 +238,6 @@ fun TopAudioVisualizerPill(
                 }
             }
         }
-    }
-
-    if (showSongRecognition) {
-        SongRecognitionDialog(
-            onDismiss = { showSongRecognition = false },
-            onPlaySong = onPlayRecognizedSong
-        )
     }
 }
 
