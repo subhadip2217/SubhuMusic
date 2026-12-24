@@ -190,7 +190,7 @@ function resolveClients(): ResolveClient[] {
 
 async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
   try {
-    const r = await fetchTimeout(`https://www.youtube.com/youtubei/v1/player?key=${RESOLVE_KEY}&prettyPrint=false`, {
+    const r = await fetchTimeout(`https://youtubei.googleapis.com/youtubei/v1/player?key=${RESOLVE_KEY}&prettyPrint=false`, {
       method: "POST",
       credentials: "omit",
       headers: { "Content-Type": "text/plain;charset=UTF-8" },

@@ -72,8 +72,11 @@ function sanitizeTrack(t: Track): Track {
   };
 }
 function summarizeResolve(results: ResolveAttemptResult[]): string {
-  return results
-    .filter((r) => !r.ok)
+  const failures = results.filter((r) => !r.ok);
+  // YouTube client attempts are the informative ones; Piped fallbacks
+  // (frequently dead instances) must not crowd them out of the toast.
+  failures.sort((a, b) => Number(a.client.startsWith("PIPED")) - Number(b.client.startsWith("PIPED")));
+  return failures
     .slice(0, 3)
     .map((r) => `${r.client}: ${r.error || r.playability || "failed"}`)
     .join(" · ");
