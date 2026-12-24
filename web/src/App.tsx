@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveStream,
+  AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, ResolveAttemptResult, Settings, Track,
+  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -71,13 +71,62 @@ function sanitizeTrack(t: Track): Track {
     thumbnail: t.thumbnail && t.thumbnail.startsWith("blob:") ? undefined : t.thumbnail,
   };
 }
+function summarizeResolve(results: ResolveAttemptResult[]): string {
+  return results
+    .filter((r) => !r.ok)
+    .slice(0, 3)
+    .map((r) => `${r.client}: ${r.error || r.playability || "failed"}`)
+    .join(" · ");
+}
+
 function shuffleArr<T>(arr: T[]): T[] {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
   return a;
 }
 
+function PlaybackDiag() {
+  const params = new URLSearchParams(window.location.search);
+  const videoId = params.get("videoId") || "fsiPzT50ZiM";
+  const [text, setText] = useState("Running playback diagnostics from this browser/network…");
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const lines: string[] = [`Playback diagnostic — videoId ${videoId}`, "", "Browser resolution attempts (this device/network):"];
+      const det = await browserResolveDetailed(videoId, true);
+      for (const r of det.results) {
+        lines.push(r.ok
+          ? `- ${r.client}: OK formats=${r.formats ?? ""} audioWithUrl=${r.audioWithUrl ?? ""} url=${(r.url || "").slice(0, 70)}…`
+          : `- ${r.client}: FAIL ${r.error || ""} | playability=${r.playability || ""} reason=${r.reason || ""} formats=${r.formats ?? ""} audioWithUrl=${r.audioWithUrl ?? ""} ciphered=${r.ciphered ?? ""}`);
+      }
+      lines.push("", `Browser result: ${det.url ? "SUCCESS — this network can resolve streams" : "FAILED — all attempts failed (see above)"}`);
+      try {
+        const sr = await fetch(`/api/stream-url?videoId=${encodeURIComponent(videoId)}&diag=1`);
+        const sd: any = await sr.json().catch(() => null);
+        lines.push("", "Server (Vercel) diagnostic:", JSON.stringify(sd?.results || sd, null, 1));
+      } catch (e: any) {
+        lines.push("", `Server diag fetch failed: ${e?.message || e}`);
+      }
+      if (alive) setText(lines.join("\n"));
+    })();
+    return () => { alive = false; };
+  }, [videoId]);
+  return (
+    <div style={{ padding: 20, maxWidth: 920, margin: "0 auto", fontFamily: "system-ui, sans-serif" }}>
+      <h1>SubhuMusic playback diagnostic</h1>
+      <p style={{ color: "#a7a5b8", lineHeight: 1.55 }}>This page tests every stream-resolution method from <b>your</b> browser/network and shows exactly why each succeeds or fails. It contains no playable stream URLs — safe to share a screenshot.</p>
+      <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", background: "#111119", border: "1px solid rgba(255,255,255,.12)", borderRadius: 16, padding: 16, fontSize: 13, lineHeight: 1.6 }}>{text}</pre>
+      <p><a href="/">← Back to SubhuMusic</a></p>
+    </div>
+  );
+}
+
 export default function App() {
+  if (new URLSearchParams(window.location.search).get("diag") === "playback") return <PlaybackDiag />;
+  return <AppMain />;
+}
+
+function AppMain() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [settings, setSettings] = useState<Settings>(() => load("sm_settings", DEFAULT_SETTINGS));
   const [view, setView] = useState<View>("explore");
@@ -157,6 +206,7 @@ export default function App() {
   const [dynamicColor, setDynamicColor] = useState<string | null>(null);
   const playIntentRef = useRef(false);
   const fallbackTriedRef = useRef(false);
+  const resolveErrorRef = useRef<string | null>(null);
   const consecErrorsRef = useRef(0);
   const origQueueRef = useRef<Track[] | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -303,8 +353,12 @@ export default function App() {
     // fallback for environments where browser resolution is unavailable.
     let cancelled = false;
     (async () => {
-      const direct = resolved.videoId ? await browserResolveStream(resolved.videoId) : null;
+      const det = resolved.videoId
+        ? await browserResolveDetailed(resolved.videoId)
+        : { url: null, results: [] as ResolveAttemptResult[] };
+      const direct = det.url;
       if (cancelled || !audioRef.current) return;
+      resolveErrorRef.current = direct ? null : summarizeResolve(det.results) || resolveErrorRef.current;
       if (direct) {
         detachAnalyser();
         audio.removeAttribute("crossorigin");
@@ -468,8 +522,9 @@ export default function App() {
       // 1) Resolve from the user's own connection (residential IPs are
       //    not bot-flagged the way Vercel datacenter IPs can be).
       try {
-        const url = await browserResolveStream(cur.videoId);
-        if (url) { playDirect(url); return; }
+        const det = await browserResolveDetailed(cur.videoId);
+        if (det.url) { resolveErrorRef.current = null; playDirect(det.url); return; }
+        resolveErrorRef.current = summarizeResolve(det.results) || resolveErrorRef.current;
       } catch { /* fall through to server-resolved URL */ }
       // 2) Server-resolved direct URL as a second chance.
       try {
@@ -478,12 +533,13 @@ export default function App() {
       } catch { /* fall through */ }
     }
     consecErrorsRef.current += 1;
+    const why = resolveErrorRef.current;
     if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
-      showToast("That track couldn't play — skipping");
+      showToast(why ? `Couldn't play (${why.slice(0, 150)}) — skipping` : "That track couldn't play — skipping");
       void advance("auto");
     } else {
       setIsPlaying(false);
-      showToast("Couldn't play this track. It may be unavailable in your region.");
+      showToast(why ? `Couldn't play this track (${why.slice(0, 150)}).` : "Couldn't play this track. It may be unavailable in your region.");
     }
   };
 
