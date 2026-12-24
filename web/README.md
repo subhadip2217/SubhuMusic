@@ -16,14 +16,17 @@ here is new, under `web/`.
 - `vercel.json` sends a strict **Content-Security-Policy**
   (`script-src 'self'`, `object-src 'none'`, `frame-src 'none'`, …) so no ad
   or tracker script can load even if one were ever added by mistake.
-- Playback is **audio-only**: the server resolves the audio stream exactly
-  like the APK does (InnerTube `ANDROID`/`IOS`/`IOS_PRODUCER` clients, see
-  `api/_lib.js`) and proxies the bytes with HTTP Range support, so there is
-  no video an ad can ever be inserted into and seeking works.
-- If YouTube bot-checks the server's datacenter IP, playback automatically
-  falls back to resolving the same audio-only stream from the user's own
-  connection in the browser (`browserResolveStream` in `src/lib.ts`) — still
-  no video, no ads, and nothing leaves the device except the stream itself.
+- Playback is **audio-only**: the stream is resolved the same way the APK
+  does (InnerTube `ANDROID`/`ANDROID_VR`/`IOS`/`IOS_PRODUCER` clients).
+  YouTube bot-checks serverless/datacenter IPs on every player client
+  (verified live — see `/api/stream-url?diag=1`), so resolution normally
+  happens in the user's browser on their own connection
+  (`browserResolveStream` in `src/lib.ts`), with the server audio proxy
+  (`api/_lib.js`, HTTP Range/seek support) as fallback where server egress
+  is not flagged. Either way the stream is audio-only — there is no video
+  an ad can ever be inserted into, and seeking works.
+- Diagnostics: `/api/stream-url?videoId=…&diag=1` returns per-client player
+  results (status/reason/format counts, no stream URLs).
 
 ## Features (mirroring the Android app)
 

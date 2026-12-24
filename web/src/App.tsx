@@ -210,9 +210,29 @@ export default function App() {
     });
   }, []);
 
+  // Once a media element is routed through WebAudio it only sounds via the
+  // graph. Switching to a direct (non-CORS) CDN stream must therefore
+  // reconnect the source node straight to the destination — a bare
+  // disconnect() would silence playback.
+  const detachAnalyser = useCallback(() => {
+    try {
+      const srcNode = mediaSourceRef.current;
+      const ctx = audioCtxRef.current;
+      if (srcNode && ctx) { srcNode.disconnect(); srcNode.connect(ctx.destination); }
+    } catch { /* noop */ }
+    analyserRef.current = null;
+  }, []);
+
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio || analyserRef.current) return;
+    if (!audio || analyserRef.current || mediaSourceRef.current) return;
+    // Only tap the stream when it is same-origin (proxy/local blob). A
+    // direct cross-origin CDN stream is CORS-tainted and Chrome would
+    // silence a WebAudio-routed element playing it; the visualizer then
+    // uses its animated fallback bars instead.
+    const srcUrl = audio.currentSrc || audio.src;
+    const safe = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
+    if (!safe) return;
     try {
       const Ctx = window.AudioContext || (window as any).webkitAudioContext;
       if (!Ctx) return;
@@ -267,17 +287,35 @@ export default function App() {
     setCurTime(0);
     setDuration(current.duration);
     const resolved = resolveLocal(current);
+    audio.playbackRate = speed;
     if (resolved.source === "local") {
       if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return; }
       audio.src = resolved.localUrl;
-    } else {
-      audio.src = `/api/audio?videoId=${encodeURIComponent(resolved.videoId || "")}&quality=${settings.quality}`;
+      audio.load();
+      if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+      return;
     }
-    audio.playbackRate = speed;
-    audio.load();
-    if (playIntentRef.current) {
-      audio.play().catch(() => setIsPlaying(false));
-    }
+    // Online tracks: resolve the audio-only stream from the user's own
+    // connection first. Serverless egress IPs (Vercel datacenter) are
+    // bot-checked by YouTube on every player client ("Sign in to confirm
+    // you're not a bot" — verified live via /api/stream-url?diag=1), while
+    // residential connections are not. The server proxy remains as a
+    // fallback for environments where browser resolution is unavailable.
+    let cancelled = false;
+    (async () => {
+      const direct = resolved.videoId ? await browserResolveStream(resolved.videoId) : null;
+      if (cancelled || !audioRef.current) return;
+      if (direct) {
+        detachAnalyser();
+        audio.removeAttribute("crossorigin");
+        audio.src = direct;
+      } else {
+        audio.src = `/api/audio?videoId=${encodeURIComponent(resolved.videoId || "")}&quality=${settings.quality}`;
+      }
+      audio.load();
+      if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+    })();
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, current?.localUrl, current?.videoId]);
 
@@ -423,8 +461,7 @@ export default function App() {
         // analyser first, otherwise Chrome silences a CORS-tainted
         // media element routed through an AudioContext. The visualizer
         // then falls back to its animated (synthetic) bars.
-        try { mediaSourceRef.current?.disconnect(); } catch { /* noop */ }
-        analyserRef.current = null;
+        detachAnalyser();
         a.removeAttribute("crossorigin");
         a.src = url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
       };
