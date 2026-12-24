@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, ResolveAttemptResult, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed,
+  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed, RESOLVER_BUILD,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -95,7 +95,7 @@ function PlaybackDiag() {
   useEffect(() => {
     let alive = true;
     (async () => {
-      const lines: string[] = [`Playback diagnostic — videoId ${videoId}`, "", "Browser resolution attempts (this device/network):"];
+      const lines: string[] = [`Playback diagnostic — videoId ${videoId}`, `Resolver build: ${RESOLVER_BUILD} (attempt labels show host/mode that answered)`, "", "Browser resolution attempts (this device/network):"];
       const det = await browserResolveDetailed(videoId, true);
       for (const r of det.results) {
         lines.push(r.ok

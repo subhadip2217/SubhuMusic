@@ -188,25 +188,42 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
+export const RESOLVER_BUILD = "multi-host-v2";
+// Browser->YouTube CORS behavior varies by host/request shape, so each
+// client tries variants in order until one returns a readable response
+// (any HTTP status): googleapis text/plain (simple request), googleapis
+// application/json (triggers a CORS preflight), then www.youtube.com both
+// ways. A variant only counts as readable when fetch resolves; TypeErrors
+// (CORS/CSP/network blocks) and timeouts fall through to the next variant.
+const RESOLVER_VARIANTS: { host: string; json: boolean }[] = [
+  { host: "youtubei.googleapis.com", json: false },
+  { host: "youtubei.googleapis.com", json: true },
+  { host: "www.youtube.com", json: false },
+  { host: "www.youtube.com", json: true },
+];
+
+interface VariantAttempt extends ResolveAttemptResult { readable?: boolean }
+
+async function innertubeAttemptVariant(c: ResolveClient, videoId: string, v: { host: string; json: boolean }): Promise<VariantAttempt> {
+  const label = `${c.name}@${v.host}${v.json ? "/json" : ""}`;
   try {
-    const r = await fetchTimeout(`https://youtubei.googleapis.com/youtubei/v1/player?key=${RESOLVE_KEY}&prettyPrint=false`, {
+    const r = await fetchTimeout(`https://${v.host}/youtubei/v1/player?key=${RESOLVE_KEY}&prettyPrint=false`, {
       method: "POST",
       credentials: "omit",
-      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      headers: { "Content-Type": v.json ? "application/json" : "text/plain;charset=UTF-8" },
       body: JSON.stringify({
         context: { client: c.ctx }, videoId,
         playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
         racyCheckOk: true, contentCheckOk: true,
         ...(c.extra || {}),
       }),
-    });
-    if (!r.ok) return { client: c.name, ok: false, error: `player HTTP ${r.status}` };
+    }, 8000);
+    if (!r.ok) return { client: label, ok: false, readable: true, error: `player HTTP ${r.status}` };
     const data: any = await r.json().catch(() => null);
     const formats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
     const audio = formats.filter((f: any) => f?.mimeType?.startsWith("audio/"));
-    const base: ResolveAttemptResult = {
-      client: c.name, ok: false,
+    const base: VariantAttempt = {
+      client: label, ok: false, readable: true,
       playability: data?.playabilityStatus?.status || null,
       reason: data?.playabilityStatus?.reason || null,
       formats: formats.length,
@@ -218,8 +235,17 @@ async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<Reso
     if (!url) return { ...base, error: base.ciphered ? "only ciphered formats (no direct URL)" : "no playable audio formats" };
     return { ...base, ok: true, url };
   } catch (e: any) {
-    return { client: c.name, ok: false, error: e?.name === "AbortError" ? "timeout" : `fetch failed (${e?.message || e})` };
+    return { client: label, ok: false, readable: false, error: e?.name === "AbortError" ? "timeout" : `fetch failed (${e?.message || e})` };
   }
+}
+
+async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
+  let last: VariantAttempt | null = null;
+  for (const v of RESOLVER_VARIANTS) {
+    last = await innertubeAttemptVariant(c, videoId, v);
+    if (last.ok || last.readable) break;
+  }
+  return last as ResolveAttemptResult;
 }
 
 const PIPED_INSTANCES = ["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de"];
