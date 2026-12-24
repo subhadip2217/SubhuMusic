@@ -579,6 +579,32 @@ export async function diagStream(videoId) {
       return { client: label, error: String(e.message || e).slice(0, 200) };
     }
   };
+  // End-to-end playback-chain proof: resolve exactly like /api/audio
+  // does (resolveStream), then fetch the first bytes with a Range
+  // request from this egress. HTTP 206 + bytes>0 proves the hosted
+  // play path works server-side for this videoId.
+  const audioBytesRun = async (label) => {
+    try {
+      const stream = await resolveStream(videoId, "auto");
+      const r = await fetch(stream.url, {
+        headers: { "User-Agent": stream.ua, Referer: "https://music.youtube.com/", Range: "bytes=0-2047" },
+        redirect: "follow",
+      });
+      const buf = await r.arrayBuffer();
+      return {
+        client: label,
+        playability: `HTTP ${r.status}`,
+        reason: null,
+        formats: 1,
+        audioWithUrl: buf.byteLength > 0 ? 1 : 0,
+        bytes: buf.byteLength,
+        contentRange: r.headers.get("content-range"),
+        contentType: r.headers.get("content-type"),
+      };
+    } catch (e) {
+      return { client: label, error: String(e.message || e).slice(0, 200) };
+    }
+  };
   return Promise.all([
     ...clients.map(run),
     plainRun("WEB_REMIX(plain)", webRemixCtx(), UA_WEB_REMIX, "67", "1.20260531.05.00", "music.youtube.com"),
@@ -597,6 +623,7 @@ export async function diagStream(videoId) {
     potRun("ANDROID_VR+POT(session@toplevel)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "session", "www.youtube.com", "toplevel"),
     potRun("ANDROID+POT(session@toplevel)", androidCtx, UA_ANDROID, "3", "20.10.38", "session", "www.youtube.com", "toplevel"),
     mintMetaRun(),
+    audioBytesRun("AUDIO-PROXY(bytes)"),
     ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
     ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu", "https://yt.chocolatemoo53.com", "https://invidious.tiekoetter.com"].map(invidiousRun),
     ...["https://rue-cobalt.xenon.zone", "https://cobaltapi.cjs.nz", "https://bergung-api.hoffnungfuerdiezukunft.net", "https://download.cloudwaddie.com", "https://api.cobalt.hackclub.com", "https://cobalt-api.wbreiler.com"].map(cobaltRun),
