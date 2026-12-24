@@ -351,7 +351,34 @@ export async function diagStream(videoId) {
       return { client: name, error: String(e.message || e) };
     }
   };
-  return Promise.all(clients.map(run));
+  const pipedRun = async (inst) => {
+    const name = `PIPED:${new URL(inst).host}`;
+    try {
+      const res = await fetch(`${inst}/api/v1/streams/${videoId}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+      const data = await res.json().catch(() => null);
+      const streams = data?.audioStreams || [];
+      return { client: name, playability: `HTTP ${res.status}`, reason: data?.error ? String(data.error).slice(0, 120) : null, formats: streams.length, audioWithUrl: streams.filter((x) => x.url).length };
+    } catch (e) {
+      return { client: name, error: String(e.message || e) };
+    }
+  };
+  const invidiousRun = async (inst) => {
+    const name = `INVIDIOUS:${new URL(inst).host}`;
+    try {
+      const res = await fetch(`${inst}/api/v1/videos/${videoId}?fields=adaptiveFormats`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+      const data = await res.json().catch(() => null);
+      const fmts = data?.adaptiveFormats || [];
+      const audio = fmts.filter((x) => (x.type || "").startsWith("audio"));
+      return { client: name, playability: `HTTP ${res.status}`, reason: data?.errorMessages?.[0] ? String(data.errorMessages[0]).slice(0, 120) : null, formats: fmts.length, audioWithUrl: audio.filter((x) => x.url).length };
+    } catch (e) {
+      return { client: name, error: String(e.message || e) };
+    }
+  };
+  return Promise.all([
+    ...clients.map(run),
+    ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de"].map(pipedRun),
+    ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com"].map(invidiousRun),
+  ]);
 }
 
 export async function resolveStream(videoId, quality = "auto") {
