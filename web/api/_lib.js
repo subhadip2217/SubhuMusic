@@ -509,8 +509,34 @@ export async function diagStream(videoId) {
       return { client: "POT-MINT(meta)", error: String(e.message || e).slice(0, 200) };
     }
   };
+  const plainRun = async (label, ctx, ua, headerName, version, host) => {
+    try {
+      const data = await innertube("player", {
+        context: ctx, videoId,
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
+        racyCheckOk: true, contentCheckOk: true,
+      }, {
+        host, timeoutMs: 15000,
+        headers: { "User-Agent": ua, "X-YouTube-Client-Name": headerName, "X-YouTube-Client-Version": version },
+      });
+      const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])];
+      return {
+        client: label,
+        playability: data.playabilityStatus?.status || null,
+        reason: data.playabilityStatus?.reason || null,
+        formats: formats.length,
+        audioWithUrl: formats.filter((f) => f.url && f.mimeType?.startsWith("audio/")).length,
+        audioCiphered: formats.filter((f) => f.signatureCipher && f.mimeType?.startsWith("audio/")).length,
+      };
+    } catch (e) {
+      return { client: label, error: String(e.message || e).slice(0, 200) };
+    }
+  };
   return Promise.all([
     ...clients.map(run),
+    plainRun("WEB_REMIX(plain)", webRemixCtx(), UA_WEB_REMIX, "67", "1.20260531.05.00", "music.youtube.com"),
+    plainRun("WEB(plain)", { client: { clientName: "WEB", clientVersion: "2.20240726.03.01", platform: "DESKTOP", hl: "en", gl: "IN" } }, UA_DESKTOP, "1", "2.20240726.03.01", "www.youtube.com"),
+    plainRun("MWEB(plain)", { client: { clientName: "MWEB", clientVersion: "2.20240726.03.01", hl: "en", gl: "IN" } }, UA_WEB_REMIX, "2", "2.20240726.03.01", "www.youtube.com"),
     potRun("ANDROID_VR+POT(session)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "session"),
     potRun("ANDROID_VR+POT(content)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "content"),
     potRun("ANDROID+POT(session)", androidCtx, UA_ANDROID, "3", "20.10.38", "session"),
