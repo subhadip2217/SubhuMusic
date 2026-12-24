@@ -144,7 +144,10 @@ export async function browserResolveStream(videoId: string): Promise<string | nu
     const r = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${KEY}&prettyPrint=false`, {
       method: "POST",
       credentials: "omit",
-      headers: { "Content-Type": "application/json", "X-YouTube-Client-Name": c.clientName, "X-YouTube-Client-Version": c.ver },
+      // text/plain keeps this a CORS "simple request" (no preflight);
+      // client identity is already in the JSON context above, and the
+      // InnerTube endpoint parses the body regardless of content type.
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
       body: JSON.stringify({ context: { client: c.ctx }, videoId, playbackContext: { contentPlaybackContext: { vis: 0, splay: false } }, racyCheckOk: true, contentCheckOk: true }),
     });
     if (!r.ok) throw new Error(`player HTTP ${r.status}`);
