@@ -11,6 +11,7 @@ const UA_WEB_REMIX = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHT
 const UA_ANDROID = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 const UA_IOS = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const UA_IOS_PRODUCER = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const UA_ANDROID_VR = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; en_US; Quest 3) gzip";
 
 export function webRemixCtx() {
   return { client: { clientName: "WEB_REMIX", clientVersion: "1.20260531.05.00", hl: "en", gl: "IN" } };
@@ -22,16 +23,21 @@ function iosCtx() {
   // Mirrors the Android app's IOS fallback (playerWithClient extraContext).
   return { client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", platform: "MOBILE", hl: "en", gl: "IN" } };
 }
+function androidVrCtx() {
+  // ANDROID_VR returns plain direct URLs (no SABR/cipher) and is notably
+  // resilient against datacenter-IP bot checks (Vercel egress).
+  return { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", osName: "Android", osVersion: "12L", androidSdkVersion: 32, platform: "MOBILE", hl: "en", gl: "IN" } };
+}
 function iosProducerCtx() {
   return { client: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", userAgent: UA_IOS_PRODUCER, osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } };
 }
 
-export async function innertube(path, payload, { host = "music.youtube.com", headers = {} } = {}) {
+export async function innertube(path, payload, { host = "music.youtube.com", headers = {}, timeoutMs = 20000 } = {}) {
   const res = await fetch(`https://${host}/youtubei/v1/${path}?key=${API_KEY}&prettyPrint=false`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "User-Agent": UA_WEB_REMIX, ...headers },
     body: JSON.stringify(payload),
-    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
+    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
   });
   if (!res.ok) throw new Error(`InnerTube ${path} HTTP ${res.status}`);
   return res.json();
@@ -297,7 +303,7 @@ async function tryPlayer(ctx, ua, clientName, videoId) {
     context: ctx, videoId,
     playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
     racyCheckOk: true, contentCheckOk: true,
-  }, { host: "www.youtube.com", headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", IOS_PRODUCER: "92" })[clientName] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
+  }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92" })[clientName] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
   if (data.playabilityStatus?.status !== "OK") throw new Error(data.playabilityStatus?.reason || "not playable");
   const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])]
     .filter((f) => f.url && f.mimeType?.startsWith("audio/"));
@@ -320,24 +326,27 @@ export async function resolveStream(videoId, quality = "auto") {
   const key = videoId + ":" + quality;
   const hit = streamCache.get(key);
   if (hit && hit.expiresAt > Date.now() + 60000) return hit;
-  let lastErr;
-  // Order matters: the older ANDROID/IOS clients return direct URLs from
-  // trusted IPs; IOS_PRODUCER also returns direct URLs and is far less
-  // likely to hit YouTube's datacenter "not a bot" check (Vercel egress),
-  // so it rescues playback there. Newer clients are SABR-only (no URLs).
+  // The older ANDROID/IOS/IOS_PRODUCER clients return direct URLs from
+  // trusted IPs; IOS_PRODUCER and ANDROID_VR are far less likely to hit
+  // YouTube's datacenter "not a bot" check (Vercel egress). Newer clients
+  // are SABR-only (no URLs). Attempts run concurrently so a blocked or
+  // slow client never stalls playback behind sequential timeouts.
   const attempts = [
     () => tryPlayer(androidCtx(), UA_ANDROID, "ANDROID", videoId),
+    () => tryPlayer(androidVrCtx(), UA_ANDROID_VR, "ANDROID_VR", videoId),
     () => tryPlayer(iosCtx(), UA_IOS, "IOS", videoId),
     () => tryPlayer(iosProducerCtx(), UA_IOS_PRODUCER, "IOS_PRODUCER", videoId),
   ];
-  for (const attempt of attempts) {
-    try {
-      const { formats, expiresIn, ua } = await attempt();
-      const f = pickAudio(formats, quality) || pickAudio(formats, "auto");
-      const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: ua || UA_ANDROID };
-      streamCache.set(key, out);
-      return out;
-    } catch (e) { lastErr = e; }
+  let lastErr;
+  try {
+    const { formats, expiresIn, ua } = await Promise.any(attempts.map((run) =>
+      run().catch((e) => { lastErr = e; throw e; })
+    ));
+    const f = pickAudio(formats, quality) || pickAudio(formats, "auto");
+    const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: ua || UA_ANDROID };
+    streamCache.set(key, out);
+    return out;
+  } catch {
+    throw lastErr || new Error("stream unavailable on all clients");
   }
-  throw lastErr || new Error("stream unavailable");
 }

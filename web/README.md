@@ -20,6 +20,10 @@ here is new, under `web/`.
   like the APK does (InnerTube `ANDROID`/`IOS`/`IOS_PRODUCER` clients, see
   `api/_lib.js`) and proxies the bytes with HTTP Range support, so there is
   no video an ad can ever be inserted into and seeking works.
+- If YouTube bot-checks the server's datacenter IP, playback automatically
+  falls back to resolving the same audio-only stream from the user's own
+  connection in the browser (`browserResolveStream` in `src/lib.ts`) — still
+  no video, no ads, and nothing leaves the device except the stream itself.
 
 ## Features (mirroring the Android app)
 

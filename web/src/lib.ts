@@ -127,6 +127,43 @@ export function apiStreamUrl(videoId: string, quality: string) {
   return getJson<{ url: string; mimeType?: string }>(`/api/stream-url?videoId=${encodeURIComponent(videoId)}&quality=${quality}`);
 }
 
+// Browser-side fallback: if the serverless proxy can't resolve a stream
+// (YouTube bot-checks datacenter IPs), resolve it here from the user's own
+// connection — residential IPs are not flagged. Same public InnerTube key
+// and ANDROID/ANDROID_VR/IOS_PRODUCER clients the app/server use; the key
+// is already shipped in the open-source Android app, and the stream URL
+// never leaves the user's browser except to play.
+export async function browserResolveStream(videoId: string): Promise<string | null> {
+  const KEY = "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ";
+  const clients = [
+    { name: "ANDROID", ver: "20.10.38", clientName: "3", ctx: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 30, osName: "Android", osVersion: "11", platform: "MOBILE", hl: "en", gl: "IN" } },
+    { name: "ANDROID_VR", ver: "1.65.10", clientName: "28", ctx: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", osName: "Android", osVersion: "12L", androidSdkVersion: 32, platform: "MOBILE", hl: "en", gl: "IN" } },
+    { name: "IOS_PRODUCER", ver: "0.147.945", clientName: "92", ctx: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } },
+  ];
+  const attempt = async (c: (typeof clients)[number]): Promise<string> => {
+    const r = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${KEY}&prettyPrint=false`, {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json", "X-YouTube-Client-Name": c.clientName, "X-YouTube-Client-Version": c.ver },
+      body: JSON.stringify({ context: { client: c.ctx }, videoId, playbackContext: { contentPlaybackContext: { vis: 0, splay: false } }, racyCheckOk: true, contentCheckOk: true }),
+    });
+    if (!r.ok) throw new Error(`player HTTP ${r.status}`);
+    const data: any = await r.json();
+    if (data.playabilityStatus?.status !== "OK") throw new Error(data.playabilityStatus?.reason || "not playable");
+    const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])].filter((f: any) => f.url && f.mimeType?.startsWith("audio/"));
+    if (!formats.length) throw new Error("no audio formats");
+    const pref = ["251", "140", "250", "249", "139", "599", "141"];
+    const byItag = new Map(formats.map((f: any) => [String(f.itag), f]));
+    const hit = pref.map((i) => byItag.get(i)).find(Boolean) || formats.slice().sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    return hit.url as string;
+  };
+  try {
+    return await Promise.any(clients.map(attempt));
+  } catch {
+    return null;
+  }
+}
+
 export function isSong(item: AnyItem | null | undefined): item is Track {
   return !!item && ((item as any).kind === "song" || !!(item as any).videoId);
 }

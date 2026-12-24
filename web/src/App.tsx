@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions,
+  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveStream,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -418,19 +418,26 @@ export default function App() {
     if (!cur || !a) return;
     if (cur.source === "online" && cur.videoId && !fallbackTriedRef.current) {
       fallbackTriedRef.current = true;
+      const playDirect = (url: string) => {
+        // Direct CDN URLs are not CORS-enabled: detach the WebAudio
+        // analyser first, otherwise Chrome silences a CORS-tainted
+        // media element routed through an AudioContext. The visualizer
+        // then falls back to its animated (synthetic) bars.
+        try { mediaSourceRef.current?.disconnect(); } catch { /* noop */ }
+        analyserRef.current = null;
+        a.removeAttribute("crossorigin");
+        a.src = url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
+      };
+      // 1) Resolve from the user's own connection (residential IPs are
+      //    not bot-flagged the way Vercel datacenter IPs can be).
       try {
-        const s = await apiStreamUrl(cur.videoId, settings.quality);
-        if (s.url) {
-          // Direct CDN URLs are not CORS-enabled: detach the WebAudio
-          // analyser first, otherwise Chrome silences a CORS-tainted
-          // media element routed through an AudioContext. The visualizer
-          // then falls back to its animated (synthetic) bars.
-          try { mediaSourceRef.current?.disconnect(); } catch { /* noop */ }
-          analyserRef.current = null;
-          a.removeAttribute("crossorigin");
-          a.src = s.url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
-          return;
-        }
+        const url = await browserResolveStream(cur.videoId);
+        if (url) { playDirect(url); return; }
+      } catch { /* fall through to server-resolved URL */ }
+      // 2) Server-resolved direct URL as a second chance.
+      try {
+        const s2 = await apiStreamUrl(cur.videoId, settings.quality);
+        if (s2.url) { playDirect(s2.url); return; }
       } catch { /* fall through */ }
     }
     consecErrorsRef.current += 1;
