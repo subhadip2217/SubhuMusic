@@ -1,0 +1,13 @@
+{
+  "name": "subhumusic-resolver",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted stream resolver for SubhuMusic Web (runs on your home network)",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "bgutils-js": "^4.0.3",
+    "jsdom": "^26.1.0"
+  }
+}

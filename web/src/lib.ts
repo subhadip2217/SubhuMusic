@@ -43,6 +43,7 @@ export interface Settings {
   quality: "high" | "auto" | "low";
   displayName: string;
   sleepDefault: number; // minutes, 0 = off
+  resolverUrl: string; // optional self-hosted resolver base URL (home network)
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -54,6 +55,7 @@ export const DEFAULT_SETTINGS: Settings = {
   quality: "auto",
   displayName: "",
   sleepDefault: 0,
+  resolverUrl: "",
 };
 
 // Exact accent presets from the Android app (ui/theme/Theme.kt)
@@ -188,7 +190,7 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "multi-host-v2";
+export const RESOLVER_BUILD = "custom-resolver-v3";
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
 // (any HTTP status): googleapis text/plain (simple request), googleapis
@@ -248,6 +250,33 @@ async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<Reso
   return last as ResolveAttemptResult;
 }
 
+// Optional user-hosted resolver (see /resolver in the repo): runs on the
+// user's home network, where resolution egresses from a residential IP —
+// the only egress YouTube doesn't hard-block for walled tracks. Set via
+// Settings → Playback → "Self-hosted resolver URL".
+let customResolverBase = "";
+export function setCustomResolver(url: string): void {
+  customResolverBase = (url || "").trim().replace(/\/+$/, "");
+}
+
+async function customResolverAttempt(videoId: string): Promise<ResolveAttemptResult> {
+  const name = "CUSTOM_RESOLVER";
+  try {
+    const r = await fetchTimeout(`${customResolverBase}/resolve`, {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ videoId }),
+    }, 20000);
+    if (!r.ok) return { client: name, ok: false, error: `resolver HTTP ${r.status}` };
+    const d: any = await r.json().catch(() => null);
+    if (!d?.url) return { client: name, ok: false, error: d?.error || "no url in resolver response" };
+    return { client: name, ok: true, url: d.url, formats: 1, audioWithUrl: 1 };
+  } catch (e: any) {
+    return { client: name, ok: false, error: e?.name === "AbortError" ? "timeout" : `fetch failed (${e?.message || e})` };
+  }
+}
+
 const PIPED_INSTANCES = ["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de"];
 
 async function pipedAttempt(inst: string, videoId: string): Promise<ResolveAttemptResult> {
@@ -269,6 +298,7 @@ async function pipedAttempt(inst: string, videoId: string): Promise<ResolveAttem
 // used by the playback diagnostic page, which collects every result).
 export async function browserResolveDetailed(videoId: string, waitAll = false): Promise<{ url: string | null; results: ResolveAttemptResult[] }> {
   const attempts: Promise<ResolveAttemptResult>[] = [
+    ...(customResolverBase ? [customResolverAttempt(videoId)] : []),
     ...resolveClients().map((c) => innertubeAttempt(c, videoId)),
     ...PIPED_INSTANCES.map((i) => pipedAttempt(i, videoId)),
   ];
