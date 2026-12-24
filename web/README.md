@@ -26,7 +26,16 @@ here is new, under `web/`.
   is not flagged. Either way the stream is audio-only — there is no video
   an ad can ever be inserted into, and seeking works.
 - Diagnostics: `/api/stream-url?videoId=…&diag=1` returns per-client player
-  results (status/reason/format counts, no stream URLs).
+  results (status/reason/format counts, no stream URLs). The page
+  `?diag=playback` runs every browser-side resolution attempt (InnerTube
+  clients + Piped instances) from the visitor's own network and shows
+  exactly why each succeeds or fails — the first place to look when a
+  track won't play on a particular network.
+- Browser resolution tries ANDROID_VR, IOS_PRODUCER, ANDROID, IOS and
+  embedded-player InnerTube clients in parallel, then public Piped
+  instances (`piped.video`, `piped.adminforge.de`, `piped.privacy.com.de`)
+  as a fallback for the same audio-only googlevideo URLs. Scripts remain
+  strictly `'self'` in the CSP — no third-party code ever runs.
 
 ## Features (mirroring the Android app)
 

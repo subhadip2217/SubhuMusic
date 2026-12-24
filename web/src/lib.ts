@@ -127,44 +127,147 @@ export function apiStreamUrl(videoId: string, quality: string) {
   return getJson<{ url: string; mimeType?: string }>(`/api/stream-url?videoId=${encodeURIComponent(videoId)}&quality=${quality}`);
 }
 
-// Browser-side fallback: if the serverless proxy can't resolve a stream
-// (YouTube bot-checks datacenter IPs), resolve it here from the user's own
-// connection — residential IPs are not flagged. Same public InnerTube key
-// and ANDROID/ANDROID_VR/IOS_PRODUCER clients the app/server use; the key
-// is already shipped in the open-source Android app, and the stream URL
-// never leaves the user's browser except to play.
-export async function browserResolveStream(videoId: string): Promise<string | null> {
-  const KEY = "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ";
-  const clients = [
-    { name: "ANDROID", ver: "20.10.38", clientName: "3", ctx: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 30, osName: "Android", osVersion: "11", platform: "MOBILE", hl: "en", gl: "IN" } },
-    { name: "ANDROID_VR", ver: "1.65.10", clientName: "28", ctx: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", osName: "Android", osVersion: "12L", androidSdkVersion: 32, platform: "MOBILE", hl: "en", gl: "IN" } },
-    { name: "IOS_PRODUCER", ver: "0.147.945", clientName: "92", ctx: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } },
+// Browser-side stream resolution.
+//
+// Serverless (Vercel/datacenter) egress is bot-checked by YouTube on every
+// player client ("Sign in to confirm you're not a bot" — see the live
+// /api/stream-url?diag=1 diagnostic), so the playable audio-only stream is
+// normally resolved here, from the user's own connection. Several
+// InnerTube clients are tried in parallel — ANDROID_VR and IOS_PRODUCER
+// return direct (unciphered) URLs and are the most bot-check resistant;
+// embedded-player clients are included as extra chances — followed by
+// public Piped instances (which resolve the same googlevideo audio URLs
+// server-side) as a last resort before the /api/audio proxy fallback.
+// Requests are sent as text/plain CORS "simple requests" (no preflight);
+// client identity lives in the InnerTube context body. Only the resulting
+// googlevideo URL is used, in the page's own <audio> element — no
+// third-party scripts, no ads.
+
+export interface ResolveAttemptResult {
+  client: string;
+  ok: boolean;
+  url?: string;
+  error?: string;
+  playability?: string | null;
+  reason?: string | null;
+  formats?: number;
+  audioWithUrl?: number;
+  ciphered?: number;
+}
+
+const RESOLVE_KEY = "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ"; // same public key as the Android app
+const AUDIO_ITAG_PREF = ["251", "140", "250", "249", "139", "599", "141", "141"];
+
+function pickAudioUrl(formats: any[]): string | null {
+  const withUrl = formats.filter((f) => f?.url && f.mimeType?.startsWith("audio/"));
+  if (!withUrl.length) return null;
+  const byItag = new Map(withUrl.map((f) => [String(f.itag), f]));
+  const hit = AUDIO_ITAG_PREF.map((i) => byItag.get(i)).find(Boolean)
+    || withUrl.slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+  return hit?.url || null;
+}
+
+async function fetchTimeout(url: string, init: RequestInit, ms = 10000): Promise<Response> {
+  const ctrl = new AbortController();
+  const t = window.setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { window.clearTimeout(t); }
+}
+
+interface ResolveClient { name: string; ctx: Record<string, unknown>; extra?: Record<string, unknown> }
+
+function resolveClients(): ResolveClient[] {
+  const IN = { hl: "en", gl: "IN" };
+  return [
+    { name: "ANDROID_VR", ctx: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", osName: "Android", osVersion: "12L", androidSdkVersion: 32, platform: "MOBILE", ...IN } },
+    { name: "IOS_PRODUCER", ctx: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", platform: "MOBILE", ...IN } },
+    { name: "ANDROID", ctx: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 30, osName: "Android", osVersion: "11", platform: "MOBILE", ...IN } },
+    { name: "IOS", ctx: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", platform: "MOBILE", ...IN } },
+    { name: "WEB_EMBEDDED_PLAYER", ctx: { clientName: "WEB_EMBEDDED_PLAYER", clientVersion: "1.20240716.12.00", clientScreen: "EMBED", platform: "DESKTOP", ...IN }, extra: { referer: "https://www.youtube.com/" } },
+    { name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER", ctx: { clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER", clientVersion: "2.0", clientScreen: "EMBED", platform: "TV", ...IN }, extra: { referer: "https://www.youtube.com/" } },
   ];
-  const attempt = async (c: (typeof clients)[number]): Promise<string> => {
-    const r = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${KEY}&prettyPrint=false`, {
+}
+
+async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
+  try {
+    const r = await fetchTimeout(`https://www.youtube.com/youtubei/v1/player?key=${RESOLVE_KEY}&prettyPrint=false`, {
       method: "POST",
       credentials: "omit",
-      // text/plain keeps this a CORS "simple request" (no preflight);
-      // client identity is already in the JSON context above, and the
-      // InnerTube endpoint parses the body regardless of content type.
       headers: { "Content-Type": "text/plain;charset=UTF-8" },
-      body: JSON.stringify({ context: { client: c.ctx }, videoId, playbackContext: { contentPlaybackContext: { vis: 0, splay: false } }, racyCheckOk: true, contentCheckOk: true }),
+      body: JSON.stringify({
+        context: { client: c.ctx }, videoId,
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
+        racyCheckOk: true, contentCheckOk: true,
+        ...(c.extra || {}),
+      }),
     });
-    if (!r.ok) throw new Error(`player HTTP ${r.status}`);
-    const data: any = await r.json();
-    if (data.playabilityStatus?.status !== "OK") throw new Error(data.playabilityStatus?.reason || "not playable");
-    const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])].filter((f: any) => f.url && f.mimeType?.startsWith("audio/"));
-    if (!formats.length) throw new Error("no audio formats");
-    const pref = ["251", "140", "250", "249", "139", "599", "141"];
-    const byItag = new Map(formats.map((f: any) => [String(f.itag), f]));
-    const hit = pref.map((i) => byItag.get(i)).find(Boolean) || formats.slice().sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-    return hit.url as string;
-  };
-  try {
-    return await Promise.any(clients.map(attempt));
-  } catch {
-    return null;
+    if (!r.ok) return { client: c.name, ok: false, error: `player HTTP ${r.status}` };
+    const data: any = await r.json().catch(() => null);
+    const formats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
+    const audio = formats.filter((f: any) => f?.mimeType?.startsWith("audio/"));
+    const base: ResolveAttemptResult = {
+      client: c.name, ok: false,
+      playability: data?.playabilityStatus?.status || null,
+      reason: data?.playabilityStatus?.reason || null,
+      formats: formats.length,
+      audioWithUrl: audio.filter((f: any) => f.url).length,
+      ciphered: audio.filter((f: any) => !f.url && f.signatureCipher).length,
+    };
+    if (data?.playabilityStatus?.status !== "OK") return { ...base, error: data?.playabilityStatus?.reason || "not playable" };
+    const url = pickAudioUrl(formats);
+    if (!url) return { ...base, error: base.ciphered ? "only ciphered formats (no direct URL)" : "no playable audio formats" };
+    return { ...base, ok: true, url };
+  } catch (e: any) {
+    return { client: c.name, ok: false, error: e?.name === "AbortError" ? "timeout" : `fetch failed (${e?.message || e})` };
   }
+}
+
+const PIPED_INSTANCES = ["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de"];
+
+async function pipedAttempt(inst: string, videoId: string): Promise<ResolveAttemptResult> {
+  const name = `PIPED:${new URL(inst).host}`;
+  try {
+    const r = await fetchTimeout(`${inst}/api/v1/streams/${videoId}`, { credentials: "omit", headers: { Accept: "application/json" } }, 8000);
+    if (!r.ok) return { client: name, ok: false, error: `HTTP ${r.status}` };
+    const d: any = await r.json().catch(() => null);
+    const streams = (d?.audioStreams || []).filter((s: any) => s?.url && (!s.mimeType || String(s.mimeType).startsWith("audio")));
+    if (!streams.length) return { client: name, ok: false, error: "no audioStreams" };
+    const best = streams.slice().sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    return { client: name, ok: true, url: best.url, formats: streams.length, audioWithUrl: streams.length };
+  } catch (e: any) {
+    return { client: name, ok: false, error: e?.name === "AbortError" ? "timeout" : `fetch failed (${e?.message || e})` };
+  }
+}
+
+// Race all attempts: resolves with the first working URL (unless waitAll,
+// used by the playback diagnostic page, which collects every result).
+export async function browserResolveDetailed(videoId: string, waitAll = false): Promise<{ url: string | null; results: ResolveAttemptResult[] }> {
+  const attempts: Promise<ResolveAttemptResult>[] = [
+    ...resolveClients().map((c) => innertubeAttempt(c, videoId)),
+    ...PIPED_INSTANCES.map((i) => pipedAttempt(i, videoId)),
+  ];
+  const results: ResolveAttemptResult[] = [];
+  const url = await new Promise<string | null>((resolve) => {
+    let settled = 0;
+    let finished = false;
+    if (!attempts.length) { resolve(null); return; }
+    for (const p of attempts) {
+      p.then((r) => {
+        results.push(r);
+        if (!waitAll && r.ok && r.url && !finished) { finished = true; resolve(r.url); return; }
+        settled += 1;
+        if (settled === attempts.length && !finished) {
+          finished = true;
+          resolve(results.find((x) => x.ok && x.url)?.url || null);
+        }
+      });
+    }
+  });
+  return { url, results };
+}
+
+export async function browserResolveStream(videoId: string): Promise<string | null> {
+  return (await browserResolveDetailed(videoId)).url;
 }
 
 export function isSong(item: AnyItem | null | undefined): item is Track {
