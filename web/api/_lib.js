@@ -360,7 +360,8 @@ async function getWebPoMinter() {
     const pageHtml = await pageRes.text();
     const ytConfig = pageHtml.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
     if (!ytConfig) throw new Error("ytcfg not found in homepage");
-    dom.window.yt = { config_: JSON.parse(ytConfig) };
+    const ytCfgJson = JSON.parse(ytConfig);
+    dom.window.yt = { config_: ytCfgJson };
     Object.assign(globalThis, {
       yt: dom.window.yt, window: dom.window, document: dom.window.document,
       location: dom.window.location, origin: dom.window.origin,
@@ -385,14 +386,13 @@ async function getWebPoMinter() {
     });
     const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await itRes.json();
     if (!integrityToken) throw new Error("GenerateIT returned no integrityToken");
-    return WebPoMinter.create({ integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
+    const minter = await WebPoMinter.create({ integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
+    const visitorData = ytCfgJson.VISITOR_DATA || pageHtml.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/)?.[1] || null;
+    if (!visitorData) throw new Error("VISITOR_DATA not found in homepage");
+    return { minter, visitorData };
   })();
   _poMinterPromise.catch(() => { _poMinterPromise = null; });
   return _poMinterPromise;
-}
-function randomVisitorData() {
-  const rnd = () => globalThis.crypto.randomUUID().replace(/-/g, "");
-  return (rnd() + rnd()).slice(0, 64);
 }
 
 export async function diagStream(videoId) {
@@ -468,29 +468,24 @@ export async function diagStream(videoId) {
       return { client: name, error: String(e.message || e) };
     }
   };
-  const potRun = async (bindingMode, placement) => {
-    const name = `ANDROID_VR+POT(${bindingMode}@${placement})`;
+  const potRun = async (label, makeCtx, ua, headerName, version, bindingMode) => {
     try {
-      const minter = await getWebPoMinter();
-      const visitorData = randomVisitorData();
+      const { minter, visitorData } = await getWebPoMinter();
       const binding = bindingMode === "session" ? visitorData : videoId;
       const poToken = await minter.mintAsWebsafeString(binding);
-      const ctx = androidVrCtx();
+      const ctx = makeCtx();
       ctx.client.visitorData = visitorData;
-      const payload = {
+      const data = await innertube("player", {
         context: ctx, videoId,
-        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false }, serviceIntegrityDimensions: { poToken } },
         racyCheckOk: true, contentCheckOk: true,
-      };
-      if (placement === "playback") payload.playbackContext.serviceIntegrityDimensions = { poToken };
-      else payload.serviceIntegrityDimensions = { poToken };
-      const data = await innertube("player", payload, {
+      }, {
         host: "www.youtube.com", timeoutMs: 15000,
-        headers: { "User-Agent": UA_ANDROID_VR, "X-YouTube-Client-Name": "28", "X-YouTube-Client-Version": "1.65.10" },
+        headers: { "User-Agent": ua, "X-YouTube-Client-Name": headerName, "X-YouTube-Client-Version": version },
       });
       const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])];
       return {
-        client: name,
+        client: label,
         playability: data.playabilityStatus?.status || null,
         reason: data.playabilityStatus?.reason || null,
         formats: formats.length,
@@ -498,14 +493,26 @@ export async function diagStream(videoId) {
         audioCiphered: formats.filter((f) => f.signatureCipher && f.mimeType?.startsWith("audio/")).length,
       };
     } catch (e) {
-      return { client: name, error: String(e.message || e).slice(0, 200) };
+      return { client: label, error: String(e.message || e).slice(0, 200) };
+    }
+  };
+  const mintMetaRun = async () => {
+    try {
+      const { minter, visitorData } = await getWebPoMinter();
+      const a = await minter.mintAsWebsafeString(visitorData);
+      const b = await minter.mintAsWebsafeString(videoId);
+      return { client: "POT-MINT(meta)", playability: `minted ok (session=${a.length} chars, content=${b.length} chars, visitorData=${visitorData.length} chars)`, reason: null, formats: 0, audioWithUrl: 0 };
+    } catch (e) {
+      return { client: "POT-MINT(meta)", error: String(e.message || e).slice(0, 200) };
     }
   };
   return Promise.all([
     ...clients.map(run),
-    potRun("session", "playback"),
-    potRun("content", "playback"),
-    potRun("session", "toplevel"),
+    potRun("ANDROID_VR+POT(session)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "session"),
+    potRun("ANDROID_VR+POT(content)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "content"),
+    potRun("ANDROID+POT(session)", androidCtx, UA_ANDROID, "3", "20.10.38", "session"),
+    potRun("IOS+POT(session)", iosCtx, UA_IOS, "5", "20.10.4", "session"),
+    mintMetaRun(),
     ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
     ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu"].map(invidiousRun),
     ...["https://rue-cobalt.xenon.zone", "https://cobaltapi.cjs.nz", "https://bergung-api.hoffnungfuerdiezukunft.net", "https://download.cloudwaddie.com", "https://api.cobalt.hackclub.com", "https://cobalt-api.wbreiler.com"].map(cobaltRun),
