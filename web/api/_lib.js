@@ -1,12 +1,13 @@
-import forge from "node-forge";
-
 // SubhuMusic Web — server-side InnerTube helpers (Vercel functions).
 // Mirrors the Android app's data layer (data/innertube): same public
 // InnerTube key + WEB_REMIX / ANDROID / IOS clients that the APK uses.
 // Everything here runs server-side so the browser never hits YouTube
 // directly (no CORS issues, no ads ever injected — audio is proxied).
 
-export const API_KEY = "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ"; // same key used in InnerTubeClient.kt
+// Same public InnerTube key the Android app ships in InnerTubeClient.kt.
+// Runs only inside serverless functions; override with env var if desired.
+export const API_KEY = process.env.YOUTUBE_INNERTUBE_API_KEY || "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ";
+const UA_WEB_REMIX = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"; // WEB_REMIX_UA in InnerTubeClient.kt
 const UA_ANDROID = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 const UA_IOS = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const UA_IOS_PRODUCER = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
@@ -18,7 +19,8 @@ function androidCtx() {
   return { client: { clientName: "ANDROID", clientVersion: "20.10.38", androidSdkVersion: 30, osName: "Android", osVersion: "11", platform: "MOBILE", hl: "en", gl: "IN" } };
 }
 function iosCtx() {
-  return { client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone OS", osVersion: "18.3.2.22D50", hl: "en", gl: "IN" } };
+  // Mirrors the Android app's IOS fallback (playerWithClient extraContext).
+  return { client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone", osVersion: "18.3.2.22D82", platform: "MOBILE", hl: "en", gl: "IN" } };
 }
 function iosProducerCtx() {
   return { client: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", userAgent: UA_IOS_PRODUCER, osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } };
@@ -27,8 +29,9 @@ function iosProducerCtx() {
 export async function innertube(path, payload, { host = "music.youtube.com", headers = {} } = {}) {
   const res = await fetch(`https://${host}/youtubei/v1/${path}?key=${API_KEY}&prettyPrint=false`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
+    headers: { "Content-Type": "application/json", "User-Agent": UA_WEB_REMIX, ...headers },
     body: JSON.stringify(payload),
+    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
   });
   if (!res.ok) throw new Error(`InnerTube ${path} HTTP ${res.status}`);
   return res.json();
@@ -313,91 +316,7 @@ export function pickAudio(formats, quality) {
   return formats.slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
 }
 
-// ---------- JioSaavn fallback ----------
-// YouTube bot-checks datacenter IPs (Vercel) for many videos. When every
-// InnerTube client is refused, resolve the same song from JioSaavn's
-// catalog instead: search (__call=search.getResults), score the match,
-// DES-ECB-decrypt encrypted_media_url (key "38346591") to a CDN mp3.
-// The audio proxy then streams it with a jiosaavn.com Referer.
-const SAAVN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
-function decryptSaavn(enc) {
-  const decipher = forge.cipher.createDecipher("DES-ECB", forge.util.createBuffer("38346591"));
-  decipher.start();
-  const bytes = Buffer.from(String(enc).replace(/_/g, "/").replace(/-/g, "+"), "base64").toString("binary");
-  decipher.update(forge.util.createBuffer(bytes, "raw"));
-  decipher.finish();
-  return decipher.output.getBytes();
-}
-
-function normTokens(s) {
-  return String(s || "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9\u0900-\u097F]+/gi, " ").split(/\s+/).filter(Boolean);
-}
-function tokenScore(a, b) {
-  const A = new Set(a), B = new Set(b);
-  if (!A.size || !B.size) return 0;
-  let hit = 0;
-  for (const t of A) if (B.has(t)) hit++;
-  return hit / Math.max(A.size, B.size);
-}
-
-export async function resolveSaavn(title, artist, durationSec) {
-  const q = encodeURIComponent(`${title} ${artist || ""}`.trim());
-  const url = `https://www.jiosaavn.com/api.php?__call=search.getResults&cc=in&_format=json&ctx=web6dot0&api_version=4&_marker=0&q=${q}&n=6&p=1`;
-  const res = await fetch(url, { headers: { "User-Agent": SAAVN_UA, Referer: "https://www.jiosaavn.com/" } });
-  if (!res.ok) throw new Error(`saavn search HTTP ${res.status}`);
-  const data = await res.json();
-  const results = Array.isArray(data.results) ? data.results : [];
-  if (!results.length) throw new Error("saavn: no results");
-
-  const wantTitle = normTokens(title);
-  const wantArtist = normTokens(artist);
-  const badWords = ["karaoke", "instrumental", "backing", "cover", "sped", "slowed"];
-  const queryHasBad = badWords.some((w) => wantTitle.includes(w) || wantArtist.includes(w));
-
-  let best = null, bestScore = -1;
-  for (const s of results) {
-    const sTitle = normTokens(s.title);
-    const artists = [
-      ...(s.more_info?.artistMap?.primary_artists || []).map((a) => a.name),
-      s.more_info?.music, s.subtitle,
-    ].filter(Boolean).join(" ");
-    let score = tokenScore(wantTitle, sTitle) * 70 + tokenScore(wantArtist, normTokens(artists)) * 30;
-    const sDur = Number(s.more_info?.duration);
-    if (durationSec && sDur) {
-      const diff = Math.abs(sDur - durationSec);
-      if (diff <= 2) score += 25; else if (diff <= 6) score += 12; else if (diff > 20) score -= 30;
-    }
-    const hay = normTokens(`${s.title} ${artists}`);
-    if (!queryHasBad && badWords.some((w) => hay.includes(w))) score -= 45;
-    if (score > bestScore) { bestScore = score; best = s; }
-  }
-  if (!best || bestScore < 45) throw new Error("saavn: no confident match");
-
-  const enc = best.more_info?.encrypted_media_url || best.encrypted_media_url;
-  if (!enc) throw new Error("saavn: no media url");
-  let media = decryptSaavn(enc).replace("http://", "https://").trim();
-  const is320 = String(best.more_info?.["320kbps"]) === "true";
-  if (is320) media = media.replace(/_\d+\.mp4$/, "_320.mp4");
-  return {
-    url: media, mimeType: "audio/mp4", bitrate: is320 ? 320000 : 96000,
-    expiresAt: Date.now() + 6 * 3600 * 1000, ua: SAAVN_UA, referer: "https://www.jiosaavn.com/", source: "saavn",
-  };
-}
-
-async function fetchVideoMeta(videoId) {
-  try {
-    const data = await innertube("player", {
-      context: androidCtx(), videoId,
-      playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
-      racyCheckOk: true, contentCheckOk: true,
-    }, { host: "www.youtube.com", headers: { "User-Agent": UA_ANDROID, "X-YouTube-Client-Name": "3", "X-YouTube-Client-Version": "20.10.38" } });
-    const v = data.videoDetails || {};
-    return { title: v.title, artist: v.author, durationSec: Number(v.lengthSeconds) || undefined };
-  } catch { return null; }
-}
-
-export async function resolveStream(videoId, quality = "auto", hint = null) {
+export async function resolveStream(videoId, quality = "auto") {
   const key = videoId + ":" + quality;
   const hit = streamCache.get(key);
   if (hit && hit.expiresAt > Date.now() + 60000) return hit;
@@ -420,15 +339,5 @@ export async function resolveStream(videoId, quality = "auto", hint = null) {
       return out;
     } catch (e) { lastErr = e; }
   }
-  // Last resort when YouTube refuses every client (datacenter bot check):
-  // same song from JioSaavn's catalog.
-  try {
-    const meta = hint?.title ? hint : await fetchVideoMeta(videoId);
-    if (meta?.title) {
-      const out = await resolveSaavn(meta.title, meta.artist, meta.durationSec);
-      streamCache.set(key, out);
-      return out;
-    }
-  } catch (e) { lastErr = e; }
   throw lastErr || new Error("stream unavailable");
 }

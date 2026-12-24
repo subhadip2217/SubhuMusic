@@ -33,7 +33,10 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "private, max-age=3600");
 
     if (req.method === "HEAD" || !upstream.body) return res.end();
-    Readable.fromWeb(upstream.body).pipe(res);
+    const bodyStream = Readable.fromWeb(upstream.body);
+    bodyStream.on("error", () => { try { res.end(); } catch { /* client already gone */ } });
+    req.on("close", () => { try { bodyStream.destroy(); } catch { /* noop */ } });
+    bodyStream.pipe(res);
   } catch (e) {
     if (!res.headersSent) return sendJson(res, 502, { error: String(e.message || e) });
     try { res.end(); } catch { /* noop */ }
