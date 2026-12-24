@@ -369,7 +369,7 @@ export async function diagStream(videoId) {
       const res = await fetch(`${inst}/api/v1/streams/${videoId}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
       const data = await res.json().catch(() => null);
       const streams = data?.audioStreams || [];
-      return { client: name, playability: `HTTP ${res.status}`, reason: data?.error ? String(data.error).slice(0, 120) : null, formats: streams.length, audioWithUrl: streams.filter((x) => x.url).length };
+      return { client: name, playability: `HTTP ${res.status}`, reason: data?.error ? String(data.error).slice(0, 120) : null, formats: streams.length, audioWithUrl: streams.filter((x) => x.url).length, keys: data && typeof data === "object" ? Object.keys(data).slice(0, 10).join(",") : null };
     } catch (e) {
       return { client: name, error: String(e.message || e) };
     }
@@ -388,8 +388,8 @@ export async function diagStream(videoId) {
   };
   return Promise.all([
     ...clients.map(run),
-    ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de"].map(pipedRun),
-    ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com"].map(invidiousRun),
+    ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
+    ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu"].map(invidiousRun),
   ]);
 }
 
