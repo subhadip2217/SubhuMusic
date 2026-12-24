@@ -31,6 +31,15 @@ function androidVrCtx() {
 function iosProducerCtx() {
   return { client: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", userAgent: UA_IOS_PRODUCER, osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } };
 }
+const UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+function webEmbeddedCtx(videoId) {
+  // Embed player context: often exempt from the datacenter bot check that
+  // walls ANDROID/IOS clients; formats may be ciphered (no direct URL).
+  return { client: { clientName: "WEB_EMBEDDED_PLAYER", clientVersion: "1.20240716.12.00", clientScreen: "EMBED", platform: "DESKTOP", hl: "en", gl: "IN" }, thirdParty: { embedUrl: `https://www.youtube.com/embed/${videoId}` } };
+}
+function tvEmbeddedCtx() {
+  return { client: { clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER", clientVersion: "2.0", clientScreen: "EMBED", platform: "TV", hl: "en", gl: "IN" } };
+}
 
 export async function innertube(path, payload, { host = "music.youtube.com", headers = {}, timeoutMs = 20000 } = {}) {
   const res = await fetch(`https://${host}/youtubei/v1/${path}?key=${API_KEY}&prettyPrint=false`, {
@@ -303,7 +312,7 @@ async function tryPlayer(ctx, ua, clientName, videoId) {
     context: ctx, videoId,
     playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
     racyCheckOk: true, contentCheckOk: true,
-  }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92" })[clientName] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
+  }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92", WEB_EMBEDDED_PLAYER: "56", TVHTML5_SIMPLY_EMBEDDED_PLAYER: "74" })[clientName] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
   if (data.playabilityStatus?.status !== "OK") throw new Error(data.playabilityStatus?.reason || "not playable");
   const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])]
     .filter((f) => f.url && f.mimeType?.startsWith("audio/"));
@@ -331,6 +340,8 @@ export async function diagStream(videoId) {
     ["ANDROID_VR", androidVrCtx(), UA_ANDROID_VR],
     ["IOS", iosCtx(), UA_IOS],
     ["IOS_PRODUCER", iosProducerCtx(), UA_IOS_PRODUCER],
+    ["WEB_EMBEDDED_PLAYER", webEmbeddedCtx(videoId), UA_DESKTOP],
+    ["TVHTML5_SIMPLY_EMBEDDED_PLAYER", tvEmbeddedCtx(), UA_DESKTOP],
   ];
   const run = async ([name, ctx, ua]) => {
     try {
@@ -338,7 +349,7 @@ export async function diagStream(videoId) {
         context: ctx, videoId,
         playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
         racyCheckOk: true, contentCheckOk: true,
-      }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92" })[name] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
+      }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92", WEB_EMBEDDED_PLAYER: "56", TVHTML5_SIMPLY_EMBEDDED_PLAYER: "74" })[name] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
       const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])];
       return {
         client: name,
@@ -346,6 +357,7 @@ export async function diagStream(videoId) {
         reason: data.playabilityStatus?.reason || null,
         formats: formats.length,
         audioWithUrl: formats.filter((f) => f.url && f.mimeType?.startsWith("audio/")).length,
+        audioCiphered: formats.filter((f) => f.signatureCipher && f.mimeType?.startsWith("audio/")).length,
       };
     } catch (e) {
       return { client: name, error: String(e.message || e) };
@@ -395,6 +407,8 @@ export async function resolveStream(videoId, quality = "auto") {
     () => tryPlayer(androidVrCtx(), UA_ANDROID_VR, "ANDROID_VR", videoId),
     () => tryPlayer(iosCtx(), UA_IOS, "IOS", videoId),
     () => tryPlayer(iosProducerCtx(), UA_IOS_PRODUCER, "IOS_PRODUCER", videoId),
+    () => tryPlayer(webEmbeddedCtx(videoId), UA_DESKTOP, "WEB_EMBEDDED_PLAYER", videoId),
+    () => tryPlayer(tvEmbeddedCtx(), UA_DESKTOP, "TVHTML5_SIMPLY_EMBEDDED_PLAYER", videoId),
   ];
   let lastErr;
   try {
