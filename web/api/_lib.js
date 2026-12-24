@@ -562,7 +562,8 @@ export async function diagStream(videoId) {
     try {
       const { Innertube, UniversalCache, Platform } = await import("youtubei.js");
       Platform.shim.eval = async (data) => new Function(data.output)();
-      const yt = await Innertube.create({ client: clientName, cache: new UniversalCache(false)  // non-persistent: cache under os.tmpdir() (/tmp), writable on Vercel });
+      // Non-persistent cache: writes under os.tmpdir() (/tmp) — node_modules is read-only on Vercel.
+      const yt = await Innertube.create({ client: clientName, cache: new UniversalCache(false) });
       const info = await yt.getBasicInfo(videoId);
       const formats = info.streaming_data?.adaptive_formats || [];
       const audio = formats.filter((f) => f.mime_type?.startsWith("audio/"));
