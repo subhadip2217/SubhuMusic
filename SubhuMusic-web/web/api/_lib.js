@@ -312,15 +312,20 @@ export async function resolveStream(videoId, quality = "auto") {
   const hit = streamCache.get(key);
   if (hit && hit.expiresAt > Date.now() + 60000) return hit;
   let lastErr;
+  // Order matters: the older ANDROID/IOS clients return direct URLs from
+  // trusted IPs; IOS_PRODUCER also returns direct URLs and is far less
+  // likely to hit YouTube's datacenter "not a bot" check (Vercel egress),
+  // so it rescues playback there. Newer clients are SABR-only (no URLs).
   const attempts = [
     () => tryPlayer(androidCtx(), UA_ANDROID, "ANDROID", videoId),
     () => tryPlayer(iosCtx(), UA_IOS, "IOS", videoId),
+    () => tryPlayer(iosProducerCtx(), UA_IOS_PRODUCER, "IOS_PRODUCER", videoId),
   ];
   for (const attempt of attempts) {
     try {
-      const { formats, expiresIn } = await attempt();
+      const { formats, expiresIn, ua } = await attempt();
       const f = pickAudio(formats, quality) || pickAudio(formats, "auto");
-      const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: UA_ANDROID };
+      const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: ua || UA_ANDROID };
       streamCache.set(key, out);
       return out;
     } catch (e) { lastErr = e; }
