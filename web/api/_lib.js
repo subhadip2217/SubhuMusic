@@ -468,18 +468,21 @@ export async function diagStream(videoId) {
       return { client: name, error: String(e.message || e) };
     }
   };
-  const potRun = async (label, makeCtx, ua, headerName, version, bindingMode, host = "www.youtube.com") => {
+  const potRun = async (label, makeCtx, ua, headerName, version, bindingMode, host = "www.youtube.com", placement = "playback") => {
     try {
       const { minter, visitorData } = await getWebPoMinter();
       const binding = bindingMode === "session" ? visitorData : videoId;
       const poToken = await minter.mintAsWebsafeString(binding);
       const ctx = makeCtx();
       ctx.client.visitorData = visitorData;
-      const data = await innertube("player", {
+      const payload = {
         context: ctx, videoId,
-        playbackContext: { contentPlaybackContext: { vis: 0, splay: false }, serviceIntegrityDimensions: { poToken } },
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
         racyCheckOk: true, contentCheckOk: true,
-      }, {
+      };
+      if (placement === "playback") payload.playbackContext.serviceIntegrityDimensions = { poToken };
+      else payload.serviceIntegrityDimensions = { poToken };
+      const data = await innertube("player", payload, {
         host, timeoutMs: 15000,
         headers: { "User-Agent": ua, "X-YouTube-Client-Name": headerName, "X-YouTube-Client-Version": version },
       });
@@ -514,9 +517,11 @@ export async function diagStream(videoId) {
     potRun("IOS+POT(session)", iosCtx, UA_IOS, "5", "20.10.4", "session"),
     potRun("WEB_REMIX+POT(content)", webRemixCtx, UA_WEB_REMIX, "67", "1.20260531.05.00", "content", "music.youtube.com"),
     potRun("WEB+POT(content)", () => ({ client: { clientName: "WEB", clientVersion: "2.20240726.03.01", platform: "DESKTOP", hl: "en", gl: "IN" } }), UA_DESKTOP, "1", "2.20240726.03.01", "content"),
+    potRun("ANDROID_VR+POT(session@toplevel)", androidVrCtx, UA_ANDROID_VR, "28", "1.65.10", "session", "www.youtube.com", "toplevel"),
+    potRun("ANDROID+POT(session@toplevel)", androidCtx, UA_ANDROID, "3", "20.10.38", "session", "www.youtube.com", "toplevel"),
     mintMetaRun(),
     ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
-    ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu"].map(invidiousRun),
+    ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu", "https://yt.chocolatemoo53.com", "https://invidious.tiekoetter.com"].map(invidiousRun),
     ...["https://rue-cobalt.xenon.zone", "https://cobaltapi.cjs.nz", "https://bergung-api.hoffnungfuerdiezukunft.net", "https://download.cloudwaddie.com", "https://api.cobalt.hackclub.com", "https://cobalt-api.wbreiler.com"].map(cobaltRun),
   ]);
 }
