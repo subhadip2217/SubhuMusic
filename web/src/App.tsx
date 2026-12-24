@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, ResolveAttemptResult, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed, RESOLVER_BUILD,
+  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed, RESOLVER_BUILD, setCustomResolver,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -220,7 +220,7 @@ function AppMain() {
   const defaultSleepAppliedRef = useRef(false);
 
   /* ---------- persisted state ---------- */
-  useEffect(() => { save("sm_settings", settings); }, [settings]);
+  useEffect(() => { save("sm_settings", settings); setCustomResolver(settings.resolverUrl); }, [settings]);
   useEffect(() => { save("sm_favs", favs.map(sanitizeTrack)); }, [favs]);
   useEffect(() => { save("sm_playlists", playlists.map((p) => ({ ...p, tracks: p.tracks.map(sanitizeTrack) }))); }, [playlists]);
   useEffect(() => { save("sm_history", history.slice(0, 200).map((h) => ({ ...h, track: sanitizeTrack(h.track) }))); }, [history]);
@@ -1277,6 +1277,11 @@ function AppMain() {
               <option value="auto">Auto (recommended)</option>
               <option value="low">Data saver</option>
             </select>
+          </div>
+          <div className="setting-row">
+            <div className="lbl"><b>Self-hosted resolver URL</b><span>Optional home resolver for tracks YouTube blocks on servers — see resolver/README.md in the repo</span></div>
+            <input className="mini-input" style={{ width: 220 }} placeholder="https://xxxx.trycloudflare.com" value={settings.resolverUrl}
+              onChange={(e) => setSettings((s) => ({ ...s, resolverUrl: e.target.value }))} />
           </div>
           <div className="setting-row">
             <div className="lbl"><b>Default sleep timer</b><span>Starts when a song plays</span></div>

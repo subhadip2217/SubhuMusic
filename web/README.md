@@ -110,3 +110,18 @@ InnerTube key the Android app ships with (server-side only).
   empty state.
 
 Made with ❤️ — SubhuMusic · [Android app](https://github.com/subhadip2217/SubhuMusic/releases/latest) · [Cinematic site](https://subhumusic.vercel.app/)
+
+## Self-hosted resolver (optional — for server-blocked tracks)
+
+Some tracks (many Indian film songs) cannot be resolved from any
+data-center IP: YouTube hard-blocks them (verified live from Vercel
+US/Mumbai egress, with and without valid PO tokens), browsers cannot
+call YouTube's API directly (no CORS grant), and the public
+Piped/Invidious/Cobalt instances are dead or auth-walled. For those
+tracks, run the tiny resolver in [`../resolver`](../resolver/README.md)
+on your own home network (Node or Docker + a free Cloudflare quick
+tunnel), then paste its `https://…trycloudflare.com` URL into
+**Settings → Playback → Self-hosted resolver URL**. The app then
+resolves those tracks from your residential IP first. Everything else
+keeps using the hosted serverless resolver as before. Still totally
+ad-free: the resolver only returns direct YouTube audio URLs.

@@ -1,0 +1,10 @@
+services:
+  resolver:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --url http://resolver:8080
+    depends_on:
+      - resolver
