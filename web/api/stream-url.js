@@ -8,7 +8,7 @@ export default async function handler(req, res) {
     if (!videoId) return sendJson(res, 400, { error: "missing videoId" });
     if (q(req).get("diag") === "1") {
       const results = await diagStream(videoId);
-      return sendJson(res, 200, { videoId, results });
+      return sendJson(res, 200, { videoId, region: process.env.VERCEL_REGION || null, results });
     }
     const s = await resolveStream(videoId, quality);
     return sendJson(res, 200, { url: s.url, mimeType: s.mimeType, bitrate: s.bitrate, expiresAt: s.expiresAt });
