@@ -537,7 +537,7 @@ function AppMain() {
     const why = cur.source === "online"
       ? (isCustomResolverConfigured()
           ? "Couldn't play — your home resolver didn't answer. Check Settings → Playback, then try again."
-          : "YouTube blocks this song on servers. Add your home resolver in Settings → Playback to play it (see resolver/README.md).")
+          : "YouTube blocks this song on the web version. It plays in the SubhuMusic Android app.")
       : (resolveErrorRef.current || "Couldn't play this track. It may be unavailable in your region.");
     if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
       showToast(`${why} Skipping…`);
