@@ -386,10 +386,32 @@ export async function diagStream(videoId) {
       return { client: name, error: String(e.message || e) };
     }
   };
+  const cobaltRun = async (inst) => {
+    const name = `COBALT:${new URL(inst).host}`;
+    try {
+      const res = await fetch(`${inst}/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "audio", audioFormat: "opus" }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => null);
+      return {
+        client: name,
+        playability: `HTTP ${res.status}`,
+        reason: data?.status ? `status=${data.status}` : (data?.error?.code ? `error=${data.error.code}` : null),
+        formats: data?.url ? 1 : 0,
+        audioWithUrl: data?.url ? 1 : 0,
+      };
+    } catch (e) {
+      return { client: name, error: String(e.message || e) };
+    }
+  };
   return Promise.all([
     ...clients.map(run),
     ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
     ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu"].map(invidiousRun),
+    ...["https://rue-cobalt.xenon.zone", "https://cobaltapi.cjs.nz", "https://bergung-api.hoffnungfuerdiezukunft.net", "https://download.cloudwaddie.com", "https://api.cobalt.hackclub.com", "https://cobalt-api.wbreiler.com"].map(cobaltRun),
   ]);
 }
 
