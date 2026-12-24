@@ -1,20 +1,25 @@
 # SubhuMusic Web — ad-free web player
 
-This folder is the **web version of the SubhuMusic Android app**, living on
-the `web-version` branch of
+This folder (`web/` at the repo root) is the **web version of the SubhuMusic
+Android app**, living on the `web-player` branch of
 [`subhadip2217/SubhuMusic`](https://github.com/subhadip2217/SubhuMusic).
 Nothing on `master` (the Android app) is changed by this branch — every file
 here is new, under `web/`.
+
+**Live:** https://subhumusic-web.vercel.app
 
 ## Totally ad-free
 
 - No ad networks, no sponsored slots, no analytics/trackers, no third-party
   scripts. The only requests are to this project's own `/api/*` functions,
-  artwork CDNs, and LRCLIB for lyrics.
+  artwork image hosts, and LRCLIB for lyrics.
+- `vercel.json` sends a strict **Content-Security-Policy**
+  (`script-src 'self'`, `object-src 'none'`, `frame-src 'none'`, …) so no ad
+  or tracker script can load even if one were ever added by mistake.
 - Playback is **audio-only**: the server resolves the audio stream exactly
-  like the APK does (InnerTube `ANDROID`/`IOS` clients, see
+  like the APK does (InnerTube `ANDROID`/`IOS`/`IOS_PRODUCER` clients, see
   `api/_lib.js`) and proxies the bytes with HTTP Range support, so there is
-  no video ad can ever be inserted and seeking works.
+  no video an ad can ever be inserted into and seeking works.
 
 ## Features (mirroring the Android app)
 
@@ -25,7 +30,8 @@ here is new, under `web/`.
   volume, playback speed, autoplay/Up-Next when the queue ends
 - **Synced lyrics** — LRCLIB, tap a line to seek (Android: `LRCLIB` provider)
 - **Sleep timer** — 5/10/15/30/45/60 min or end-of-track, optional default
-- **Visualizer** — live WebAudio bars in the full player
+- **Visualizer** — live WebAudio bars in the full player (falls back to
+  animated bars for direct-CDN fallback streams)
 - **Library** — Liked songs, custom playlists (create/add/delete), History
   with play counts and stats (localStorage, like the app's Room DB)
 - **Local Music** — add files or a whole folder; ID3 title/artist/album/cover
@@ -41,25 +47,25 @@ here is new, under `web/`.
 cd web
 npm install
 npm run dev        # http://localhost:5173 (API included via Vite middleware)
-npm run build      # production build → dist/
+npm run build      # typecheck + production build → dist/
 ```
 
 ## Deploy on Vercel (separate project — does not touch the cinematic site)
 
 The existing `subhumusic-cinema` Vercel project (root `website/`, production
-branch `master`, domain `subhumusic.vercel.app`) is untouched. Create a
-**new** Vercel project for the web player:
+branch `master`, domain `subhumusic.vercel.app`) is untouched. The web player
+has its own project **`subhumusic-web`**:
 
-1. Vercel → Add New Project → import `subhadip2217/SubhuMusic`
+1. Vercel → Add New Project → import `subhadip2217/SubhuMusic` (if not already connected)
 2. **Root Directory:** `web`
-3. **Framework:** Vite (preset) — `vercel.json` already sets
-   build/output/rewrites; `api/*.js` become serverless functions automatically
-4. Set the project's **Production Branch** to `web-version` so pushes to
+3. **Framework:** Vite — `vercel.json` already sets build/output/rewrites and
+   the ad-free security headers; `api/*.js` become serverless functions automatically
+4. Set the project's **Production Branch** to `web-player` so pushes/merges to
    this branch deploy production, while `master` keeps powering the
    cinematic site. (Preview deployments work for any branch.)
 
 `web/vercel.json` is committed, so no dashboard build settings are needed
-beyond Root Directory = `web`.
+beyond Root Directory = `web` and Production Branch = `web-player`.
 
 ## API (serverless, `web/api/`)
 
@@ -75,6 +81,9 @@ beyond Root Directory = `web`.
 
 The same handlers are mounted by `vite.config.js` in dev, so local and
 Vercel behaviour match exactly.
+
+Optional env var: `YOUTUBE_INNERTUBE_API_KEY` — overrides the public
+InnerTube key the Android app ships with (server-side only).
 
 ## Notes & limits
 

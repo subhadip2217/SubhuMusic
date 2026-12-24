@@ -161,6 +161,7 @@ export default function App() {
   const origQueueRef = useRef<Track[] | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
@@ -220,7 +221,7 @@ export default function App() {
       const an = ctx.createAnalyser();
       an.fftSize = 256;
       src.connect(an); an.connect(ctx.destination);
-      audioCtxRef.current = ctx; analyserRef.current = an;
+      audioCtxRef.current = ctx; analyserRef.current = an; mediaSourceRef.current = src;
     } catch { /* visualizer falls back to synthetic bars */ }
   }, []);
 
@@ -419,7 +420,17 @@ export default function App() {
       fallbackTriedRef.current = true;
       try {
         const s = await apiStreamUrl(cur.videoId, settings.quality);
-        if (s.url) { a.src = s.url; a.load(); if (playIntentRef.current) a.play().catch(() => {}); return; }
+        if (s.url) {
+          // Direct CDN URLs are not CORS-enabled: detach the WebAudio
+          // analyser first, otherwise Chrome silences a CORS-tainted
+          // media element routed through an AudioContext. The visualizer
+          // then falls back to its animated (synthetic) bars.
+          try { mediaSourceRef.current?.disconnect(); } catch { /* noop */ }
+          analyserRef.current = null;
+          a.removeAttribute("crossorigin");
+          a.src = s.url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
+          return;
+        }
       } catch { /* fall through */ }
     }
     consecErrorsRef.current += 1;
@@ -470,7 +481,7 @@ export default function App() {
       const stored = await idbAll();
       const tracks: Track[] = await Promise.all(stored.map(async (s) => {
         const url = URL.createObjectURL(s.file);
-        const meta = await parseLocalFile(s.file, s.name).catch(() => ({}));
+        const meta = await parseLocalFile(s.file, s.name).catch((): Partial<Track> => ({}));
         const thumb = meta.thumbnail && !String(meta.thumbnail).startsWith("blob:") ? meta.thumbnail : (s.meta?.thumbnail && !String(s.meta.thumbnail).startsWith("blob:") ? s.meta.thumbnail : meta.thumbnail);
         const dur = s.meta?.duration || (await probeDuration(url).catch(() => undefined));
         return {
@@ -510,7 +521,7 @@ export default function App() {
     const added: Track[] = [];
     for (const file of audioFiles) {
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-      const meta = await parseLocalFile(file, file.name).catch(() => ({}));
+      const meta = await parseLocalFile(file, file.name).catch((): Partial<Track> => ({}));
       await idbPut({ id, file, name: file.name, size: file.size, addedAt: Date.now(), meta: { title: meta.title, artist: meta.artist, album: meta.album } });
       const url = URL.createObjectURL(file);
       const dur = await probeDuration(url).catch(() => undefined);
@@ -754,7 +765,7 @@ export default function App() {
       <div className={`song-row ${isCurrent ? "playing" : ""}`}>
         {showIndex != null ? (
           <span style={{ width: 22, textAlign: "center", color: isCurrent ? "var(--accent)" : "var(--text-faint)", fontWeight: 700, flex: "none" }}>
-            {isCurrent ? <Eq playing={isPlaying} /> : showIndex + 1}
+            {isCurrent ? <Eq playing={isPlaying} /> : (index ?? 0) + 1}
           </span>
         ) : null}
         <div className="row-art">{t.thumbnail ? <img src={t.thumbnail} alt="" loading="lazy" /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
@@ -902,7 +913,7 @@ export default function App() {
                   <span className="card-play"><Ic n="play" s={22} /></span>
                 </div>
                 <div className="card-title" style={{ fontSize: "1.05rem" }}>{searchTop.title}</div>
-                <div className="card-sub">{searchTop.artist || searchTop.subtitle}</div>
+                <div className="card-sub">{(searchTop as any).artist || (searchTop as any).subtitle}</div>
               </button>
             ) : (
               <div style={{ width: 220 }}><CollectionCard item={searchTop as Collection} /></div>
