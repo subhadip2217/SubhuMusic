@@ -65,7 +65,7 @@
   "functions": {
     "api/stream-url.js": {
       "regions": [
-        "fra1"
+        "bom1"
       ]
     },
     "api/audio.js": {
