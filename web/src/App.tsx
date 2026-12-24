@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, ResolveAttemptResult, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiStreamUrl, apiSuggestions, browserResolveDetailed, RESOLVER_BUILD, setCustomResolver,
+  AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
+  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, isCustomResolverConfigured, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -71,17 +71,6 @@ function sanitizeTrack(t: Track): Track {
     thumbnail: t.thumbnail && t.thumbnail.startsWith("blob:") ? undefined : t.thumbnail,
   };
 }
-function summarizeResolve(results: ResolveAttemptResult[]): string {
-  const failures = results.filter((r) => !r.ok);
-  // YouTube client attempts are the informative ones; Piped fallbacks
-  // (frequently dead instances) must not crowd them out of the toast.
-  failures.sort((a, b) => Number(a.client.startsWith("PIPED")) - Number(b.client.startsWith("PIPED")));
-  return failures
-    .slice(0, 3)
-    .map((r) => `${r.client}: ${r.error || r.playability || "failed"}`)
-    .join(" · ");
-}
-
 function shuffleArr<T>(arr: T[]): T[] {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
@@ -348,27 +337,35 @@ function AppMain() {
       if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
       return;
     }
-    // Online tracks: resolve the audio-only stream from the user's own
-    // connection first. Serverless egress IPs (Vercel datacenter) are
-    // bot-checked by YouTube on every player client ("Sign in to confirm
-    // you're not a bot" — verified live via /api/stream-url?diag=1), while
-    // residential connections are not. The server proxy remains as a
-    // fallback for environments where browser resolution is unavailable.
+    // Online tracks: play immediately through the hosted server proxy
+    // (/api/audio), which resolves server-side and streams using the same
+    // egress IP — most tracks start instantly this way. Browser-direct
+    // InnerTube resolution was proven dead on real devices (no CORS
+    // grant: every attempt fails) and blocked playback for 8-30s while
+    // timing out, so it now lives only in the ?diag=playback page.
+    // Tracks YouTube hard-blocks from datacenter IPs need the optional
+    // home resolver (Settings → Playback): when configured, try it first
+    // with a short timeout so a powered-off home PC can't stall playback.
     let cancelled = false;
     (async () => {
-      const det = resolved.videoId
-        ? await browserResolveDetailed(resolved.videoId)
-        : { url: null, results: [] as ResolveAttemptResult[] };
-      const direct = det.url;
-      if (cancelled || !audioRef.current) return;
-      resolveErrorRef.current = direct ? null : summarizeResolve(det.results) || resolveErrorRef.current;
-      if (direct) {
-        detachAnalyser();
-        audio.removeAttribute("crossorigin");
-        audio.src = direct;
-      } else {
-        audio.src = `/api/audio?videoId=${encodeURIComponent(resolved.videoId || "")}&quality=${settings.quality}`;
+      const videoId = resolved.videoId || "";
+      if (videoId && isCustomResolverConfigured()) {
+        const url = await resolveViaCustomResolver(videoId, 6000).catch(() => null);
+        if (cancelled || !audioRef.current) return;
+        if (url) {
+          resolveErrorRef.current = null;
+          // Direct CDN URL resolved from the home network: detach the
+          // analyser so Chrome doesn't silence a CORS-tainted element.
+          detachAnalyser();
+          audio.removeAttribute("crossorigin");
+          audio.src = url;
+          audio.load();
+          if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+          return;
+        }
       }
+      if (cancelled || !audioRef.current) return;
+      audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
     })();
@@ -522,27 +519,32 @@ function AppMain() {
         a.removeAttribute("crossorigin");
         a.src = url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
       };
-      // 1) Resolve from the user's own connection (residential IPs are
-      //    not bot-flagged the way Vercel datacenter IPs can be).
-      try {
-        const det = await browserResolveDetailed(cur.videoId);
-        if (det.url) { resolveErrorRef.current = null; playDirect(det.url); return; }
-        resolveErrorRef.current = summarizeResolve(det.results) || resolveErrorRef.current;
-      } catch { /* fall through to server-resolved URL */ }
-      // 2) Server-resolved direct URL as a second chance.
-      try {
-        const s2 = await apiStreamUrl(cur.videoId, settings.quality);
-        if (s2.url) { playDirect(s2.url); return; }
-      } catch { /* fall through */ }
+      // 1) Home resolver (if configured) — the only path for tracks
+      //    YouTube blocks from datacenter IPs. A server-resolved direct
+      //    URL can't be used here: googlevideo URLs are IP-locked to the
+      //    server that requested them, so they 403 from this device.
+      if (isCustomResolverConfigured()) {
+        const url = await resolveViaCustomResolver(cur.videoId, 8000).catch(() => null);
+        if (url) { resolveErrorRef.current = null; playDirect(url); return; }
+      }
+      // 2) Retry the server proxy once (it re-resolves fresh each time).
+      a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
+      a.load();
+      if (playIntentRef.current) a.play().catch(() => {});
+      return;
     }
     consecErrorsRef.current += 1;
-    const why = resolveErrorRef.current;
+    const why = cur.source === "online"
+      ? (isCustomResolverConfigured()
+          ? "Couldn't play — your home resolver didn't answer. Check Settings → Playback, then try again."
+          : "YouTube blocks this song on servers. Add your home resolver in Settings → Playback to play it (see resolver/README.md).")
+      : (resolveErrorRef.current || "Couldn't play this track. It may be unavailable in your region.");
     if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
-      showToast(why ? `Couldn't play (${why.slice(0, 150)}) — skipping` : "That track couldn't play — skipping");
+      showToast(`${why} Skipping…`);
       void advance("auto");
     } else {
       setIsPlaying(false);
-      showToast(why ? `Couldn't play this track (${why.slice(0, 150)}).` : "Couldn't play this track. It may be unavailable in your region.");
+      showToast(why);
     }
   };
 

@@ -190,7 +190,7 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "custom-resolver-v3";
+export const RESOLVER_BUILD = "server-first-v4";
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
 // (any HTTP status): googleapis text/plain (simple request), googleapis
@@ -259,7 +259,20 @@ export function setCustomResolver(url: string): void {
   customResolverBase = (url || "").trim().replace(/\/+$/, "");
 }
 
-async function customResolverAttempt(videoId: string): Promise<ResolveAttemptResult> {
+export function isCustomResolverConfigured(): boolean {
+  return !!customResolverBase;
+}
+
+// Home-resolver-only resolution for the playback path. Returns null fast
+// when no resolver is configured; otherwise tries it with a short timeout
+// so playback never stalls waiting on a powered-off home PC.
+export async function resolveViaCustomResolver(videoId: string, timeoutMs = 6000): Promise<string | null> {
+  if (!customResolverBase) return null;
+  const r = await customResolverAttempt(videoId, timeoutMs);
+  return r.ok && r.url ? r.url : null;
+}
+
+async function customResolverAttempt(videoId: string, timeoutMs = 20000): Promise<ResolveAttemptResult> {
   const name = "CUSTOM_RESOLVER";
   try {
     const r = await fetchTimeout(`${customResolverBase}/resolve`, {
@@ -267,7 +280,7 @@ async function customResolverAttempt(videoId: string): Promise<ResolveAttemptRes
       credentials: "omit",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ videoId }),
-    }, 20000);
+    }, timeoutMs);
     if (!r.ok) return { client: name, ok: false, error: `resolver HTTP ${r.status}` };
     const d: any = await r.json().catch(() => null);
     if (!d?.url) return { client: name, ok: false, error: d?.error || "no url in resolver response" };
