@@ -1281,9 +1281,33 @@ function AppMain() {
             </select>
           </div>
           <div className="setting-row">
-            <div className="lbl"><b>Self-hosted resolver URL</b><span>Optional home resolver for tracks YouTube blocks on servers — see resolver/README.md in the repo</span></div>
+            <div className="lbl"><b>Self-hosted resolver URL</b><span>For songs YouTube blocks on servers — run the free resolver on your computer or phone (steps below), then paste its URL here</span></div>
             <input className="mini-input" style={{ width: 220 }} placeholder="https://xxxx.trycloudflare.com" value={settings.resolverUrl}
               onChange={(e) => setSettings((s) => ({ ...s, resolverUrl: e.target.value }))} />
+          </div>
+          <div style={{ padding: "0 0 14px" }}>
+            <details>
+              <summary style={{ cursor: "pointer", color: "var(--text-dim)", fontSize: ".9rem", padding: "6px 0" }}>
+                How to set this up — computer (2 min) or your Android phone
+              </summary>
+              <div style={{ display: "grid", gap: 12, fontSize: ".88rem", lineHeight: 1.55, color: "var(--text-dim)", paddingTop: 8 }}>
+                <div>
+                  <b style={{ color: "var(--text)" }}>Computer</b> — install Docker, then in the repo's <code>resolver/</code> folder run <code>docker compose up -d</code>. Or with Node 22 + cloudflared installed: <code>npm install &amp;&amp; npm start</code>, then <code>cloudflared tunnel --url http://localhost:8080</code>.
+                </div>
+                <div>
+                  <b style={{ color: "var(--text)" }}>Android phone (Termux, free from F-Droid)</b> — install Termux, open it, run:
+                  <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", background: "var(--surface-2)", borderRadius: 10, padding: 10, margin: "8px 0 0", fontSize: ".8rem", overflowX: "auto" }}>{`pkg update -y && pkg install -y nodejs git
+git clone https://github.com/subhadip2217/SubhuMusic.git
+cd SubhuMusic/resolver && npm install
+curl -L -o $PREFIX/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+chmod +x $PREFIX/bin/cloudflared
+termux-wake-lock
+npm start`}</pre>
+                  Then swipe from the left edge → <b>New session</b> and run <code>cloudflared tunnel --url http://localhost:8080</code>.
+                </div>
+                <div>Copy the <code>https://xxxx.trycloudflare.com</code> URL from cloudflared, paste it in the box above and save. Keep the computer / Termux running while you listen. Full guide: <code>resolver/README.md</code> in the repo.</div>
+              </div>
+            </details>
           </div>
           <div className="setting-row">
             <div className="lbl"><b>Default sleep timer</b><span>Starts when a song plays</span></div>

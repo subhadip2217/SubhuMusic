@@ -37,6 +37,28 @@ request. It returns the direct audio URL; the app plays it. Nothing else.
 4. Copy the `https://…trycloudflare.com` URL from cloudflared's output
    into SubhuMusic Web's resolver URL setting (same as above).
 
+## Option C — Android phone with Termux (no computer needed)
+
+1. Install **Termux** from F-Droid (https://f-droid.org/packages/com.termux/),
+   then open it and run:
+   ```
+   pkg update -y && pkg install -y nodejs git
+   git clone https://github.com/subhadip2217/SubhuMusic.git
+   cd SubhuMusic/resolver && npm install
+   curl -L -o $PREFIX/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+   chmod +x $PREFIX/bin/cloudflared
+   termux-wake-lock
+   npm start
+   ```
+2. Swipe in from the left edge → **New session**, then run:
+   ```
+   cloudflared tunnel --url http://localhost:8080
+   ```
+3. Copy the `https://xxxx.trycloudflare.com` URL from cloudflared into
+   SubhuMusic Web → **Settings → Playback → Self-hosted resolver URL**,
+   save, and play a song. Keep Termux open (and the phone charging) while
+   listening; the tunnel URL changes if you restart cloudflared.
+
 ## Notes
 
 - **Keep the computer on** (and online) while listening. Stop it and
