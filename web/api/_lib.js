@@ -334,6 +334,67 @@ export function pickAudio(formats, quality) {
 // Diagnostic: per-client player results (status/reason/format counts, no
 // stream URLs) — used by /api/stream-url?diag=1 to see why resolution
 // succeeds or fails from a given egress IP (e.g. Vercel datacenter).
+// ---------- PO-token minting (BgUtils, lazily imported) ----------
+// Mints WebPO tokens the same way YouTube's web player does: fetch the
+// BotGuard challenge from the homepage, run the interpreter VM, snapshot
+// with a webPoSignalOutput collector, exchange for an integrity token,
+// then mint content/session-bound PO tokens. Cached per warm instance
+// (integrity tokens live ~hours); minting itself is per-binding cheap.
+let _poMinterPromise = null;
+async function getWebPoMinter() {
+  if (_poMinterPromise) return _poMinterPromise;
+  _poMinterPromise = (async () => {
+    const [{ JSDOM }, { BotGuardClient }, { buildURL, parseLooseJSON, getHeaders, USER_AGENT }, { WebPoMinter }] = await Promise.all([
+      import("jsdom"),
+      import("bgutils-js/botguard"),
+      import("bgutils-js/utils"),
+      import("bgutils-js/webpo"),
+    ]);
+    const dom = new JSDOM("<!DOCTYPE html><html><head><title></title></head><body></body></html>", {
+      url: "https://www.youtube.com", referrer: "https://www.youtube.com/", userAgent: USER_AGENT,
+    });
+    const pageRes = await fetch("https://www.youtube.com", {
+      headers: { accept: "*/*", "accept-language": "en-US,en;q=0.7", "user-agent": USER_AGENT },
+      signal: AbortSignal.timeout(12000),
+    });
+    const pageHtml = await pageRes.text();
+    const ytConfig = pageHtml.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
+    if (!ytConfig) throw new Error("ytcfg not found in homepage");
+    dom.window.yt = { config_: JSON.parse(ytConfig) };
+    Object.assign(globalThis, {
+      yt: dom.window.yt, window: dom.window, document: dom.window.document,
+      location: dom.window.location, origin: dom.window.origin,
+    });
+    if (!("navigator" in globalThis)) Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator });
+    const m = pageHtml.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
+    if (!m) throw new Error("BotGuard challenge not found in homepage");
+    const challenge = parseLooseJSON(m[1]).R;
+    const bgc = challenge?.bgChallenge;
+    if (!bgc) throw new Error("no bgChallenge in attestation data");
+    const interpreterUrl = bgc.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+    const js = await (await fetch(`https:${interpreterUrl}`, { signal: AbortSignal.timeout(12000) })).text();
+    if (!js) throw new Error("empty BotGuard interpreter");
+    new Function(js)();
+    const client = await BotGuardClient.create({ program: bgc.program, globalName: bgc.globalName, globalObject: globalThis });
+    const webPoSignalOutput = [];
+    const botguardResponse = await client.snapshot({ webPoSignalOutput });
+    const itRes = await fetch(buildURL("GenerateIT", true), {
+      method: "POST", headers: getHeaders(),
+      body: JSON.stringify(["O43z0dpjhgX20SCx4KAo", botguardResponse]),
+      signal: AbortSignal.timeout(12000),
+    });
+    const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await itRes.json();
+    if (!integrityToken) throw new Error("GenerateIT returned no integrityToken");
+    return WebPoMinter.create({ integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
+  })();
+  _poMinterPromise.catch(() => { _poMinterPromise = null; });
+  return _poMinterPromise;
+}
+function randomVisitorData() {
+  const rnd = () => globalThis.crypto.randomUUID().replace(/-/g, "");
+  return (rnd() + rnd()).slice(0, 64);
+}
+
 export async function diagStream(videoId) {
   const clients = [
     ["ANDROID", androidCtx(), UA_ANDROID],
@@ -392,14 +453,14 @@ export async function diagStream(videoId) {
       const res = await fetch(`${inst}/`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "audio", audioFormat: "opus" }),
+        body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "audio", audioFormat: "opus", localProcessing: "disabled" }),
         signal: AbortSignal.timeout(15000),
       });
       const data = await res.json().catch(() => null);
       return {
         client: name,
         playability: `HTTP ${res.status}`,
-        reason: data?.status ? `status=${data.status}` : (data?.error?.code ? `error=${data.error.code}` : null),
+        reason: data?.error?.code ? `error=${data.error.code}` : (data?.status ? `status=${data.status}` : null),
         formats: data?.url ? 1 : 0,
         audioWithUrl: data?.url ? 1 : 0,
       };
@@ -407,8 +468,44 @@ export async function diagStream(videoId) {
       return { client: name, error: String(e.message || e) };
     }
   };
+  const potRun = async (bindingMode, placement) => {
+    const name = `ANDROID_VR+POT(${bindingMode}@${placement})`;
+    try {
+      const minter = await getWebPoMinter();
+      const visitorData = randomVisitorData();
+      const binding = bindingMode === "session" ? visitorData : videoId;
+      const poToken = await minter.mintAsWebsafeString(binding);
+      const ctx = androidVrCtx();
+      ctx.client.visitorData = visitorData;
+      const payload = {
+        context: ctx, videoId,
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
+        racyCheckOk: true, contentCheckOk: true,
+      };
+      if (placement === "playback") payload.playbackContext.serviceIntegrityDimensions = { poToken };
+      else payload.serviceIntegrityDimensions = { poToken };
+      const data = await innertube("player", payload, {
+        host: "www.youtube.com", timeoutMs: 15000,
+        headers: { "User-Agent": UA_ANDROID_VR, "X-YouTube-Client-Name": "28", "X-YouTube-Client-Version": "1.65.10" },
+      });
+      const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])];
+      return {
+        client: name,
+        playability: data.playabilityStatus?.status || null,
+        reason: data.playabilityStatus?.reason || null,
+        formats: formats.length,
+        audioWithUrl: formats.filter((f) => f.url && f.mimeType?.startsWith("audio/")).length,
+        audioCiphered: formats.filter((f) => f.signatureCipher && f.mimeType?.startsWith("audio/")).length,
+      };
+    } catch (e) {
+      return { client: name, error: String(e.message || e).slice(0, 200) };
+    }
+  };
   return Promise.all([
     ...clients.map(run),
+    potRun("session", "playback"),
+    potRun("content", "playback"),
+    potRun("session", "toplevel"),
     ...["https://piped.video", "https://piped.adminforge.de", "https://piped.privacy.com.de", "https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"].map(pipedRun),
     ...["https://inv.nadeko.net", "https://invidious.privacyredirect.com", "https://invidious.nerdvpn.de", "https://yt.artemislena.eu"].map(invidiousRun),
     ...["https://rue-cobalt.xenon.zone", "https://cobaltapi.cjs.nz", "https://bergung-api.hoffnungfuerdiezukunft.net", "https://download.cloudwaddie.com", "https://api.cobalt.hackclub.com", "https://cobalt-api.wbreiler.com"].map(cobaltRun),
