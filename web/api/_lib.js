@@ -322,6 +322,38 @@ export function pickAudio(formats, quality) {
   return formats.slice().sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
 }
 
+// Diagnostic: per-client player results (status/reason/format counts, no
+// stream URLs) — used by /api/stream-url?diag=1 to see why resolution
+// succeeds or fails from a given egress IP (e.g. Vercel datacenter).
+export async function diagStream(videoId) {
+  const clients = [
+    ["ANDROID", androidCtx(), UA_ANDROID],
+    ["ANDROID_VR", androidVrCtx(), UA_ANDROID_VR],
+    ["IOS", iosCtx(), UA_IOS],
+    ["IOS_PRODUCER", iosProducerCtx(), UA_IOS_PRODUCER],
+  ];
+  const run = async ([name, ctx, ua]) => {
+    try {
+      const data = await innertube("player", {
+        context: ctx, videoId,
+        playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
+        racyCheckOk: true, contentCheckOk: true,
+      }, { host: "www.youtube.com", timeoutMs: 12000, headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", ANDROID_VR: "28", IOS_PRODUCER: "92" })[name] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
+      const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])];
+      return {
+        client: name,
+        playability: data.playabilityStatus?.status || null,
+        reason: data.playabilityStatus?.reason || null,
+        formats: formats.length,
+        audioWithUrl: formats.filter((f) => f.url && f.mimeType?.startsWith("audio/")).length,
+      };
+    } catch (e) {
+      return { client: name, error: String(e.message || e) };
+    }
+  };
+  return Promise.all(clients.map(run));
+}
+
 export async function resolveStream(videoId, quality = "auto") {
   const key = videoId + ":" + quality;
   const hit = streamCache.get(key);
