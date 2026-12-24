@@ -1,0 +1,376 @@
+// SubhuMusic Web — shared types, API client, lyrics, local files, storage.
+export type Source = "online" | "local";
+
+export interface Track {
+  id: string; // videoId for online, local:<idb id or file hash> for local
+  videoId?: string;
+  title: string;
+  artist: string;
+  artistId?: string;
+  album?: string;
+  albumId?: string;
+  duration?: number; // seconds
+  durationLabel?: string;
+  thumbnail?: string;
+  source: Source;
+  localId?: string;
+  localUrl?: string; // object URL (session only)
+  explicit?: boolean;
+  isVideo?: boolean;
+}
+
+export interface Collection {
+  kind: "album" | "playlist" | "artist" | "podcast";
+  id: string;
+  browseId: string;
+  title: string;
+  subtitle?: string;
+  thumbnail?: string;
+}
+
+export type AnyItem = (Track & { kind?: string }) | (Collection & { kind: string });
+
+export interface Shelf { title: string; items: AnyItem[] }
+export interface Playlist { id: string; name: string; tracks: Track[]; createdAt: number }
+export interface HistoryEntry { track: Track; playedAt: number; plays: number }
+
+export interface Settings {
+  preset: string;
+  amoled: boolean;
+  dynamicAlbum: boolean;
+  density: "Compact" | "Comfortable" | "Large";
+  visualizer: boolean;
+  quality: "high" | "auto" | "low";
+  displayName: string;
+  sleepDefault: number; // minutes, 0 = off
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  preset: "Ocean",
+  amoled: true,
+  dynamicAlbum: false,
+  density: "Comfortable",
+  visualizer: true,
+  quality: "auto",
+  displayName: "",
+  sleepDefault: 0,
+};
+
+// Exact accent presets from the Android app (ui/theme/Theme.kt)
+export const PRESETS: Record<string, string> = {
+  Ocean: "#6FA8FF",
+  Violet: "#B69CFF",
+  Emerald: "#62C9A2",
+  Amber: "#FFC36F",
+  Rose: "#FF8FA3",
+  Monochrome: "#C9CDD4",
+  Crimson: "#D94A65",
+  Teal: "#36B9A8",
+  Cyan: "#43B8D2",
+  Indigo: "#6475E9",
+  Lime: "#9FBF42",
+  Graphite: "#8A939F",
+};
+
+export function fmtTime(sec?: number): string {
+  if (sec == null || !isFinite(sec)) return "--:--";
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+}
+
+export function timeAgo(ts: number): string {
+  const d = Date.now() - ts;
+  const min = Math.floor(d / 60000);
+  if (min < 1) return "just now";
+  if (min < 60) return `${min}m ago`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h}h ago`;
+  const days = Math.floor(h / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+export function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace("#", "");
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+export function rgba(hex: string, a: number): string {
+  const [r, g, b] = hexToRgb(hex);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+// ---------- API client (serverless functions in web/api) ----------
+async function getJson<T>(url: string): Promise<T> {
+  const r = await fetch(url);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((data as any).error || `Request failed (${r.status})`);
+  return data as T;
+}
+
+export function apiHome() {
+  return getJson<{ shelves: Shelf[]; items: AnyItem[] }>("/api/home");
+}
+export function apiSearch(q: string, filter = "all") {
+  return getJson<{ items: AnyItem[]; top: AnyItem | null }>(`/api/search?q=${encodeURIComponent(q)}&filter=${filter}`);
+}
+export function apiBrowse(browseId: string) {
+  return getJson<{ header: any; items: AnyItem[]; shelves: Shelf[] }>(`/api/browse?browseId=${encodeURIComponent(browseId)}`);
+}
+export function apiSuggestions(q: string) {
+  return getJson<{ suggestions: string[]; items: AnyItem[] }>(`/api/suggestions?q=${encodeURIComponent(q)}`);
+}
+export function apiNext(videoId: string) {
+  return getJson<{ items: AnyItem[] }>(`/api/next?videoId=${encodeURIComponent(videoId)}`);
+}
+export function apiStreamUrl(videoId: string, quality: string) {
+  return getJson<{ url: string; mimeType?: string }>(`/api/stream-url?videoId=${encodeURIComponent(videoId)}&quality=${quality}`);
+}
+
+export function isSong(item: AnyItem | null | undefined): item is Track {
+  return !!item && ((item as any).kind === "song" || !!(item as any).videoId);
+}
+
+export function toTrack(item: AnyItem): Track {
+  const i: any = item;
+  return {
+    id: i.videoId || i.id,
+    videoId: i.videoId,
+    title: i.title,
+    artist: i.artist || "Unknown artist",
+    artistId: i.artistId,
+    album: i.album,
+    albumId: i.albumId,
+    duration: i.duration,
+    durationLabel: i.durationLabel,
+    thumbnail: i.thumbnail,
+    source: "online",
+    explicit: i.explicit,
+    isVideo: i.isVideo,
+  };
+}
+
+// ---------- Lyrics (LRCLIB — same idea as Android LyricsRepository) ----------
+export interface LyricLine { time: number | null; text: string }
+
+export function parseLrc(text: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  for (const raw of text.split("\n")) {
+    const m = raw.match(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/);
+    if (m) {
+      const time = Number(m[1]) * 60 + Number(m[2]) + Number(m[3] || 0) / (m[3]?.length === 2 ? 100 : 1000);
+      const txt = raw.replace(/\[[^\]]*\]/g, "").trim();
+      lines.push({ time, text: txt });
+    } else if (raw.trim()) {
+      lines.push({ time: null, text: raw.trim() });
+    }
+  }
+  return lines.sort((a, b) => (a.time ?? -1) - (b.time ?? -1));
+}
+
+function cleanForLyrics(title: string): string {
+  return title
+    .replace(/\((official|lyrics?|audio|video|music|visualizer|hd|4k)[^)]*\)/gi, "")
+    .replace(/\[(official|lyrics?|audio|video|music)[^\]]*\]/gi, "")
+    .replace(/official\s+(audio|video|music\s*video|lyrics?)/gi, "")
+    .trim();
+}
+
+export async function fetchLyrics(track: Track): Promise<{ lines: LyricLine[]; synced: boolean } | null> {
+  const title = cleanForLyrics(track.title);
+  const artist = (track.artist || "").split("•")[0].trim();
+  // /api/get gives the best (exact duration) match first when possible
+  try {
+    const qs = new URLSearchParams({ track_name: title, artist_name: artist });
+    if (track.duration) qs.set("duration", String(Math.round(track.duration)));
+    const r = await fetch(`https://lrclib.net/api/get?${qs}`);
+    if (r.ok) {
+      const d = await r.json();
+      if (d.syncedLyrics) return { lines: parseLrc(d.syncedLyrics), synced: true };
+      if (d.plainLyrics) return { lines: parseLrc(d.plainLyrics), synced: false };
+    }
+  } catch { /* fall through to search */ }
+  try {
+    const qs = new URLSearchParams({ track_name: title, artist_name: artist });
+    const r = await fetch(`https://lrclib.net/api/search?${qs}`);
+    if (!r.ok) return null;
+    const arr: any[] = await r.json();
+    if (!arr.length) return null;
+    const pick = arr.find((x) => x.syncedLyrics) || arr[0];
+    if (pick.syncedLyrics) return { lines: parseLrc(pick.syncedLyrics), synced: true };
+    if (pick.plainLyrics) return { lines: parseLrc(pick.plainLyrics), synced: false };
+  } catch { /* offline */ }
+  return null;
+}
+
+// ---------- localStorage ----------
+export function load<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch { return fallback; }
+}
+export function save(key: string, value: unknown) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* quota */ }
+}
+
+// ---------- IndexedDB for local music files (persist like Android's Room/local library) ----------
+const DB_NAME = "subhumusic-web";
+const STORE = "localFiles";
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(STORE, { keyPath: "id" }); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export interface StoredLocal { id: string; file: Blob; name: string; size: number; addedAt: number; meta?: Partial<Track> }
+
+export async function idbAll(): Promise<StoredLocal[]> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction(STORE).objectStore(STORE).getAll();
+      req.onsuccess = () => resolve((req.result as StoredLocal[]).sort((a, b) => a.addedAt - b.addedAt));
+      req.onerror = () => reject(req.error);
+    });
+  } catch { return []; }
+}
+export async function idbPut(rec: StoredLocal): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, "readwrite");
+      tx.objectStore(STORE).put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch { /* private mode etc. — file still plays this session */ }
+}
+export async function idbDelete(id: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE, "readwrite");
+      tx.objectStore(STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch { /* noop */ }
+}
+
+// ---------- minimal ID3v2 reader for local files (title/artist/album/cover) ----------
+export async function parseLocalFile(file: File | Blob, name: string): Promise<Partial<Track>> {
+  const meta: Partial<Track> = {};
+  try {
+    const buf = new Uint8Array(await file.slice(0, 1024 * 1024).arrayBuffer());
+    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) { // "ID3"
+      const size = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+      let p = 10;
+      const end = Math.min(buf.length, 10 + size);
+      const decodeText = (bytes: Uint8Array, enc: number): string => {
+        if (enc === 1) { // UTF-16 with BOM
+          try { return new TextDecoder("utf-16").decode(bytes).replace(/\0/g, "").trim(); } catch { return ""; }
+        }
+        if (enc === 2) { // UTF-16BE
+          try { return new TextDecoder("utf-16be" as any).decode(bytes).replace(/\0/g, "").trim(); } catch { return ""; }
+        }
+        return new TextDecoder("latin1").decode(bytes).replace(/\0/g, "").trim();
+      };
+      while (p + 10 <= end) {
+        const id = String.fromCharCode(buf[p], buf[p + 1], buf[p + 2], buf[p + 3]);
+        if (!id.trim()) break;
+        const fsize = ((buf[p + 4]) << 24) | (buf[p + 5] << 16) | (buf[p + 6] << 8) | buf[p + 7];
+        const data = buf.subarray(p + 10, p + 10 + fsize);
+        if (id === "TIT2" && data[0] !== undefined) meta.title = decodeText(data.subarray(1), data[0]);
+        else if (id === "TPE1" && data[0] !== undefined) meta.artist = decodeText(data.subarray(1), data[0]);
+        else if (id === "TALB" && data[0] !== undefined) meta.album = decodeText(data.subarray(1), data[0]);
+        else if (id === "APIC" && data[0] !== undefined) {
+          const enc = data[0];
+          let mimeEnd = p + 11;
+          while (mimeEnd < buf.length && buf[mimeEnd] !== 0) mimeEnd++;
+          const mime = new TextDecoder().decode(buf.subarray(p + 11, mimeEnd)) || "image/jpeg";
+          const picTypePos = mimeEnd + 1;
+          let imgStart = picTypePos + 1 + (enc === 1 || enc === 2 ? 1 : 0); // skip picture type + separator (approx for UTF-16 descriptions)
+          imgStart = picTypePos + 1;
+          // find description terminator conservatively: skip until double-zero for utf16, single for latin1
+          let i = imgStart;
+          if (enc === 1 || enc === 2) { while (i + 1 < buf.length && !(buf[i] === 0 && buf[i + 1] === 0)) i += 2; imgStart = i + 2; }
+          else { while (i < buf.length && buf[i] !== 0) i++; imgStart = i + 1; }
+          const frameEnd = p + 10 + fsize;
+          if (imgStart < frameEnd && frameEnd - imgStart < 1024 * 1024) {
+            const blob = new Blob([buf.subarray(imgStart, frameEnd).buffer as ArrayBuffer], { type: mime.includes("image") ? mime : "image/jpeg" });
+            meta.thumbnail = URL.createObjectURL(blob);
+          }
+        }
+        if (fsize <= 0) break;
+        p += 10 + fsize;
+      }
+    }
+  } catch { /* filename fallback below */ }
+  if (!meta.title) {
+    meta.title = name.replace(/\.[^.]+$/, "").replace(/[_\-]+/g, " ").replace(/\s+/g, " ").trim() || "Unknown title";
+    // "Artist - Title" filename convention
+    const m = meta.title.split(" - ");
+    if (m.length >= 2 && !meta.artist) { meta.artist = m[0].trim(); meta.title = m.slice(1).join(" - ").trim(); }
+  }
+  return meta;
+}
+
+export async function probeDuration(url: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const a = new Audio();
+    a.preload = "metadata";
+    a.src = url;
+    const done = () => resolve(isFinite(a.duration) ? a.duration : undefined);
+    a.onloadedmetadata = done;
+    a.onerror = () => resolve(undefined);
+    setTimeout(() => resolve(isFinite(a.duration) ? a.duration : undefined), 4000);
+  });
+}
+
+// Average dominant colour of artwork (for the Android app's dynamic album theme)
+const colorCache = new Map<string, string>();
+export function extractDominantColor(url: string): Promise<string | null> {
+  if (colorCache.has(url)) return Promise.resolve(colorCache.get(url) || null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas");
+        c.width = 24; c.height = 24;
+        const ctx = c.getContext("2d");
+        if (!ctx) return resolve(null);
+        ctx.drawImage(img, 0, 0, 24, 24);
+        const d = ctx.getImageData(0, 0, 24, 24).data;
+        let r = 0, g = 0, b = 0, n = 0;
+        for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
+        if (!n) return resolve(null);
+        const hex = "#" + [r / n, g / n, b / n].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+        colorCache.set(url, hex);
+        resolve(hex);
+      } catch { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+export function greeting(name: string): string {
+  const h = new Date().getHours();
+  const g = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : h < 21 ? "Good evening" : "Good night";
+  return name ? `${g}, ${name}` : g;
+}
+
+export function downloadJson(filename: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
