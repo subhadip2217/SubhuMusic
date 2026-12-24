@@ -7,6 +7,7 @@
 export const API_KEY = "AIzaSyAO_JVGg4tq4r2T5Co2t8G3oG1d1dQ"; // same key used in InnerTubeClient.kt
 const UA_ANDROID = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 const UA_IOS = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const UA_IOS_PRODUCER = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
 export function webRemixCtx() {
   return { client: { clientName: "WEB_REMIX", clientVersion: "1.20260531.05.00", hl: "en", gl: "IN" } };
@@ -16,6 +17,9 @@ function androidCtx() {
 }
 function iosCtx() {
   return { client: { clientName: "IOS", clientVersion: "20.10.4", deviceMake: "Apple", deviceModel: "iPhone16,2", osName: "iPhone OS", osVersion: "18.3.2.22D50", hl: "en", gl: "IN" } };
+}
+function iosProducerCtx() {
+  return { client: { clientName: "IOS_PRODUCER", clientVersion: "0.147.945", deviceMake: "Apple", deviceModel: "iPhone16,2", userAgent: UA_IOS_PRODUCER, osName: "iPhone", osVersion: "18.3.2.22D82", hl: "en", gl: "IN" } };
 }
 
 export async function innertube(path, payload, { host = "music.youtube.com", headers = {} } = {}) {
@@ -288,12 +292,12 @@ async function tryPlayer(ctx, ua, clientName, videoId) {
     context: ctx, videoId,
     playbackContext: { contentPlaybackContext: { vis: 0, splay: false } },
     racyCheckOk: true, contentCheckOk: true,
-  }, { host: "www.youtube.com", headers: { "User-Agent": ua, "X-YouTube-Client-Name": clientName === "ANDROID" ? "3" : "5", "X-YouTube-Client-Version": ctx.client.clientVersion } });
+  }, { host: "www.youtube.com", headers: { "User-Agent": ua, "X-YouTube-Client-Name": ({ ANDROID: "3", IOS: "5", IOS_PRODUCER: "92" })[clientName] || "3", "X-YouTube-Client-Version": ctx.client.clientVersion } });
   if (data.playabilityStatus?.status !== "OK") throw new Error(data.playabilityStatus?.reason || "not playable");
   const formats = [...(data.streamingData?.adaptiveFormats || []), ...(data.streamingData?.formats || [])]
     .filter((f) => f.url && f.mimeType?.startsWith("audio/"));
   if (!formats.length) throw new Error("no audio formats");
-  return { formats, expiresIn: Number(data.streamingData.expiresInSeconds || 21600) };
+  return { formats, expiresIn: Number(data.streamingData.expiresInSeconds || 21600), ua };
 }
 
 export function pickAudio(formats, quality) {
