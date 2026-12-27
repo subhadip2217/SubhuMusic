@@ -190,7 +190,7 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "embed-fallback-v5";
+export const RESOLVER_BUILD = "embed-handshake-v6";
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
 // (any HTTP status): googleapis text/plain (simple request), googleapis
@@ -568,7 +568,10 @@ export function extractDominantColor(url: string): Promise<string | null> {
       } catch { resolve(null); }
     };
     img.onerror = () => resolve(null);
-    img.src = url;
+    // Route through the same-origin /api/thumb proxy: direct fetches of
+    // Google image hosts can be blocked by the user's network/adblocker
+    // (and are outside our CSP connect-src), the proxy always works.
+    img.src = `/api/thumb?u=${encodeURIComponent(url)}`;
   });
 }
 
