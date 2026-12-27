@@ -190,7 +190,20 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "mirror-race-v10";
+export const RESOLVER_BUILD = "opaque-thumb-v11";
+
+// URL for the same-origin thumbnail proxy with an OPAQUE target: some
+// client-side blocklists match URL patterns like *googleusercontent*
+// even inside query strings, so the target is base64url-encoded — it
+// must not contain the blocked hostname as plain text.
+export function thumbProxyUrl(url: string): string {
+  try {
+    const b64 = btoa(unescape(encodeURIComponent(url))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return `/api/thumb?t=${b64}`;
+  } catch {
+    return `/api/thumb?u=${encodeURIComponent(url)}`;
+  }
+}
 
 // Public mirror instances (Piped / Invidious) tried straight from the
 // user's browser — their stream URLs come from the instance's own network
@@ -622,10 +635,10 @@ export function extractDominantColor(url: string): Promise<string | null> {
       } catch { resolve(null); }
     };
     img.onerror = () => resolve(null);
-    // Route through the same-origin /api/thumb proxy: direct fetches of
-    // Google image hosts can be blocked by the user's network/adblocker
-    // (and are outside our CSP connect-src), the proxy always works.
-    img.src = `/api/thumb?u=${encodeURIComponent(url)}`;
+    // Route through the same-origin /api/thumb proxy (opaque target — see
+    // thumbProxyUrl): direct fetches of Google image hosts are commonly
+    // blocked by network-level adblock DNS, the proxied same-origin one works.
+    img.src = thumbProxyUrl(url);
   });
 }
 

@@ -4,7 +4,7 @@ import {
   apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, isCustomResolverConfigured, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
-  rgba, save, timeAgo, toTrack,
+  rgba, save, thumbProxyUrl, timeAgo, toTrack,
 } from "./lib";
 
 /* ---------------- icons (inline SVG, no assets/no trackers) ---------------- */
@@ -20,7 +20,7 @@ function Thumb({ src, fallback, style }: { src: string; fallback?: React.ReactNo
   if (dead) return <>{fallback ?? <div className="fallback"><Ic n="note" s={44} /></div>}</>;
   return (
     <img
-      src={triedProxy ? `/api/thumb?u=${encodeURIComponent(src)}` : src}
+      src={triedProxy ? thumbProxyUrl(src) : src}
       alt="" loading="lazy" style={style}
       onError={() => { if (!triedProxy) setTriedProxy(true); else setDead(true); }}
     />
@@ -151,7 +151,11 @@ function EmbedDiag() {
   const [failed, setFailed] = useState(false);
   const [imgTest, setImgTest] = useState<{ ytimg?: boolean; gusercontent?: boolean }>({});
   const [mirrors, setMirrors] = useState<string[]>([]);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
+  const mirrorOkRef = useRef(0);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const playingRef = useRef(false);
+  const iframeLoadedRef = useRef(false);
   const add = useCallback((m: string) => setLog((l) => [...l, `${new Date().toLocaleTimeString()} — ${m}`]), []);
   const send = useCallback((func: string, args: unknown[] = []) => {
     const w = frameRef.current?.contentWindow;
@@ -160,33 +164,64 @@ function EmbedDiag() {
   }, []);
   useEffect(() => {
     add(`Testing with "Me at the zoo" (${VID}) — always embeddable.`);
+    const imgTestRef: { ytimg?: boolean; gusercontent?: boolean } = {};
+    const verdictShownRef = { current: false };
+    const verdict = () => {
+      if (playingRef.current) return "✅ VERDICT: YouTube playback works on this network — the app is fine; individual blocked songs get alternate uploads automatically.";
+      if (mirrorOkRef.current > 0) return "✅ VERDICT: Mirror playback works on this network — songs will play in the app even though YouTube's own embed is unreliable here.";
+      const ytBlocked = imgTestRef.ytimg === false, gBlocked = imgTestRef.gusercontent === false;
+      if (!iframeLoadedRef.current && ytBlocked && gBlocked) {
+        return [
+          "❌ VERDICT: every YouTube-related domain (image CDNs, mirrors, even this page's youtube.com iframe) is unreachable from this device, while this site's own API works.",
+          "That pattern = blocking DNS or a filtering VPN/adblocker on THIS device/network — not an app bug. Fixes (2 minutes):",
+          "  1. Disable any VPN app and adblocker extension (or test in a private window with extensions off), then re-run this page.",
+          "  2. Switch DNS to 1.1.1.1 or 8.8.8.8 — Windows: Settings → Network & internet → DNS; Android: Private DNS = one.one.one.one.",
+          "  3. Prove it: connect to your phone's hotspot and re-run this page — if everything works there, the block lives in your main network/DNS.",
+          "  4. Your Android app plays fine because it isn't behind that filter — for the web player, a Termux home resolver on the phone (Settings → Playback) is the guaranteed permanent fix.",
+        ].join("\n");
+      }
+      if (iframeLoadedRef.current) {
+        return "❌ VERDICT: youtube.com loaded but the player never started — Google's media CDN or required endpoints are blocked on this network. Same fixes apply: disable VPN/adblock, switch DNS to 1.1.1.1 or 8.8.8.8, or test with a phone hotspot. A Termux home resolver on your phone is the permanent fix.";
+      }
+      return "❌ VERDICT: YouTube playback is not reachable from this network. Disable VPN/adblock, switch DNS to 1.1.1.1 or 8.8.8.8, or test with a phone hotspot — then re-run this page.";
+    };
+    const showVerdict = () => {
+      if (verdictShownRef.current) return;
+      verdictShownRef.current = true;
+      setLog((l) => [...l, "", verdict()]);
+      if (!playingRef.current && mirrorOkRef.current === 0) setFailed(true);
+    };
     // Mirror reachability: the client-side Piped/Invidious fallback is the
     // path that can work even when YouTube blocks embeds on this network.
     (async () => {
       add("Probing mirror instances from this device…");
-      const url = await clientResolveStream(VID, (label, ok, detail) => setMirrors((m) => [...m, `${ok ? "✅" : "❌"} ${label} — ${detail}`]));
+      const url = await clientResolveStream(VID, (label, ok, detail) => { if (ok) mirrorOkRef.current += 1; setMirrors((m) => [...m, `${ok ? "✅" : "❌"} ${label} — ${detail}`]); });
       if (url) add("✅ MIRROR PLAYBACK WORKS on this network — songs can play even if YouTube refuses embeds!");
       else add("❌ No mirror instance answered from this network.");
+      showVerdict();
     })();
     const img = new Image();
-    img.onload = () => setImgTest((s) => ({ ...s, ytimg: true }));
-    img.onerror = () => setImgTest((s) => ({ ...s, ytimg: false }));
+    img.onload = () => { imgTestRef.ytimg = true; setImgTest((s) => ({ ...s, ytimg: true })); };
+    img.onerror = () => { imgTestRef.ytimg = false; setImgTest((s) => ({ ...s, ytimg: false })); };
     img.src = `https://i.ytimg.com/vi/${VID}/hqdefault.jpg`;
     const img2 = new Image();
-    img2.onload = () => setImgTest((s) => ({ ...s, gusercontent: true }));
-    img2.onerror = () => setImgTest((s) => ({ ...s, gusercontent: false }));
+    img2.onload = () => { imgTestRef.gusercontent = true; setImgTest((s) => ({ ...s, gusercontent: true })); };
+    img2.onerror = () => { imgTestRef.gusercontent = false; setImgTest((s) => ({ ...s, gusercontent: false })); };
     img2.src = "https://yt3.googleusercontent.com/ytc/unknown=w120-h120-l90-rj";
     let listens = 0;
     const iv = window.setInterval(() => {
-      if (playing || ++listens > 6) { window.clearInterval(iv); return; }
+      if (playingRef.current || ++listens > 6) { window.clearInterval(iv); return; }
       try { frameRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: "diag", channel: "widget" }), "https://www.youtube.com"); } catch { /* gone */ }
       send("unMute"); send("playVideo");
     }, 2000);
+    const iframeTimeout = window.setTimeout(() => {
+      if (!iframeLoadedRef.current) add("❌ 10s: the youtube.com iframe never even loaded — www.youtube.com is unreachable from this network (blocked).");
+    }, 10000);
     const timeout = window.setTimeout(() => {
-      setLog((l) => [...l, playing ? "" : "❌ 15s: still not playing. YouTube's embedded player does NOT work on this network."]);
-      if (!playing) setFailed(true);
+      if (!playingRef.current) add("❌ 15s: still not playing. YouTube's embedded player does NOT work on this network.");
+      showVerdict();
     }, 15000);
-    return () => { window.clearInterval(iv); window.clearTimeout(timeout); };
+    return () => { window.clearInterval(iv); window.clearTimeout(timeout); window.clearTimeout(iframeTimeout); };
   }, [add, send]);
   const onMsg = useCallback((e: MessageEvent) => {
     if (e.origin !== "https://www.youtube.com" && e.origin !== "https://www.youtube-nocookie.com") return;
@@ -196,7 +231,7 @@ function EmbedDiag() {
     else if (d.event === "onStateChange") {
       const st = Number(d.info);
       add(`state: ${st === -1 ? "unstarted" : st === 0 ? "ended" : st === 1 ? "PLAYING ✅" : st === 2 ? "paused" : st === 3 ? "buffering" : st === 5 ? "cued" : st}`);
-      if (st === 1 || st === 3) setPlaying(true);
+      if (st === 1 || st === 3) { playingRef.current = true; setPlaying(true); }
     } else if (d.event === "onError") { add(`❌ onError code=${d.info} (2=id, 5=player, 100=removed, 101/150=embed blocked)`); setFailed(true); }
   }, [add, send]);
   useEffect(() => {
@@ -212,7 +247,7 @@ function EmbedDiag() {
         src={`https://www.youtube.com/embed/${VID}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1`}
         title="Self-test video"
         allow="autoplay; encrypted-media; picture-in-picture"
-        onLoad={() => add("iframe loaded — waiting for the player…")}
+        onLoad={() => { iframeLoadedRef.current = true; setIframeLoaded(true); add("iframe loaded — waiting for the player…"); }}
         style={{ width: 480, maxWidth: "100%", aspectRatio: "16/9", border: 0, borderRadius: 12, background: "#111" }}
       />
       <ul style={{ color: "#a7a5b8", fontSize: 14, lineHeight: 1.7, margin: "14px 0" }}>
