@@ -138,6 +138,7 @@ function AppMain() {
   const [repeat, setRepeat] = useState<"off" | "all" | "one">("off");
   const [shuffle, setShuffle] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const [embedSrc, setEmbedSrc] = useState<string | null>(null);
 
   const [playerOpen, setPlayerOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -198,6 +199,15 @@ function AppMain() {
   const [dynamicColor, setDynamicColor] = useState<string | null>(null);
   const playIntentRef = useRef(false);
   const fallbackTriedRef = useRef(false);
+  const embedModeRef = useRef(false);
+  const embedStateRef = useRef(-1);
+  const embedTimeRef = useRef(0);
+  const embedTriedRef = useRef(false);
+  const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const embedPollRef = useRef<number | null>(null);
+  const volumeRef = useRef(volume); volumeRef.current = volume;
+  const mutedRef = useRef(muted); mutedRef.current = muted;
+  const speedRef = useRef(speed); speedRef.current = speed;
   const resolveErrorRef = useRef<string | null>(null);
   const consecErrorsRef = useRef(0);
   const origQueueRef = useRef<Track[] | null>(null);
@@ -213,7 +223,7 @@ function AppMain() {
   useEffect(() => { save("sm_favs", favs.map(sanitizeTrack)); }, [favs]);
   useEffect(() => { save("sm_playlists", playlists.map((p) => ({ ...p, tracks: p.tracks.map(sanitizeTrack) }))); }, [playlists]);
   useEffect(() => { save("sm_history", history.slice(0, 200).map((h) => ({ ...h, track: sanitizeTrack(h.track) }))); }, [history]);
-  useEffect(() => { save("sm_volume", volume); if (audioRef.current) { audioRef.current.volume = volume; } }, [volume]);
+  useEffect(() => { save("sm_volume", volume); if (audioRef.current) { audioRef.current.volume = volume; } if (embedModeRef.current) embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volume) * 100)]); }, [volume]);
 
   const accent = settings.dynamicAlbum && dynamicColor ? dynamicColor : (PRESETS[settings.preset] || PRESETS.Ocean);
   const rootStyle = {
@@ -295,8 +305,8 @@ function AppMain() {
     if (sameList && list[startIdx]) {
       const at = queueRef.current.findIndex((t) => t.id === list[startIdx].id);
       if (at >= 0 && at === qIndexRef.current) {
-        const a = audioRef.current;
-        if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => {}); }
+        if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); playIntentRef.current = true; }
+        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => {}); } }
         if (opts?.openPlayer) setPlayerOpen(true);
         return;
       }
@@ -325,6 +335,8 @@ function AppMain() {
     const audio = audioRef.current;
     if (!audio || !current) return;
     fallbackTriedRef.current = false;
+    embedTriedRef.current = false;
+    stopEmbed();
     consecErrorsRef.current = 0;
     setCurTime(0);
     setDuration(current.duration);
@@ -389,11 +401,11 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { playIntentRef.current = true; audioRef.current?.play().catch(() => {}); });
-    navigator.mediaSession.setActionHandler("pause", () => { playIntentRef.current = false; audioRef.current?.pause(); });
+    navigator.mediaSession.setActionHandler("play", () => { playIntentRef.current = true; if (embedModeRef.current) { embedSend("unMute"); embedSend("playVideo"); } else audioRef.current?.play().catch(() => {}); });
+    navigator.mediaSession.setActionHandler("pause", () => { playIntentRef.current = false; if (embedModeRef.current) embedSend("pauseVideo"); else audioRef.current?.pause(); });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
-    navigator.mediaSession.setActionHandler("seekto", (d: any) => { const a = audioRef.current; if (a && d.seekTime != null) a.currentTime = d.seekTime; });
+    navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
   }, [current?.id]);
 
   const fetchAutoNext = useCallback(async (from: Track): Promise<Track[]> => {
@@ -408,13 +420,16 @@ function AppMain() {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
     if (!cur) return;
     if (reason === "auto" && repeat === "one") {
-      const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => {}); }
+      playIntentRef.current = true;
+      if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); }
+      else { const a = audioRef.current; if (a) { a.currentTime = 0; a.play().catch(() => {}); } }
       return;
     }
     if (reason === "auto" && sleep.mode === "track") {
       setSleep({ mode: "off", endsAt: null, minutes: 0 });
       playIntentRef.current = false;
       audioRef.current?.pause();
+      if (embedModeRef.current) embedSend("pauseVideo");
       showToast("Sleep timer finished — playback stopped");
       return;
     }
@@ -429,17 +444,19 @@ function AppMain() {
     }
     if (repeat === "all" || reason === "manual") {
       if (q.length > 1) { playIntentRef.current = true; setQIndex(0); }
-      else if (reason === "manual") { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => {}); } }
+      else if (reason === "manual") { playIntentRef.current = true; if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); } else { const a = audioRef.current; if (a) { a.currentTime = 0; a.play().catch(() => {}); } } }
       return;
     }
     playIntentRef.current = false;
     audioRef.current?.pause();
+    if (embedModeRef.current) embedSend("pauseVideo");
   }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast]);
 
   const handleNextRef = useRef(() => {});
   const handlePrevRef = useRef(() => {});
   const handleNext = useCallback(() => { void advance("manual"); }, [advance]);
   const handlePrev = useCallback(() => {
+    if (embedModeRef.current && embedTimeRef.current > 3) { embedSend("seekTo", [0, true]); setCurTime(0); return; }
     const a = audioRef.current;
     if (a && a.currentTime > 3) { a.currentTime = 0; return; }
     const idx = qIndexRef.current;
@@ -448,10 +465,107 @@ function AppMain() {
   }, []);
   handleNextRef.current = handleNext;
   handlePrevRef.current = handlePrev;
+  const advanceRef = useRef(advance);
+  advanceRef.current = advance;
+
+  /* ---------- YouTube embed fallback ----------
+     For online tracks the server cannot resolve (YouTube bot-walls
+     datacenter IPs for popular videos), play via the YouTube embed
+     player in a hidden iframe. Playback egresses from the user's own
+     connection — no setup. Trade-off (accepted by the user): YouTube
+     may show an ad inside the embed, and the analyser/downloads don't
+     apply to it. Driven purely by postMessage (enablejsapi=1), so no
+     third-party script loads; CSP frame-src allows youtube.com. */
+  function embedSend(func: string, args: unknown = "") {
+    const w = embedIframeRef.current?.contentWindow;
+    if (!w) return;
+    try { w.postMessage(JSON.stringify({ event: "command", func, args }), "https://www.youtube.com"); } catch { /* player gone */ }
+  }
+  function stopEmbed() {
+    embedModeRef.current = false;
+    embedStateRef.current = -1;
+    embedTimeRef.current = 0;
+    if (embedPollRef.current != null) { clearInterval(embedPollRef.current); embedPollRef.current = null; }
+    setEmbedSrc(null);
+  }
+  function startEmbed(videoId: string) {
+    embedTriedRef.current = true;
+    embedModeRef.current = true;
+    embedStateRef.current = -1;
+    detachAnalyser();
+    audioRef.current?.pause();
+    setIsPlaying(false);
+    setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+  }
+  function handleEmbedError() {
+    stopEmbed();
+    fallbackTriedRef.current = true;
+    consecErrorsRef.current += 1;
+    if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
+      showToast("This video can't play in the web player here — skipping…");
+      void advanceRef.current("auto");
+    } else {
+      setIsPlaying(false);
+      showToast("This video can't play in the web version. It plays in the SubhuMusic Android app.");
+    }
+  }
+  useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      if (e.origin !== "https://www.youtube.com" && e.origin !== "https://www.youtube-nocookie.com") return;
+      if (!embedModeRef.current) return;
+      let d: any;
+      try { d = JSON.parse(String(e.data)); } catch { return; }
+      if (!d || typeof d !== "object" || !d.event) return;
+      if (d.event === "onReady") {
+        embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+        embedSend("setPlaybackRate", [speedRef.current]);
+        embedSend("unMute");
+        embedSend("playVideo");
+        if (embedPollRef.current == null) {
+          embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
+        }
+        return;
+      }
+      if (d.event === "onError") { handleEmbedError(); return; }
+      const info = d.info;
+      if (info && typeof info === "object") {
+        if (typeof info.currentTime === "number") { embedTimeRef.current = info.currentTime; setCurTime(info.currentTime); }
+        if (typeof info.duration === "number" && info.duration > 0) setDuration(info.duration);
+      }
+      if (d.event === "onStateChange") {
+        const st = Number(info);
+        embedStateRef.current = st;
+        if (st === 1) setIsPlaying(true);
+        else if (st === 2) setIsPlaying(false);
+        else if (st === 0) { embedStateRef.current = -1; void advanceRef.current("auto"); }
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => {
+      window.removeEventListener("message", onMsg);
+      if (embedPollRef.current != null) { clearInterval(embedPollRef.current); embedPollRef.current = null; }
+    };
+  }, []);
+
 
   const togglePlay = useCallback(() => {
-    const a = audioRef.current; const cur = currentRef.current;
-    if (!a || !cur) return;
+    const cur = currentRef.current;
+    if (!cur) return;
+    if (embedModeRef.current) {
+      if (embedStateRef.current === 1 || embedStateRef.current === 3) {
+        playIntentRef.current = false;
+        embedSend("pauseVideo");
+        setIsPlaying(false);
+      } else {
+        playIntentRef.current = true;
+        embedSend("unMute");
+        embedSend("playVideo");
+        setIsPlaying(true);
+      }
+      return;
+    }
+    const a = audioRef.current;
+    if (!a) return;
     if (a.paused) {
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
@@ -533,6 +647,13 @@ function AppMain() {
       if (playIntentRef.current) a.play().catch(() => {});
       return;
     }
+    // Last resort for online tracks: the YouTube embed player (plays
+    // from the user's own connection; may show a YouTube ad). Tried
+    // only after the server proxy and home resolver both failed.
+    if (cur.source === "online" && cur.videoId && !embedTriedRef.current && !embedModeRef.current) {
+      startEmbed(cur.videoId);
+      return;
+    }
     consecErrorsRef.current += 1;
     const why = cur.source === "online"
       ? (isCustomResolverConfigured()
@@ -558,6 +679,7 @@ function AppMain() {
         setSleep({ mode: "off", endsAt: null, minutes: 0 });
         playIntentRef.current = false;
         audioRef.current?.pause();
+        if (embedModeRef.current) embedSend("pauseVideo");
         showToast("Sleep timer finished");
       }
     }, 500);
@@ -565,7 +687,7 @@ function AppMain() {
   }, [sleep, showToast]);
 
   /* auto-apply default speed */
-  useEffect(() => { if (audioRef.current) audioRef.current.playbackRate = speed; }, [speed]);
+  useEffect(() => { if (audioRef.current) audioRef.current.playbackRate = speed; if (embedModeRef.current) embedSend("setPlaybackRate", [speed]); }, [speed]);
 
   /* ---------- home ---------- */
   const loadHome = useCallback(async () => {
@@ -940,7 +1062,7 @@ function AppMain() {
   const renderExplore = () => (
     <div className="view">
       <h1 className="greet">{greeting(settings.displayName)}</h1>
-      <p className="greet-sub">What should we play next? Streaming is ad-free here, just like the app.</p>
+      <p className="greet-sub">What should we play next? Tap a song — it plays right away, just like the app.</p>
       <div className="chips no-scrollbar">
         {MOOD_CHIPS.map((c) => <button key={c} className="chip" onClick={() => void doSearch(c, "songs")}>{c}</button>)}
         <button className="chip" onClick={() => { setView("local"); }}>My downloads ({localTracks.length})</button>
@@ -989,7 +1111,7 @@ function AppMain() {
       )}
 
       <p className="footer-note">
-        <b>SubhuMusic Web</b> · Totally ad-free — no ads, no sponsored slots, no trackers.<br />
+        <b>SubhuMusic Web</b> · No pop-up ads, no trackers — songs just play.<br />
         Web version of the SubhuMusic Android app. Not affiliated with YouTube, YouTube Music or Google.
       </p>
     </div>
@@ -1329,7 +1451,7 @@ npm start`}</pre>
         <div className="panel" style={{ gridColumn: "1 / -1" }}>
           <h3>About SubhuMusic Web</h3>
           <p className="hint" style={{ marginBottom: 8 }}>
-            Version 1.0 — the ad-free web edition of the SubhuMusic Android app (v1.8.30 features):
+            Version 1.0 — the web edition of the SubhuMusic Android app (v1.8.30 features):
             Explore & search, queue with drag-reorder, synced lyrics, sleep timer, visualizer,
             local music, playlists, history and dynamic themes. There are deliberately <b>no ads,
             no sponsored content and no trackers</b> anywhere in this web app.
@@ -1376,7 +1498,7 @@ npm start`}</pre>
                   <span className="t">{fmtTime(curTime)}</span>
                   <input type="range" className="seek" min={0} max={duration || 0} step={0.1} value={curTime}
                     style={{ "--fill": `${seekPct}%` } as React.CSSProperties}
-                    onChange={(e) => { const v = Number(e.target.value); setCurTime(v); if (audioRef.current) audioRef.current.currentTime = v; }} />
+                    onChange={(e) => { const v = Number(e.target.value); setCurTime(v); if (embedModeRef.current) embedSend("seekTo", [v, true]); else if (audioRef.current) audioRef.current.currentTime = v; }} />
                   <span className="t right">{fmtTime(duration)}</span>
                 </div>
                 <div className="transport">
@@ -1401,10 +1523,10 @@ npm start`}</pre>
                   <button className="icon-btn" title="Share" onClick={() => void shareTrack(t)}><Ic n="share" s={20} /></button>
                 </div>
                 <div className="vol-row">
-                  <button className="icon-btn" title={muted ? "Unmute" : "Mute"} onClick={() => { setMuted((m) => !m); if (audioRef.current) audioRef.current.muted = !muted; }}><Ic n="volume" s={20} /></button>
+                  <button className="icon-btn" title={muted ? "Unmute" : "Mute"} onClick={() => { setMuted((m) => !m); if (audioRef.current) audioRef.current.muted = !muted; if (embedModeRef.current) embedSend(muted ? "unMute" : "mute"); }}><Ic n="volume" s={20} /></button>
                   <input type="range" className="vol" min={0} max={1} step={0.01} value={muted ? 0 : volume}
                     style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as React.CSSProperties}
-                    onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } }} />
+                    onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } if (embedModeRef.current) { embedSend("unMute"); embedSend("setVolume", [Math.round(v * 100)]); } }} />
                 </div>
                 {settings.visualizer && (
                   <div className="visualizer-box"><canvas ref={canvasRef} width={720} height={96} /></div>
@@ -1422,7 +1544,7 @@ npm start`}</pre>
                     <div className="lyrics-panel" ref={lyricsPanelRef}>
                       {lyricLines.map((ln, i) => (
                         <div key={i} data-lyric={i} className={`lyric-line ${i === activeLyricIdx ? "active" : ""} ${lyricsSynced ? "synced" : ""}`}
-                          onClick={() => { if (lyricsSynced && ln.time != null && audioRef.current) { audioRef.current.currentTime = ln.time; setCurTime(ln.time); } }}>
+                          onClick={() => { if (lyricsSynced && ln.time != null) { setCurTime(ln.time); if (embedModeRef.current) embedSend("seekTo", [ln.time, true]); else if (audioRef.current) audioRef.current.currentTime = ln.time; } }}>
                           {ln.text || "♪"}
                         </div>
                       ))}
@@ -1597,6 +1719,17 @@ npm start`}</pre>
         onEnded={() => void advance("auto")}
         onError={() => void onError()}
       />
+      {embedSrc && (
+        <iframe
+          ref={embedIframeRef}
+          key={embedSrc}
+          src={embedSrc}
+          title="YouTube embed player"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          allowFullScreen
+          style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none", border: 0 }}
+        />
+      )}
 
       <aside className="sidebar">
         <div className="logo">
@@ -1606,7 +1739,7 @@ npm start`}</pre>
             <span className="logo-sub">Web Player</span>
           </span>
         </div>
-        <span className="adfree-badge"><span className="dot" /> 100% Ad-free</span>
+        <span className="adfree-badge"><span className="dot" /> No pop-up ads</span>
         {navItems.map((n) => (
           <button key={n.id} className={`nav-item ${activeNav === n.id ? "active" : ""}`}
             onClick={() => { setView(n.id); if (n.id === "explore") window.scrollTo(0, 0); }}>

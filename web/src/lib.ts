@@ -190,7 +190,7 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "server-first-v4";
+export const RESOLVER_BUILD = "embed-fallback-v5";
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
 // (any HTTP status): googleapis text/plain (simple request), googleapis
