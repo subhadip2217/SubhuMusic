@@ -225,6 +225,9 @@ function AppMain() {
   const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
   const embedPollRef = useRef<number | null>(null);
   const embedWatchdogRef = useRef<number | null>(null);
+  // Video IDs that already failed to embed for the current track (the
+  // original upload + any alternates we tried). Reset on track change.
+  const embedAltsRef = useRef<Set<string>>(new Set());
   const volumeRef = useRef(volume); volumeRef.current = volume;
   const mutedRef = useRef(muted); mutedRef.current = muted;
   const speedRef = useRef(speed); speedRef.current = speed;
@@ -357,6 +360,7 @@ function AppMain() {
     if (!audio || !current) return;
     fallbackTriedRef.current = false;
     embedTriedRef.current = false;
+    embedAltsRef.current.clear();
     stopEmbed();
     consecErrorsRef.current = 0;
     setCurTime(0);
@@ -541,6 +545,7 @@ function AppMain() {
     stopEmbed();
     fallbackTriedRef.current = false;
     embedTriedRef.current = false;
+    embedAltsRef.current.clear();
     consecErrorsRef.current = 0;
     playIntentRef.current = true;
     detachAnalyser();
@@ -595,21 +600,55 @@ function AppMain() {
       }
     }, 2000);
   }
-  function handleEmbedError(code?: number) {
+  // oEmbed probe: YouTube answers 200 only for embeddable videos, so it
+  // filters candidates without loading a player. A network/CORS failure
+  // returns null = unknown — count those as usable rather than blocking.
+  async function oEmbedOk(videoId: string): Promise<boolean | null> {
+    try {
+      const r = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent("https://www.youtube.com/watch?v=" + videoId)}&format=json`, { signal: AbortSignal.timeout(6000) });
+      return r.ok;
+    } catch { return null; }
+  }
+  // When YouTube refuses to embed an upload (owner-disabled embedding is
+  // common on label channels, and some uploads are bot-walled), look for
+  // another upload of the SAME song — topic/auto-generated channels, lyric
+  // videos and re-uploads are usually embeddable. The user's call: play it
+  // any way possible, never auto-skip through the queue.
+  async function findEmbedAlternate(t: Track): Promise<string | null> {
+    try {
+      const query = [t.title, t.artist].filter(Boolean).join(" ").trim();
+      if (!query) return null;
+      const r = await apiSearch(query, "songs");
+      const pool = (r.items || []).filter(isSong).map((s) => s.id).filter((id) => id && !embedAltsRef.current.has(id));
+      for (const id of pool.slice(0, 4)) {
+        embedAltsRef.current.add(id);
+        const ok = await oEmbedOk(id);
+        if (ok !== false) return id;
+      }
+    } catch { /* search failed — give up quietly */ }
+    return null;
+  }
+  async function handleEmbedError(code?: number) {
+    const cur = currentRef.current;
     stopEmbed();
     fallbackTriedRef.current = true;
-    consecErrorsRef.current += 1;
+    if (cur?.videoId) embedAltsRef.current.add(cur.videoId);
     const why = code === 101 || code === 150 ? "the owner disabled embedding"
       : code === 100 ? "the video is unavailable"
       : code === 5 ? "a playback error occurred"
+      : code === 2 ? "the video ID is invalid"
       : "YouTube blocked embedded playback";
-    if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
-      showToast(`Can't embed this video (${why}) — skipping…`);
-      void advanceRef.current("auto");
-    } else {
-      setIsPlaying(false);
-      showToast(`This video can't play in the web version (${why}). It plays in the SubhuMusic Android app.`);
+    // Don't skip: try other uploads of the same song instead.
+    if (cur?.source === "online") {
+      const alt = await findEmbedAlternate(cur);
+      if (alt) {
+        showToast(`Can't embed that upload (${why}) — playing another upload of the song…`);
+        startEmbed(alt);
+        return;
+      }
     }
+    setIsPlaying(false);
+    showToast(`YouTube won't embed this song (${why}). Tap ⏭ for the next song — or set up the home resolver in Settings → Playback to play everything.`);
   }
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
@@ -629,7 +668,11 @@ function AppMain() {
         }
         return;
       }
-      if (d.event === "onError") { handleEmbedError(typeof d.info === "number" ? d.info : undefined); return; }
+      if (d.event === "onError") {
+        const rc = typeof d.info === "number" ? d.info : (typeof d.info === "string" ? Number(d.info) : NaN);
+        void handleEmbedError(Number.isFinite(rc) ? rc : undefined);
+        return;
+      }
       const info = d.info;
       if (info && typeof info === "object") {
         if (typeof info.currentTime === "number") { embedTimeRef.current = info.currentTime; setCurTime(info.currentTime); }
