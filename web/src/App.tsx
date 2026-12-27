@@ -228,6 +228,7 @@ function AppMain() {
   const volumeRef = useRef(volume); volumeRef.current = volume;
   const mutedRef = useRef(muted); mutedRef.current = muted;
   const speedRef = useRef(speed); speedRef.current = speed;
+  const qualityRef = useRef(settings.quality); qualityRef.current = settings.quality;
   const resolveErrorRef = useRef<string | null>(null);
   const consecErrorsRef = useRef(0);
   const origQueueRef = useRef<Track[] | null>(null);
@@ -529,6 +530,26 @@ function AppMain() {
     if (embedPollRef.current != null) { clearInterval(embedPollRef.current); embedPollRef.current = null; }
     setEmbedSrc(null);
   }
+  // Manual retry: re-run the full server → embed chain for the current
+  // track. Used by the play button when a previous attempt left the audio
+  // element without a usable source — a bare play() on it would just
+  // reject (NotSupportedError) and leave the user stuck with an error toast.
+  // Bot-wall failures are often per-request, so a fresh attempt can succeed.
+  function restartOnlinePlayback() {
+    const cur = currentRef.current, a = audioRef.current;
+    if (!cur || !a || cur.source !== "online" || !cur.videoId) return;
+    stopEmbed();
+    fallbackTriedRef.current = false;
+    embedTriedRef.current = false;
+    consecErrorsRef.current = 0;
+    playIntentRef.current = true;
+    detachAnalyser();
+    a.removeAttribute("crossorigin");
+    a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
+    a.load();
+    a.play().catch(() => setIsPlaying(false));
+    armEmbedWatchdog(cur.videoId);
+  }
   function startEmbed(videoId: string) {
     embedTriedRef.current = true;
     embedModeRef.current = true;
@@ -544,33 +565,50 @@ function AppMain() {
   // The YouTube widget only delivers events to hosts that asked to listen:
   // without the raw postMessage "listening" handshake, onReady/onStateChange
   // never arrive and the player stays silent even though the iframe loaded.
-  // The player boots asynchronously, so keep re-sending the handshake and
-  // play command every 2s (up to ~10s) until it reports ready.
+  // The player also boots asynchronously and autoplay-with-sound can be
+  // activation-gated, so keep re-sending the handshake + playVideo every 2s
+  // (~16s) until the player reports PLAYING — a later retry rides the user's
+  // next tap (e.g. the play button) and is then allowed to start with sound.
   function onEmbedLoad() {
     const listen = () => embedSendRaw(JSON.stringify({ event: "listening", id: "sm-embed", channel: "widget" }));
     listen();
-    embedSend("playVideo");
     let tries = 0;
     const retry = window.setInterval(() => {
-      if (!embedModeRef.current || embedStateRef.current !== -1 || ++tries > 5) { window.clearInterval(retry); return; }
+      if (!embedModeRef.current || embedStateRef.current === 1 || embedStateRef.current === 3) { window.clearInterval(retry); return; }
+      tries += 1;
       listen();
       embedSend("unMute");
       embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
       embedSend("setPlaybackRate", [speedRef.current]);
       embedSend("playVideo");
       if (embedPollRef.current == null) embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
+      if (tries >= 8) {
+        window.clearInterval(retry);
+        // Widget booted but never reached PLAYING: usually activation-gated
+        // audio or a network filter. Don't dead-end — tell the user what to do.
+        window.setTimeout(() => {
+          if (embedModeRef.current && embedStateRef.current !== 1 && embedStateRef.current !== 3) {
+            setIsPlaying(false);
+            showToast("Tap the play button to start audio — or set up the home resolver in Settings → Playback for full ad-free playback.");
+          }
+        }, 800);
+      }
     }, 2000);
   }
-  function handleEmbedError() {
+  function handleEmbedError(code?: number) {
     stopEmbed();
     fallbackTriedRef.current = true;
     consecErrorsRef.current += 1;
+    const why = code === 101 || code === 150 ? "the owner disabled embedding"
+      : code === 100 ? "the video is unavailable"
+      : code === 5 ? "a playback error occurred"
+      : "YouTube blocked embedded playback";
     if (consecErrorsRef.current < 3 && queueRef.current.length > 1) {
-      showToast("This video can't play in the web player here — skipping…");
+      showToast(`Can't embed this video (${why}) — skipping…`);
       void advanceRef.current("auto");
     } else {
       setIsPlaying(false);
-      showToast("This video can't play in the web version. It plays in the SubhuMusic Android app.");
+      showToast(`This video can't play in the web version (${why}). It plays in the SubhuMusic Android app.`);
     }
   }
   useEffect(() => {
@@ -591,7 +629,7 @@ function AppMain() {
         }
         return;
       }
-      if (d.event === "onError") { handleEmbedError(); return; }
+      if (d.event === "onError") { handleEmbedError(typeof d.info === "number" ? d.info : undefined); return; }
       const info = d.info;
       if (info && typeof info === "object") {
         if (typeof info.currentTime === "number") { embedTimeRef.current = info.currentTime; setCurTime(info.currentTime); }
@@ -632,6 +670,10 @@ function AppMain() {
     const a = audioRef.current;
     if (!a) return;
     if (a.paused) {
+      // A failed attempt can leave the element with no source or a stuck
+      // error state (the embed fallback removes the src). Restart the full
+      // playback chain instead of pressing play on a dead element.
+      if (cur.source === "online" && cur.videoId && (a.error || !a.currentSrc)) { restartOnlinePlayback(); return; }
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
       playIntentRef.current = true;
