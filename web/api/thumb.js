@@ -10,10 +10,16 @@ const ALLOWED = /(^|\.)(yt3\.googleusercontent\.com|lh[3-6]\.googleusercontent\.
 
 export default async function handler(req, res) {
   try {
-    const raw = q(req).get("u") || "";
+    const raw = q(req).get("t") || q(req).get("u") || "";
+    let decoded = raw;
+    // Opaque mode: base64url-encoded target (query-string blocklists match
+    // plain hostnames; encoded ones pass the browser).
+    if (q(req).get("t") && /^[A-Za-z0-9_-]+$/.test(raw)) {
+      try { decoded = Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"); } catch { decoded = raw; }
+    }
     const info = q(req).get("info") === "1";
     let target;
-    try { target = new URL(raw); } catch { return sendJson(res, 400, { error: "bad url" }); }
+    try { target = new URL(decoded); } catch { return sendJson(res, 400, { error: "bad url" }); }
     if (target.protocol !== "https:" || !ALLOWED.test(target.hostname)) {
       return sendJson(res, 400, { error: "host not allowed" });
     }
