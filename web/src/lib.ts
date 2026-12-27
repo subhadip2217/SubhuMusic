@@ -190,7 +190,41 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "embed-alternates-v8";
+export const RESOLVER_BUILD = "client-mirror-v9";
+
+// Public mirror instances (Piped / Invidious) tried straight from the
+// user's browser — their stream URLs come from the instance's own network
+// (or its proxy), so they don't hit the datacenter bot-wall that blocks
+// resolution from Vercel egress. All hosts are CORS-open API endpoints.
+const CLIENT_STREAM_HOSTS: [string, "piped" | "invidious"][] = [
+  ["https://pipedapi.kavin.rocks", "piped"],
+  ["https://api.piped.private.coffee", "piped"],
+  ["https://pipedapi.adminforge.de", "piped"],
+  ["https://inv.nadeko.net", "invidious"],
+  ["https://invidious.privacyredirect.com", "invidious"],
+  ["https://invidious.tiekoetter.com", "invidious"],
+];
+
+export async function clientResolveStream(videoId: string): Promise<string | null> {
+  const attempts = CLIENT_STREAM_HOSTS.map(async ([host, kind]) => {
+    const path = kind === "piped" ? `/streams/${videoId}` : `/api/v1/videos/${videoId}`;
+    const r = await fetch(`${host}${path}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(7000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d: any = await r.json();
+    const streams: any[] = kind === "piped" ? (d.audioStreams || []) : (d.adaptiveFormats || []);
+    let best: { url: string; br: number } | null = null;
+    for (const s of streams) {
+      const mime = String(s.mimeType || s.type || "");
+      const url = s.url;
+      if (!url || !mime.startsWith("audio")) continue;
+      const br = Number(s.bitrate) || 0;
+      if (!best || br > best.br) best = { url, br };
+    }
+    if (!best) throw new Error("no audio stream");
+    return best.url;
+  });
+  try { return await Promise.any(attempts); } catch { return null; }
+}
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
 // (any HTTP status): googleapis text/plain (simple request), googleapis

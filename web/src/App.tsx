@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, isCustomResolverConfigured, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
+  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, isCustomResolverConfigured, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, timeAgo, toTrack,
@@ -133,8 +133,89 @@ function PlaybackDiag() {
 }
 
 export default function App() {
-  if (new URLSearchParams(window.location.search).get("diag") === "playback") return <PlaybackDiag />;
+  const diag = new URLSearchParams(window.location.search).get("diag");
+  if (diag === "playback") return <PlaybackDiag />;
+  if (diag === "embed") return <EmbedDiag />;
   return <AppMain />;
+}
+
+/* Self-test: answers in ~12s whether YouTube's embedded player can work
+   on this device/network at all. Uses "Me at the zoo" (jNQXAC9IVRw) —
+   the first YouTube video ever, worldwide-available and embeddable — so
+   if THIS won't play, no song can, and the cause is the network, not the
+   app. Also probes the image hosts (to mirror the artwork problem). */
+function EmbedDiag() {
+  const VID = "jNQXAC9IVRw";
+  const [log, setLog] = useState<string[]>(["Self-test running — results appear below."]);
+  const [playing, setPlaying] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [imgTest, setImgTest] = useState<{ ytimg?: boolean; gusercontent?: boolean }>({});
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const add = useCallback((m: string) => setLog((l) => [...l, `${new Date().toLocaleTimeString()} — ${m}`]), []);
+  const send = useCallback((func: string, args: unknown[] = []) => {
+    const w = frameRef.current?.contentWindow;
+    if (!w) return;
+    try { w.postMessage(JSON.stringify({ event: "command", func, args }), "https://www.youtube.com"); } catch { /* gone */ }
+  }, []);
+  useEffect(() => {
+    add(`Testing with "Me at the zoo" (${VID}) — always embeddable.`);
+    const img = new Image();
+    img.onload = () => setImgTest((s) => ({ ...s, ytimg: true }));
+    img.onerror = () => setImgTest((s) => ({ ...s, ytimg: false }));
+    img.src = `https://i.ytimg.com/vi/${VID}/hqdefault.jpg`;
+    const img2 = new Image();
+    img2.onload = () => setImgTest((s) => ({ ...s, gusercontent: true }));
+    img2.onerror = () => setImgTest((s) => ({ ...s, gusercontent: false }));
+    img2.src = "https://yt3.googleusercontent.com/ytc/unknown=w120-h120-l90-rj";
+    let listens = 0;
+    const iv = window.setInterval(() => {
+      if (playing || ++listens > 6) { window.clearInterval(iv); return; }
+      try { frameRef.current?.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: "diag", channel: "widget" }), "https://www.youtube.com"); } catch { /* gone */ }
+      send("unMute"); send("playVideo");
+    }, 2000);
+    const timeout = window.setTimeout(() => {
+      setLog((l) => [...l, playing ? "" : "❌ 15s: still not playing. YouTube's embedded player does NOT work on this network."]);
+      if (!playing) setFailed(true);
+    }, 15000);
+    return () => { window.clearInterval(iv); window.clearTimeout(timeout); };
+  }, [add, send]);
+  const onMsg = useCallback((e: MessageEvent) => {
+    if (e.origin !== "https://www.youtube.com" && e.origin !== "https://www.youtube-nocookie.com") return;
+    let d: any; try { d = JSON.parse(String(e.data)); } catch { return; }
+    if (!d || typeof d !== "object" || !d.event) return;
+    if (d.event === "onReady") { add("✅ Player ready — sending play…"); send("unMute"); send("setVolume", [100]); send("playVideo"); }
+    else if (d.event === "onStateChange") {
+      const st = Number(d.info);
+      add(`state: ${st === -1 ? "unstarted" : st === 0 ? "ended" : st === 1 ? "PLAYING ✅" : st === 2 ? "paused" : st === 3 ? "buffering" : st === 5 ? "cued" : st}`);
+      if (st === 1 || st === 3) setPlaying(true);
+    } else if (d.event === "onError") { add(`❌ onError code=${d.info} (2=id, 5=player, 100=removed, 101/150=embed blocked)`); setFailed(true); }
+  }, [add, send]);
+  useEffect(() => {
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [onMsg]);
+  return (
+    <div style={{ padding: 20, maxWidth: 760, margin: "0 auto", fontFamily: "system-ui, sans-serif", color: "#eee", background: "#0a0a13", minHeight: "100vh" }}>
+      <h1 style={{ marginTop: 0 }}>SubhuMusic playback self-test</h1>
+      <p style={{ color: "#a7a5b8", lineHeight: 1.5 }}>If the video below plays, YouTube embeds work here — the app is fine and specific songs were the problem. If it doesn't, your network is blocking YouTube playback itself and no web app can stream through it.</p>
+      <iframe
+        ref={frameRef}
+        src={`https://www.youtube.com/embed/${VID}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1`}
+        title="Self-test video"
+        allow="autoplay; encrypted-media; picture-in-picture"
+        onLoad={() => add("iframe loaded — waiting for the player…")}
+        style={{ width: 480, maxWidth: "100%", aspectRatio: "16/9", border: 0, borderRadius: 12, background: "#111" }}
+      />
+      <ul style={{ color: "#a7a5b8", fontSize: 14, lineHeight: 1.7, margin: "14px 0" }}>
+        <li>i.ytimg.com reachable: {imgTest.ytimg === undefined ? "testing…" : imgTest.ytimg ? "✅ yes" : "❌ blocked"}</li>
+        <li>yt3.googleusercontent.com reachable: {imgTest.gusercontent === undefined ? "testing…" : imgTest.gusercontent ? "✅ yes" : "❌ blocked"}</li>
+      </ul>
+      <pre style={{ whiteSpace: "pre-wrap", background: "#111119", border: "1px solid rgba(255,255,255,.12)", borderRadius: 12, padding: 14, fontSize: 13, lineHeight: 1.6 }}>{log.join("\n")}</pre>
+      {playing && <p style={{ color: "#7ee2a8", fontWeight: 600 }}>✅ Playback works on this network! Go back to <a href="/" style={{ color: "#7ee2a8" }}>SubhuMusic</a> — if a song still fails there, it's that video, and the app will find another upload automatically.</p>}
+      {failed && <p style={{ color: "#ff9d9d", fontWeight: 600 }}>❌ YouTube itself can't play here — this network blocks it. Use the home resolver (Settings → Playback in <a href="/" style={{ color: "#ff9d9d" }}>SubhuMusic</a>) or try a different network (mobile hotspot). No code change can fix this.</p>}
+      <p><a href="/" style={{ color: "#a7a5b8" }}>← Back to SubhuMusic</a></p>
+    </div>
+  );
 }
 
 function AppMain() {
@@ -618,9 +699,15 @@ function AppMain() {
     try {
       const query = [t.title, t.artist].filter(Boolean).join(" ").trim();
       if (!query) return null;
-      const r = await apiSearch(query, "songs");
-      const pool = (r.items || []).filter(isSong).map((s) => s.id).filter((id) => id && !embedAltsRef.current.has(id));
-      for (const id of pool.slice(0, 4)) {
+      const ids: string[] = [];
+      for (const filter of ["songs", "videos"] as const) {
+        try {
+          const r = await apiSearch(query, filter);
+          ids.push(...(r.items || []).filter(isSong).map((s) => s.id));
+        } catch { /* keep the pools collected so far */ }
+      }
+      const pool = ids.filter((id) => id && !embedAltsRef.current.has(id));
+      for (const id of pool.slice(0, 5)) {
         embedAltsRef.current.add(id);
         const ok = await oEmbedOk(id);
         if (ok !== false) return id;
@@ -796,7 +883,12 @@ function AppMain() {
         const url = await resolveViaCustomResolver(cur.videoId, 8000).catch(() => null);
         if (url) { resolveErrorRef.current = null; playDirect(url); armEmbedWatchdog(cur.videoId); return; }
       }
-      // 2) Retry the server proxy once (it re-resolves fresh each time).
+      // 2) Public mirror instances (Piped/Invidious), resolved from this
+      //    device — different networks than the Vercel server, so they can
+      //    succeed where the hosted proxy is bot-walled.
+      const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
+      if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
+      // 3) Retry the server proxy once (it re-resolves fresh each time).
       a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
       a.load();
       if (playIntentRef.current) a.play().catch(() => {});
