@@ -8,6 +8,25 @@ import {
 } from "./lib";
 
 /* ---------------- icons (inline SVG, no assets/no trackers) ---------------- */
+/* ---------------- artwork (with same-origin proxy fallback) ----------------
+   Some networks / adblock setups block Google's image hosts entirely, so
+   every cover shows as a broken image. Thumb retries once through our own
+   /api/thumb proxy (the server can always reach Google), then falls back to
+   the same placeholder used when there is no thumbnail at all. */
+function Thumb({ src, fallback, style }: { src: string; fallback?: React.ReactNode; style?: React.CSSProperties }) {
+  const [triedProxy, setTriedProxy] = useState(false);
+  const [dead, setDead] = useState(false);
+  useEffect(() => { setTriedProxy(false); setDead(false); }, [src]);
+  if (dead) return <>{fallback ?? <div className="fallback"><Ic n="note" s={44} /></div>}</>;
+  return (
+    <img
+      src={triedProxy ? `/api/thumb?u=${encodeURIComponent(src)}` : src}
+      alt="" loading="lazy" style={style}
+      onError={() => { if (!triedProxy) setTriedProxy(true); else setDead(true); }}
+    />
+  );
+}
+
 function Ic({ n, s = 22 }: { n: string; s?: number }) {
   const p: Record<string, React.ReactNode> = {
     play: <polygon points="7,4.5 20,12 7,19.5" fill="currentColor" stroke="none" />,
@@ -205,6 +224,7 @@ function AppMain() {
   const embedTriedRef = useRef(false);
   const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
   const embedPollRef = useRef<number | null>(null);
+  const embedWatchdogRef = useRef<number | null>(null);
   const volumeRef = useRef(volume); volumeRef.current = volume;
   const mutedRef = useRef(muted); mutedRef.current = muted;
   const speedRef = useRef(speed); speedRef.current = speed;
@@ -373,6 +393,7 @@ function AppMain() {
           audio.src = url;
           audio.load();
           if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+          armEmbedWatchdog(videoId);
           return;
         }
       }
@@ -380,8 +401,9 @@ function AppMain() {
       audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+      armEmbedWatchdog(videoId);
     })();
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearEmbedWatchdog(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, current?.localUrl, current?.videoId]);
 
@@ -477,14 +499,33 @@ function AppMain() {
      apply to it. Driven purely by postMessage (enablejsapi=1), so no
      third-party script loads; CSP frame-src allows youtube.com. */
   function embedSend(func: string, args: unknown = "") {
+    embedSendRaw(JSON.stringify({ event: "command", func, args }));
+  }
+  function embedSendRaw(raw: string) {
     const w = embedIframeRef.current?.contentWindow;
     if (!w) return;
-    try { w.postMessage(JSON.stringify({ event: "command", func, args }), "https://www.youtube.com"); } catch { /* player gone */ }
+    try { w.postMessage(raw, "https://www.youtube.com"); } catch { /* player gone */ }
+  }
+  function clearEmbedWatchdog() {
+    if (embedWatchdogRef.current != null) { window.clearTimeout(embedWatchdogRef.current); embedWatchdogRef.current = null; }
+  }
+  // If the server proxy hasn't produced sound within a few seconds (the
+  // bot-wall gauntlet usually ends in a 502), jump straight to the embed
+  // instead of letting the user sit in silence through repeated attempts.
+  function armEmbedWatchdog(videoId: string, ms = 8000) {
+    clearEmbedWatchdog();
+    embedWatchdogRef.current = window.setTimeout(() => {
+      embedWatchdogRef.current = null;
+      if (embedModeRef.current || embedTriedRef.current || !playIntentRef.current) return;
+      const a = audioRef.current;
+      if (a && (a.paused || a.readyState < 3)) startEmbed(videoId);
+    }, ms);
   }
   function stopEmbed() {
     embedModeRef.current = false;
     embedStateRef.current = -1;
     embedTimeRef.current = 0;
+    clearEmbedWatchdog();
     if (embedPollRef.current != null) { clearInterval(embedPollRef.current); embedPollRef.current = null; }
     setEmbedSrc(null);
   }
@@ -492,10 +533,33 @@ function AppMain() {
     embedTriedRef.current = true;
     embedModeRef.current = true;
     embedStateRef.current = -1;
+    embedTimeRef.current = 0;
+    clearEmbedWatchdog();
     detachAnalyser();
-    audioRef.current?.pause();
+    const a = audioRef.current;
+    if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
     setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+  }
+  // The YouTube widget only delivers events to hosts that asked to listen:
+  // without the raw postMessage "listening" handshake, onReady/onStateChange
+  // never arrive and the player stays silent even though the iframe loaded.
+  // The player boots asynchronously, so keep re-sending the handshake and
+  // play command every 2s (up to ~10s) until it reports ready.
+  function onEmbedLoad() {
+    const listen = () => embedSendRaw(JSON.stringify({ event: "listening", id: "sm-embed", channel: "widget" }));
+    listen();
+    embedSend("playVideo");
+    let tries = 0;
+    const retry = window.setInterval(() => {
+      if (!embedModeRef.current || embedStateRef.current !== -1 || ++tries > 5) { window.clearInterval(retry); return; }
+      listen();
+      embedSend("unMute");
+      embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+      embedSend("setPlaybackRate", [speedRef.current]);
+      embedSend("playVideo");
+      if (embedPollRef.current == null) embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
+    }, 2000);
   }
   function handleEmbedError() {
     stopEmbed();
@@ -517,6 +581,7 @@ function AppMain() {
       try { d = JSON.parse(String(e.data)); } catch { return; }
       if (!d || typeof d !== "object" || !d.event) return;
       if (d.event === "onReady") {
+        embedStateRef.current = 5; // cued & ready — stops the handshake retry loop
         embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
         embedSend("setPlaybackRate", [speedRef.current]);
         embedSend("unMute");
@@ -608,6 +673,7 @@ function AppMain() {
 
   /* audio events */
   const onPlaying = () => {
+    clearEmbedWatchdog();
     setIsPlaying(true);
     consecErrorsRef.current = 0;
     const cur = currentRef.current;
@@ -622,6 +688,10 @@ function AppMain() {
   const onError = async () => {
     const cur = currentRef.current; const a = audioRef.current;
     if (!cur || !a) return;
+    // Once the embed owns playback, element errors (aborted fetches etc.)
+    // must not interfere with it.
+    if (embedModeRef.current) return;
+    clearEmbedWatchdog();
     if (cur.source === "online" && cur.videoId && !fallbackTriedRef.current) {
       fallbackTriedRef.current = true;
       const playDirect = (url: string) => {
@@ -639,12 +709,13 @@ function AppMain() {
       //    server that requested them, so they 403 from this device.
       if (isCustomResolverConfigured()) {
         const url = await resolveViaCustomResolver(cur.videoId, 8000).catch(() => null);
-        if (url) { resolveErrorRef.current = null; playDirect(url); return; }
+        if (url) { resolveErrorRef.current = null; playDirect(url); armEmbedWatchdog(cur.videoId); return; }
       }
       // 2) Retry the server proxy once (it re-resolves fresh each time).
       a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
       a.load();
       if (playIntentRef.current) a.play().catch(() => {});
+      armEmbedWatchdog(cur.videoId);
       return;
     }
     // Last resort for online tracks: the YouTube embed player (plays
@@ -981,7 +1052,7 @@ function AppMain() {
 
   const Art = ({ t, size = 50 }: { t: Track; size?: number }) => (
     <div className="fallback" style={{ width: size, height: size }}>
-      {t.thumbnail ? <img src={t.thumbnail} alt="" loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <Ic n="note" s={size * 0.44} />}
+      {t.thumbnail ? <Thumb src={t.thumbnail} style={{ width: "100%", height: "100%", objectFit: "cover" }} fallback={<Ic n="note" s={size * 0.44} />} /> : <Ic n="note" s={size * 0.44} />}
     </div>
   );
 
@@ -995,7 +1066,7 @@ function AppMain() {
             {isCurrent ? <Eq playing={isPlaying} /> : (index ?? 0) + 1}
           </span>
         ) : null}
-        <div className="row-art">{t.thumbnail ? <img src={t.thumbnail} alt="" loading="lazy" /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
+        <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
         <button className="row-meta" onClick={() => playTracks(list, typeof index === "number" ? index : Math.max(0, list.findIndex((x) => x.id === t.id)))} style={{ textAlign: "left" }}>
           <div className="row-title">{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
           <div className="row-sub">{t.artist}{t.album ? ` • ${t.album}` : ""}</div>
@@ -1014,7 +1085,7 @@ function AppMain() {
   const CollectionCard = ({ item, contextSongs }: { item: Collection; contextSongs?: Track[] }) => (
     <button className="card" onClick={() => void openCollection(item)}>
       <div className={`card-art ${item.kind === "artist" ? "round" : ""}`}>
-        {item.thumbnail ? <img src={item.thumbnail} alt="" loading="lazy" /> : <div className="fallback"><Ic n="note" s={44} /></div>}
+        {item.thumbnail ? <Thumb src={item.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
         {contextSongs && contextSongs.length ? (
           <span className="card-play" onClick={(e) => { e.stopPropagation(); playTracks(contextSongs, 0); }}><Ic n="play" s={20} /></span>
         ) : null}
@@ -1027,7 +1098,7 @@ function AppMain() {
   const SongCard = ({ t, context }: { t: Track; context: Track[] }) => (
     <button className="card" onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
       <div className="card-art">
-        {t.thumbnail ? <img src={t.thumbnail} alt="" loading="lazy" /> : <div className="fallback"><Ic n="note" s={44} /></div>}
+        {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
         <span className="card-play"><Ic n="play" s={20} /></span>
       </div>
       <div className="card-title">{t.title}</div>
@@ -1136,7 +1207,7 @@ function AppMain() {
             {isSong(searchTop) ? (
               <button className="card" style={{ width: 220 }} onClick={() => playTracks([toTrack(searchTop)], 0)}>
                 <div className="card-art" style={{ width: 220, height: 220 }}>
-                  {searchTop.thumbnail ? <img src={searchTop.thumbnail} alt="" /> : <div className="fallback"><Ic n="note" s={52} /></div>}
+                  {searchTop.thumbnail ? <Thumb src={searchTop.thumbnail} fallback={<div className="fallback"><Ic n="note" s={52} /></div>} /> : <div className="fallback"><Ic n="note" s={52} /></div>}
                   <span className="card-play"><Ic n="play" s={22} /></span>
                 </div>
                 <div className="card-title" style={{ fontSize: "1.05rem" }}>{searchTop.title}</div>
@@ -1179,7 +1250,7 @@ function AppMain() {
         <button className="back-btn" onClick={() => setView(isCustom ? "library" : "explore")}><Ic n="back" s={19} /> Back</button>
         <div className="detail-head">
           <div className={`detail-art ${detail.round ? "round" : ""}`}>
-            {detail.thumbnail ? <img src={detail.thumbnail} alt="" /> : <div className="fallback"><Ic n={isCustom ? "library" : "note"} s={64} /></div>}
+            {detail.thumbnail ? <Thumb src={detail.thumbnail} fallback={<div className="fallback"><Ic n={isCustom ? "library" : "note"} s={64} /></div>} /> : <div className="fallback"><Ic n={isCustom ? "library" : "note"} s={64} /></div>}
           </div>
           <div style={{ flex: 1, minWidth: 240 }}>
             {detail.kindLabel && <div className="detail-kind">{detail.kindLabel}</div>}
@@ -1237,7 +1308,7 @@ function AppMain() {
                 return (
                   <button key={pl.id} className="card" onClick={() => openPlaylistDetail(pl)}>
                     <div className="card-art">
-                      {thumb ? <img src={thumb} alt="" loading="lazy" /> : <div className="fallback"><Ic n="library" s={46} /></div>}
+                      {thumb ? <Thumb src={thumb} fallback={<div className="fallback"><Ic n="library" s={46} /></div>} /> : <div className="fallback"><Ic n="library" s={46} /></div>}
                       {pl.tracks.length ? <span className="card-play" onClick={(e) => { e.stopPropagation(); playTracks(pl.tracks.map((t) => resolveLocal(t)), 0); }}><Ic n="play" s={20} /></span> : null}
                     </div>
                     <div className="card-title">{pl.name}</div>
@@ -1327,7 +1398,7 @@ function AppMain() {
             {localTracks.map((t, i) => (
               <div key={t.id} className="song-row" style={current?.id === t.id ? { background: "var(--accent-soft)" } : undefined}>
                 <span style={{ width: 22, textAlign: "center", color: current?.id === t.id ? "var(--accent)" : "var(--text-faint)", fontWeight: 700, flex: "none" }}>{current?.id === t.id ? <Eq playing={isPlaying} /> : i + 1}</span>
-                <div className="row-art">{t.thumbnail ? <img src={t.thumbnail} alt="" /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
+                <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
                 <button className="row-meta" style={{ textAlign: "left" }} onClick={() => playTracks(localTracks, i)}>
                   <div className="row-title">{t.title}</div>
                   <div className="row-sub">{t.artist}{t.album ? ` • ${t.album}` : ""}</div>
@@ -1485,7 +1556,7 @@ npm start`}</pre>
           </div>
           <div className="full-grid">
             <div className="full-art">
-              {t.thumbnail ? <img src={t.thumbnail} alt="" /> : <div className="fallback"><Ic n="note" s={96} /></div>}
+              {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={96} /></div>} /> : <div className="fallback"><Ic n="note" s={96} /></div>}
             </div>
             <div>
               <div className="full-title">{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
@@ -1577,7 +1648,7 @@ npm start`}</pre>
               onDragOver={(e) => { e.preventDefault(); const from = dragIdxRef.current; if (from != null && from !== i) { moveInQueue(from, i); dragIdxRef.current = i; } }}
               onDragEnd={() => { dragIdxRef.current = null; }}>
               <span style={{ color: "var(--text-faint)", flex: "none" }}><Ic n="grip" s={18} /></span>
-              <div className="row-art">{t.thumbnail ? <img src={t.thumbnail} alt="" /> : <div className="fallback"><Ic n="note" s={20} /></div>}</div>
+              <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={20} /></div>} /> : <div className="fallback"><Ic n="note" s={20} /></div>}</div>
               <button className="row-meta" style={{ textAlign: "left" }} onClick={() => { playIntentRef.current = true; setQIndex(i); }}>
                 <div className="row-title">{t.title}</div>
                 <div className="row-sub">{t.artist}</div>
@@ -1629,7 +1700,7 @@ npm start`}</pre>
         <div className="sheet">
           <div className="sheet-grab" />
           <div style={{ display: "flex", gap: 13, alignItems: "center", padding: "2px 8px 14px" }}>
-            <div className="row-art" style={{ width: 54, height: 54 }}>{t.thumbnail ? <img src={t.thumbnail} alt="" /> : <div className="fallback"><Ic n="note" s={24} /></div>}</div>
+            <div className="row-art" style={{ width: 54, height: 54 }}>{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={24} /></div>} /> : <div className="fallback"><Ic n="note" s={24} /></div>}</div>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 800, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.title}</div>
               <div style={{ color: "var(--text-dim)", fontSize: ".87rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.artist}{t.album ? ` • ${t.album}` : ""}</div>
@@ -1727,6 +1798,7 @@ npm start`}</pre>
           title="YouTube embed player"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
+          onLoad={onEmbedLoad}
           style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none", border: 0 }}
         />
       )}
@@ -1784,7 +1856,7 @@ npm start`}</pre>
                 {suggestItems.map((it, i) => (
                   <button key={"si" + i} className="suggest-item" onMouseDown={(e) => e.preventDefault()}
                     onClick={() => { if (isSong(it)) playSingle(it); else void openCollection(it as Collection); }}>
-                    {isSong(it) && it.thumbnail ? <img src={it.thumbnail} alt="" /> : <span style={{ width: 38, height: 38, borderRadius: 10, display: "grid", placeItems: "center", background: "var(--surface-3)", color: "var(--accent)", flex: "none" }}><Ic n={isSong(it) ? "note" : "library"} s={18} /></span>}
+                    {isSong(it) && it.thumbnail ? <Thumb src={it.thumbnail} fallback={<span style={{ width: 38, height: 38, borderRadius: 10, display: "grid", placeItems: "center", background: "var(--surface-3)", color: "var(--accent)", flex: "none" }}><Ic n={isSong(it) ? "note" : "library"} s={18} /></span>} /> : <span style={{ width: 38, height: 38, borderRadius: 10, display: "grid", placeItems: "center", background: "var(--surface-3)", color: "var(--accent)", flex: "none" }}><Ic n={isSong(it) ? "note" : "library"} s={18} /></span>}
                     <span style={{ minWidth: 0 }}><span className="t" style={{ display: "block" }}>{it.title}</span><span className="s" style={{ display: "block" }}>{isSong(it) ? (it as Track).artist : (it as Collection).kind}</span></span>
                   </button>
                 ))}
@@ -1815,7 +1887,7 @@ npm start`}</pre>
         <div className="mini-player">
           {duration ? <div className="mini-progress"><i style={{ width: `${seekPct}%` }} /></div> : null}
           <button className="mini-track" onClick={() => setPlayerOpen(true)}>
-            {current.thumbnail ? <img src={current.thumbnail} alt="" /> : <span className="fallback"><Ic n="note" s={22} /></span>}
+            {current.thumbnail ? <Thumb src={current.thumbnail} fallback={<span className="fallback"><Ic n="note" s={22} /></span>} /> : <span className="fallback"><Ic n="note" s={22} /></span>}
             <span style={{ minWidth: 0 }}>
               <span className="mini-title" style={{ display: "block" }}>{current.title}</span>
               <span className="mini-artist" style={{ display: "block" }}>{current.artist}</span>

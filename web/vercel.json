@@ -72,6 +72,11 @@
       "regions": [
         "bom1"
       ]
+    },
+    "api/thumb.js": {
+      "regions": [
+        "bom1"
+      ]
     }
   }
 }
