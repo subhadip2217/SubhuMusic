@@ -150,6 +150,7 @@ function EmbedDiag() {
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
   const [imgTest, setImgTest] = useState<{ ytimg?: boolean; gusercontent?: boolean }>({});
+  const [mirrors, setMirrors] = useState<string[]>([]);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const add = useCallback((m: string) => setLog((l) => [...l, `${new Date().toLocaleTimeString()} — ${m}`]), []);
   const send = useCallback((func: string, args: unknown[] = []) => {
@@ -159,6 +160,14 @@ function EmbedDiag() {
   }, []);
   useEffect(() => {
     add(`Testing with "Me at the zoo" (${VID}) — always embeddable.`);
+    // Mirror reachability: the client-side Piped/Invidious fallback is the
+    // path that can work even when YouTube blocks embeds on this network.
+    (async () => {
+      add("Probing mirror instances from this device…");
+      const url = await clientResolveStream(VID, (label, ok, detail) => setMirrors((m) => [...m, `${ok ? "✅" : "❌"} ${label} — ${detail}`]));
+      if (url) add("✅ MIRROR PLAYBACK WORKS on this network — songs can play even if YouTube refuses embeds!");
+      else add("❌ No mirror instance answered from this network.");
+    })();
     const img = new Image();
     img.onload = () => setImgTest((s) => ({ ...s, ytimg: true }));
     img.onerror = () => setImgTest((s) => ({ ...s, ytimg: false }));
@@ -209,6 +218,7 @@ function EmbedDiag() {
       <ul style={{ color: "#a7a5b8", fontSize: 14, lineHeight: 1.7, margin: "14px 0" }}>
         <li>i.ytimg.com reachable: {imgTest.ytimg === undefined ? "testing…" : imgTest.ytimg ? "✅ yes" : "❌ blocked"}</li>
         <li>yt3.googleusercontent.com reachable: {imgTest.gusercontent === undefined ? "testing…" : imgTest.gusercontent ? "✅ yes" : "❌ blocked"}</li>
+        {mirrors.map((m) => <li key={m}>{m}</li>)}
       </ul>
       <pre style={{ whiteSpace: "pre-wrap", background: "#111119", border: "1px solid rgba(255,255,255,.12)", borderRadius: 12, padding: 14, fontSize: 13, lineHeight: 1.6 }}>{log.join("\n")}</pre>
       {playing && <p style={{ color: "#7ee2a8", fontWeight: 600 }}>✅ Playback works on this network! Go back to <a href="/" style={{ color: "#7ee2a8" }}>SubhuMusic</a> — if a song still fails there, it's that video, and the app will find another upload automatically.</p>}
@@ -306,6 +316,8 @@ function AppMain() {
   const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
   const embedPollRef = useRef<number | null>(null);
   const embedWatchdogRef = useRef<number | null>(null);
+  const mirrorRacingRef = useRef(false);
+  const [playbackHelp, setPlaybackHelp] = useState(false);
   // Video IDs that already failed to embed for the current track (the
   // original upload + any alternates we tried). Reset on track change.
   const embedAltsRef = useRef<Set<string>>(new Set());
@@ -442,6 +454,7 @@ function AppMain() {
     fallbackTriedRef.current = false;
     embedTriedRef.current = false;
     embedAltsRef.current.clear();
+    mirrorRacingRef.current = false;
     stopEmbed();
     consecErrorsRef.current = 0;
     setCurTime(0);
@@ -603,6 +616,9 @@ function AppMain() {
     embedWatchdogRef.current = window.setTimeout(() => {
       embedWatchdogRef.current = null;
       if (embedModeRef.current || embedTriedRef.current || !playIntentRef.current) return;
+      // A mirror race is a real chance of playback — never jump to the
+      // embed (which aborts the audio element) while it's in flight.
+      if (mirrorRacingRef.current) { armEmbedWatchdog(videoId, 4000); return; }
       const a = audioRef.current;
       if (a && (a.paused || a.readyState < 3)) startEmbed(videoId);
     }, ms);
@@ -735,6 +751,7 @@ function AppMain() {
       }
     }
     setIsPlaying(false);
+    setPlaybackHelp(true);
     showToast(`YouTube won't embed this song (${why}). Tap ⏭ for the next song — or set up the home resolver in Settings → Playback to play everything.`);
   }
   useEffect(() => {
@@ -846,6 +863,7 @@ function AppMain() {
   /* audio events */
   const onPlaying = () => {
     clearEmbedWatchdog();
+    setPlaybackHelp(false);
     setIsPlaying(true);
     consecErrorsRef.current = 0;
     const cur = currentRef.current;
@@ -885,8 +903,11 @@ function AppMain() {
       }
       // 2) Public mirror instances (Piped/Invidious), resolved from this
       //    device — different networks than the Vercel server, so they can
-      //    succeed where the hosted proxy is bot-walled.
+      //    succeed where the hosted proxy is bot-walled. Hold the embed
+      //    watchdog while the race is in flight.
+      mirrorRacingRef.current = true;
       const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
+      mirrorRacingRef.current = false;
       if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
       // 3) Retry the server proxy once (it re-resolves fresh each time).
       a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
@@ -913,6 +934,7 @@ function AppMain() {
       void advance("auto");
     } else {
       setIsPlaying(false);
+      setPlaybackHelp(true);
       showToast(why);
     }
   };
@@ -2114,6 +2136,11 @@ npm start`}</pre>
         </>
       )}
 
+      {playbackHelp && (
+        <div className="toast" role="button" style={{ cursor: "pointer", background: "linear-gradient(135deg, rgba(111,168,255,.25), rgba(111,168,255,.12))", border: "1px solid rgba(111,168,255,.5)" }} onClick={() => { window.location.href = "/?diag=embed"; }}>
+          Playback keeps failing on this network? Tap to run the 10-second check →
+        </div>
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
