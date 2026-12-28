@@ -508,10 +508,10 @@ function AppMain() {
         mediaSourceRef.current = source;
       }
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.38;
-      analyser.minDecibels = -100;
-      analyser.maxDecibels = -24;
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0.48;
+      analyser.minDecibels = -92;
+      analyser.maxDecibels = -20;
       source.disconnect();
       source.connect(analyser);
       analyser.connect(ctx.destination);
@@ -592,7 +592,7 @@ function AppMain() {
         mirrorRacingRef.current = false;
         consecErrorsRef.current = 0;
         playbackGenerationRef.current += 1;
-        playIntentRef.current = true;
+        setPlaybackUi(true);
         setCurTime(0);
         setDuration(selected.duration);
         setPlaybackHelp(false);
@@ -644,7 +644,7 @@ function AppMain() {
 
     currentRef.current = selected;
     qIndexRef.current = index;
-    playIntentRef.current = true;
+    setPlaybackUi(true);
     setQIndex(index);
     primeAudioAnalyser();
 
@@ -818,8 +818,8 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { primeAudioAnalyser(); playIntentRef.current = true; audioRef.current?.play().catch(() => setIsPlaying(false)); } });
-    navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { playIntentRef.current = false; audioRef.current?.pause(); } });
+    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { primeAudioAnalyser(); setPlaybackUi(true); audioRef.current?.play().catch(() => setPlaybackUi(false)); } });
+    navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { setPlaybackUi(false); audioRef.current?.pause(); } });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
@@ -882,9 +882,12 @@ function AppMain() {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
     if (!cur) return;
     if (reason === "auto" && repeat === "one") {
-      playIntentRef.current = true;
+      setPlaybackUi(true);
       if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); }
-      else { const a = audioRef.current; if (a) { a.currentTime = 0; a.play().catch(() => {}); } }
+      else {
+        const a = audioRef.current;
+        if (a) { a.currentTime = 0; a.play().catch(() => setPlaybackUi(false)); }
+      }
       return;
     }
     if (reason === "auto" && sleep.mode === "track") {
@@ -1191,8 +1194,8 @@ function AppMain() {
       if (cur.source === "online" && cur.videoId && (a.error || !a.currentSrc)) { restartOnlinePlayback(); return; }
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
-      playIntentRef.current = true;
-      a.play().catch(() => { setIsPlaying(false); showToast("Couldn't start playback — check your connection."); });
+      setPlaybackUi(true);
+      a.play().catch(() => { setPlaybackUi(false); showToast("Couldn't start playback — check your connection."); });
     } else {
       setPlaybackUi(false);
       a.pause();
@@ -1570,9 +1573,12 @@ function AppMain() {
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
     const draw = () => {
+      const audioElement = audioRef.current;
+      const audioPlaying = !!audioElement && !audioElement.paused && !audioElement.ended && !embedModeRef.current;
+      const shouldAnimate = isPlaying || audioPlaying;
       const frameAt = performance.now();
       if (frameAt - lastFrameAt < FRAME_INTERVAL) {
-        if (isPlaying) raf = requestAnimationFrame(draw);
+        if (shouldAnimate) raf = requestAnimationFrame(draw);
         return;
       }
       lastFrameAt = frameAt;
@@ -1597,7 +1603,7 @@ function AppMain() {
           activeAnalyser = analyser;
           frequencyData = new Uint8Array(analyser.frequencyBinCount);
         }
-        if (analyser && isPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
+        if (analyser && audioPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
 
         ctx.clearRect(0, 0, w, h);
         const glow = ctx.createRadialGradient(w * 0.5, center, 2, w * 0.5, center, w * 0.62);
@@ -1624,8 +1630,6 @@ function AppMain() {
         const left = Math.max(14, (w - totalWidth) / 2);
         const gap = Math.max(2, totalWidth / BAR_COUNT * 0.24);
         const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
-        const time = performance.now() / 1000;
-
         const sampleRate = analyser?.context.sampleRate || 48000;
         const binHz = sampleRate / (analyser?.fftSize || 2048);
         const minHz = 35;
@@ -1650,23 +1654,19 @@ function AppMain() {
               samples++;
             }
             const rms = samples ? Math.sqrt(squareSum / samples) : 0;
-            const raw = (peak * 0.68 + rms * 0.32) / 255;
-            // Same logarithmic loudness curve used by the Android PCM
-            // processor, so quieter notes remain visible without flattening
-            // drum hits and bass transients.
-            target = Math.log1p(raw * 36) / Math.log(37);
-          } else if (isPlaying) {
-            // This is only a visual idle fallback for sources that do not
-            // expose samples. It is labelled AMBIENT MODE, never live audio.
-            const waveA = Math.sin(time * 2.15 + i * 0.29);
-            const waveB = Math.sin(time * 3.1 - i * 0.13);
-            target = 0.12 + Math.abs(waveA) * 0.14 + Math.abs(waveB) * 0.08;
+            const raw = Math.max(0, Math.min(1, (peak * 0.28 + rms * 0.72) / 255));
+            // Keep the response tied to measured band energy. A gentle power
+            // curve lifts quiet detail without making every bar move together.
+            target = Math.pow(raw, 0.78);
           } else {
-            target = 0.025 + Math.abs(Math.sin(i * 0.18)) * 0.025;
+            // No samples means no fake "music-reactive" movement. This is
+            // especially important for cross-origin YouTube iframe playback,
+            // whose audio cannot be read by this page.
+            target = 0.018;
           }
-          const attack = target > levels[i] ? 0.76 : 0.24;
+          const attack = target > levels[i] ? 0.62 : 0.20;
           levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
-          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.024));
+          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.028));
         }
 
         const style = settings.visualizerStyle;
@@ -1763,7 +1763,7 @@ function AppMain() {
         }
         ctx.globalAlpha = 1;
       }
-      if (isPlaying) raf = requestAnimationFrame(draw);
+      if (shouldAnimate) raf = requestAnimationFrame(draw);
     };
     draw();
     return () => cancelAnimationFrame(raf);
@@ -2443,7 +2443,7 @@ npm start`}</pre>
                     <div className="visualizer-head">
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
                       <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
-                        {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "AMBIENT MODE" : "STANDBY")}
+                        {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
                       </span>
                     </div>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
@@ -2673,8 +2673,13 @@ npm start`}</pre>
         ref={audioRef}
         preload="metadata"
         crossOrigin="anonymous"
+        onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) setPlaybackUi(true); }}
         onPlaying={onPlaying}
-        onPause={() => { if (!embedModeRef.current) setIsPlaying(false); }}
+        onPause={(e) => {
+          // Ignore a queued pause event from the old source if a new track is
+          // already playing on this same audio element.
+          if (!embedModeRef.current && e.currentTarget.paused) setPlaybackUi(false);
+        }}
         onTimeUpdate={(e) => {
           if (embedModeRef.current) return;
           const now = performance.now();
