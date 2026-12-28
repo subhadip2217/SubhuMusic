@@ -484,7 +484,12 @@ function AppMain() {
       return;
     }
     if (analyserRef.current) {
-      setVisualizerLive(true);
+      const activeContext = audioCtxRef.current;
+      if (activeContext?.state === "suspended") {
+        void activeContext.resume().then(() => setVisualizerLive(activeContext.state === "running")).catch(() => setVisualizerLive(false));
+      } else {
+        setVisualizerLive(activeContext?.state === "running");
+      }
       return;
     }
     try {
@@ -1325,7 +1330,7 @@ function AppMain() {
   useEffect(() => {
     if (!playerOpen || !settings.visualizer) return;
     const BAR_COUNT = 48;
-    const FRAME_INTERVAL = 1000 / 30;
+    const FRAME_INTERVAL = 1000 / (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 18 : 30);
     let lastFrameAt = 0;
     let raf = 0;
     let activeAnalyser: AnalyserNode | null = null;
@@ -1337,7 +1342,7 @@ function AppMain() {
     const draw = () => {
       const frameAt = performance.now();
       if (frameAt - lastFrameAt < FRAME_INTERVAL) {
-        if (!reducedMotion && isPlaying) raf = requestAnimationFrame(draw);
+        if (isPlaying) raf = requestAnimationFrame(draw);
         return;
       }
       lastFrameAt = frameAt;
@@ -1526,7 +1531,7 @@ function AppMain() {
         }
         ctx.globalAlpha = 1;
       }
-      if (!reducedMotion && isPlaying) raf = requestAnimationFrame(draw);
+      if (isPlaying) raf = requestAnimationFrame(draw);
     };
     draw();
     return () => cancelAnimationFrame(raf);
