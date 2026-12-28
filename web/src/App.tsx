@@ -371,6 +371,7 @@ function AppMain() {
   const embedTransitionTrackRef = useRef<string | null>(null);
   const embedPollRef = useRef<number | null>(null);
   const embedPlaybackRetryRef = useRef<number | null>(null);
+  const audioPlaybackRetryRef = useRef<number | null>(null);
   const embedWatchdogRef = useRef<number | null>(null);
   const mirrorRacingRef = useRef(false);
   const [playbackHelp, setPlaybackHelp] = useState(false);
@@ -397,8 +398,43 @@ function AppMain() {
   const defaultSleepAppliedRef = useRef(false);
   const lastProgressUiAtRef = useRef(0);
   const setPlaybackUi = useCallback((playing: boolean) => {
+    if (!playing && audioPlaybackRetryRef.current != null) {
+      window.clearInterval(audioPlaybackRetryRef.current);
+      audioPlaybackRetryRef.current = null;
+    }
     playIntentRef.current = playing;
     setIsPlaying(playing);
+  }, []);
+  const retryAudioPlayback = useCallback((trackId: string) => {
+    if (audioPlaybackRetryRef.current != null) window.clearInterval(audioPlaybackRetryRef.current);
+    let attempts = 0;
+    const retry = () => {
+      const audio = audioRef.current;
+      if (!audio || currentRef.current?.id !== trackId || !playIntentRef.current || embedModeRef.current) {
+        if (audioPlaybackRetryRef.current != null) window.clearInterval(audioPlaybackRetryRef.current);
+        audioPlaybackRetryRef.current = null;
+        return;
+      }
+      if (!audio.paused && !audio.ended) {
+        if (audioPlaybackRetryRef.current != null) window.clearInterval(audioPlaybackRetryRef.current);
+        audioPlaybackRetryRef.current = null;
+        return;
+      }
+      if (attempts++ >= 40) {
+        if (audioPlaybackRetryRef.current != null) window.clearInterval(audioPlaybackRetryRef.current);
+        audioPlaybackRetryRef.current = null;
+        setIsPlaying(false);
+        return;
+      }
+      void audio.play().catch((error: any) => {
+        if (error?.name !== "AbortError" && currentRef.current?.id === trackId && playIntentRef.current) {
+          // Keep the requested playback intent alive so the watchdog can
+          // switch to the YouTube player without another Play tap.
+          setIsPlaying(false);
+        }
+      });
+    };
+    audioPlaybackRetryRef.current = window.setInterval(retry, 500);
   }, []);
 
   useEffect(() => {
@@ -735,13 +771,11 @@ function AppMain() {
     const request = audio.play();
     void request.catch((error: any) => {
       if (currentRef.current?.id !== selected.id || error?.name === "AbortError") return;
-      if (error?.name === "NotAllowedError") {
-        setPlaybackUi(false);
-        showToast("Your browser blocked automatic playback. Tap Play once to allow audio on this site.");
-      } else {
-        setPlaybackUi(false);
-      }
+      // Do not cancel autoplay intent when this first attempt fails. Keep
+      // retrying and let the embed watchdog recover this same next track.
+      setIsPlaying(false);
     });
+    retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
   }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi]);
 
@@ -794,6 +828,7 @@ function AppMain() {
       gestureStartedTrackRef.current = null;
       if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       ensureAnalyser();
+      retryAudioPlayback(current.id);
       return cleanup;
     }
     if (resolved.source === "local") {
@@ -801,7 +836,10 @@ function AppMain() {
       audio.src = resolved.localUrl;
       audio.load();
       ensureAnalyser();
-      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+      if (playIntentRef.current) {
+        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        retryAudioPlayback(current.id);
+      }
       return cleanup;
     }
     // Online tracks: play immediately through the hosted server proxy
@@ -830,7 +868,10 @@ function AppMain() {
           audio.src = url;
           audio.load();
           ensureAnalyser();
-          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) void onError(); });
+          if (playIntentRef.current) {
+            audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+            retryAudioPlayback(current.id);
+          }
           armEmbedWatchdog(videoId);
           return;
         }
@@ -839,12 +880,15 @@ function AppMain() {
       audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
       ensureAnalyser();
-      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
+      if (playIntentRef.current) {
+        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        retryAudioPlayback(current.id);
+      }
       armEmbedWatchdog(videoId);
     })();
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, current?.localUrl, current?.videoId]);
+  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback]);
 
   // dynamic album colour
   useEffect(() => {
@@ -1078,11 +1122,11 @@ function AppMain() {
       embedSend("setPlaybackRate", [speedRef.current]);
       embedSend("playVideo");
       attempts += 1;
-      if (attempts >= 30) {
+      if (attempts >= 60) {
         stopEmbedPlaybackRetry();
         if (embedModeRef.current && currentRef.current?.videoId === videoId && playIntentRef.current && embedStateRef.current !== 1) {
-          setPlaybackUi(false);
-          showToast("The next video is not starting. Check the connection or try another upload.");
+          // Keep autoplay intent set; a user pause or a new track will clear it.
+          setIsPlaying(false);
         }
       }
     };
@@ -1144,6 +1188,10 @@ function AppMain() {
     clearEmbedWatchdog();
     detachAnalyser();
     const a = audioRef.current;
+    if (audioPlaybackRetryRef.current != null) {
+      window.clearInterval(audioPlaybackRetryRef.current);
+      audioPlaybackRetryRef.current = null;
+    }
     if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
     setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
@@ -1158,12 +1206,10 @@ function AppMain() {
   function onEmbedLoad() {
     const listen = () => embedSendRaw(JSON.stringify({ event: "listening", id: "sm-embed", channel: "widget" }));
     listen();
-    let tries = 0;
     const retry = window.setInterval(() => {
-      // "Ready", "paused", and "buffering" are not proof that audio has started.
-      // Keep the same player handshake alive until it actually reports PLAYING.
-      if (!embedModeRef.current || embedStateRef.current === 1) { window.clearInterval(retry); return; }
-      tries += 1;
+      // Keep the same player handshake alive until it actually reports PLAYING
+      // or the user explicitly pauses playback.
+      if (!embedModeRef.current || !playIntentRef.current || embedStateRef.current === 1) { window.clearInterval(retry); return; }
       listen();
       if (playIntentRef.current) embedSend("unMute");
       embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
@@ -1171,17 +1217,6 @@ function AppMain() {
       if (playIntentRef.current) embedSend("playVideo");
       else embedSend("pauseVideo");
       if (embedPollRef.current == null) embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
-      if (tries >= 8) {
-        window.clearInterval(retry);
-        // Widget booted but never reached PLAYING: usually activation-gated
-        // audio or a network filter. Don't dead-end — tell the user what to do.
-        window.setTimeout(() => {
-          if (embedModeRef.current && playIntentRef.current && embedStateRef.current !== 1) {
-            setPlaybackUi(false);
-            showToast("Tap the play button to start audio — or set up the home resolver in Settings → Playback for full ad-free playback.");
-          }
-        }, 800);
-      }
     }, 2000);
   }
   // oEmbed probe: YouTube answers 200 only for embeddable videos, so it
@@ -1324,13 +1359,14 @@ function AppMain() {
     const cur = currentRef.current;
     if (!cur) return;
     if (embedModeRef.current) {
-      if (playIntentRef.current) {
+      if (isPlaying) {
         setPlaybackUi(false);
         embedSend("pauseVideo");
       } else {
         setPlaybackUi(true);
         embedSend("unMute");
         embedSend("playVideo");
+        if (cur.videoId) retryEmbedPlayback(cur.videoId);
       }
       return;
     }
@@ -1349,7 +1385,7 @@ function AppMain() {
       setPlaybackUi(false);
       a.pause();
     }
-  }, [ensureAnalyser, showToast]);
+  }, [ensureAnalyser, showToast, isPlaying]);
 
   const toggleShuffle = useCallback(() => {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
@@ -1383,6 +1419,10 @@ function AppMain() {
   /* audio events */
   const onPlaying = () => {
     if (embedModeRef.current) return;
+    if (audioPlaybackRetryRef.current != null) {
+      window.clearInterval(audioPlaybackRetryRef.current);
+      audioPlaybackRetryRef.current = null;
+    }
     directCorsAttemptRef.current = false;
     clearEmbedWatchdog();
     setPlaybackHelp(false);
