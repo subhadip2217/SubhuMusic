@@ -634,6 +634,79 @@ function AppMain() {
     if (opts?.openPlayer) setPlayerOpen(true);
   }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi]);
 
+  // Start a queue transition in the event that caused it (Next/Previous,
+  // queue selection, or the audio/YouTube ended event). Deferring this to the
+  // current-track effect can lose transient user activation on mobile browsers.
+  const startTrackImmediately = useCallback((track: Track, index: number) => {
+    const selected = resolveLocal(track);
+    const previousId = currentRef.current?.id;
+    const audio = audioRef.current;
+
+    currentRef.current = selected;
+    qIndexRef.current = index;
+    playIntentRef.current = true;
+    setQIndex(index);
+    primeAudioAnalyser();
+
+    stopEmbed();
+    clearEmbedWatchdog();
+    fallbackTriedRef.current = false;
+    directCorsAttemptRef.current = false;
+    directNoCorsTriedRef.current = false;
+    directAudioUrlRef.current = null;
+    embedTriedRef.current = false;
+    embedAltsRef.current.clear();
+    mirrorRacingRef.current = false;
+    consecErrorsRef.current = 0;
+    playbackGenerationRef.current += 1;
+    setCurTime(0);
+    setDuration(selected.duration);
+    setPlaybackHelp(false);
+
+    if (!audio) {
+      gestureStartedTrackRef.current = null;
+      return;
+    }
+
+    audio.pause();
+    audio.playbackRate = speedRef.current;
+    audio.crossOrigin = "anonymous";
+    const sourceUrl = selected.source === "local"
+      ? selected.localUrl
+      : selected.videoId
+        ? `/api/audio?videoId=${encodeURIComponent(selected.videoId)}&quality=${qualityRef.current}`
+        : null;
+
+    if (!sourceUrl) {
+      gestureStartedTrackRef.current = null;
+      audio.removeAttribute("src");
+      audio.load();
+      setIsPlaying(false);
+      showToast(selected.source === "local"
+        ? "This local file isn't available — please re-add it in Local Music."
+        : "This track has no playable audio source.");
+      return;
+    }
+
+    audio.src = sourceUrl;
+    audio.load();
+    ensureAnalyser();
+    // Only set the marker when React will see a track change. Re-selecting
+    // the current item does not run the track effect, so it needs no marker.
+    gestureStartedTrackRef.current = previousId !== selected.id ? selected.id : null;
+    const request = audio.play();
+    void request.catch((error: any) => {
+      if (currentRef.current?.id !== selected.id || error?.name === "AbortError") return;
+      if (error?.name === "NotAllowedError") {
+        setPlaybackUi(false);
+        showToast("Your browser blocked automatic playback. Tap Play once to allow audio on this site.");
+      } else {
+        setIsPlaying(false);
+      }
+    });
+    if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
+  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi]);
+
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
     playTracks([toTrack(item)], 0);
@@ -672,7 +745,9 @@ function AppMain() {
     audio.playbackRate = speed;
     if (gestureStartedTrackRef.current === current.id) {
       // Source and play() were already started inside the song-selection
-      // gesture. Do not reload the same track here or interrupt that start.
+      // or queue-transition handler. Consume the marker so revisiting this
+      // track later always loads it again.
+      gestureStartedTrackRef.current = null;
       if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       ensureAnalyser();
       return cleanup;
@@ -821,19 +896,17 @@ function AppMain() {
       return;
     }
     if (idx < q.length - 1) {
-      if (reason === "manual") primeAudioAnalyser();
-      playIntentRef.current = true;
-      setQIndex(idx + 1);
+      startTrackImmediately(q[idx + 1], idx + 1);
       return;
     }
     // At the end, use the shared radio-prefetch request (if already running).
-    // If it hasn't finished yet, wait for it; never require another Play tap.
+    // Recommendations are fetched while the current song plays; if the queue
+    // is already extended, the ended event starts its next item immediately.
     const extra = await fetchAutoNext(cur);
     if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
     const liveQueue = queueRef.current;
     if (liveQueue.length > idx + 1) {
-      playIntentRef.current = true;
-      setQIndex(idx + 1);
+      startTrackImmediately(liveQueue[idx + 1], idx + 1);
       return;
     }
     const knownIds = new Set(liveQueue.map((track) => track.id));
@@ -842,23 +915,21 @@ function AppMain() {
       isAutoplayRecommendation: true,
     }));
     if (additions.length) {
-      setQueue((previous) => {
-        const ids = new Set(previous.map((track) => track.id));
-        return [...previous, ...additions.filter((track) => !ids.has(track.id))];
-      });
-      playIntentRef.current = true;
-      setQIndex(idx + 1);
+      const nextQueue = [...liveQueue, ...additions];
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      startTrackImmediately(nextQueue[idx + 1], idx + 1);
       return;
     }
     if (repeat === "all" || reason === "manual") {
-      if (liveQueue.length > 1) { playIntentRef.current = true; setQIndex(0); }
-      else if (reason === "manual") { playIntentRef.current = true; if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); } else { const a = audioRef.current; if (a) { a.currentTime = 0; a.play().catch(() => {}); } } }
+      const restartIndex = liveQueue.length > 1 ? 0 : idx;
+      startTrackImmediately(liveQueue[restartIndex], restartIndex);
       return;
     }
     playIntentRef.current = false;
     audioRef.current?.pause();
     if (embedModeRef.current) embedSend("pauseVideo");
-  }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast, primeAudioAnalyser]);
+  }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast, primeAudioAnalyser, startTrackImmediately]);
 
   const handleNextRef = useRef(() => {});
   const handlePrevRef = useRef(() => {});
@@ -868,9 +939,11 @@ function AppMain() {
     const a = audioRef.current;
     if (a && a.currentTime > 3) { a.currentTime = 0; return; }
     const idx = qIndexRef.current;
-    playIntentRef.current = true;
-    setQIndex(idx > 0 ? idx - 1 : queueRef.current.length - 1);
-  }, []);
+    const q = queueRef.current;
+    if (!q.length) return;
+    const previousIndex = idx > 0 ? idx - 1 : q.length - 1;
+    startTrackImmediately(q[previousIndex], previousIndex);
+  }, [startTrackImmediately]);
   handleNextRef.current = handleNext;
   handlePrevRef.current = handlePrev;
   const advanceRef = useRef(advance);
@@ -2473,7 +2546,7 @@ npm start`}</pre>
               onDragEnd={() => { dragIdxRef.current = null; }}>
               <span style={{ color: "var(--text-faint)", flex: "none" }}><Ic n="grip" s={18} /></span>
               <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={20} /></div>} /> : <div className="fallback"><Ic n="note" s={20} /></div>}</div>
-              <button className="row-meta" style={{ textAlign: "left" }} onClick={() => { playIntentRef.current = true; setQIndex(i); }}>
+              <button className="row-meta" style={{ textAlign: "left" }} onClick={() => startTrackImmediately(t, i)}>
                 <div className="row-title">{t.title}</div>
                 <div className="row-sub">{t.artist}</div>
               </button>
