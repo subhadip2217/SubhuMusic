@@ -672,13 +672,57 @@ function AppMain() {
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
   }, [current?.id, primeAudioAnalyser]);
 
-  const fetchAutoNext = useCallback(async (from: Track): Promise<Track[]> => {
-    if (from.source !== "online" || !from.videoId) return [];
-    try {
-      const r = await apiNext(from.videoId);
-      return r.items.filter(isSong).map(toTrack).slice(0, 12);
-    } catch { return []; }
-  }, []);
+  const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
+    if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
+    const key = from.videoId;
+    const cached = autoNextCacheRef.current.get(key);
+    if (cached) return cached;
+    const request = apiNext(key)
+      .then((result) => (result.items || [])
+        .filter(isSong)
+        .map((item) => ({ ...toTrack(item), isAutoplayRecommendation: true }))
+        .slice(0, 18))
+      .catch(() => []);
+    autoNextCacheRef.current.set(key, request);
+    if (autoNextCacheRef.current.size > 20) {
+      const oldest = autoNextCacheRef.current.keys().next().value;
+      if (oldest && oldest !== key) autoNextCacheRef.current.delete(oldest);
+    }
+    void request.then((items) => {
+      if (!items.length) autoNextCacheRef.current.delete(key);
+    });
+    return request;
+  }, [settings.autoPlay]);
+
+  // Android-style Autoplay: fetch and append the radio mix while the final
+  // queued track is still playing, so the next track is ready at track end.
+  useEffect(() => {
+    if (!settings.autoPlay || !current || current.source !== "online" || !current.videoId) return;
+    const index = qIndexRef.current;
+    if (index < queueRef.current.length - 1) return;
+    const sourceId = current.id;
+    let active = true;
+    void fetchAutoNext(current).then((items) => {
+      if (!active || !items.length || currentRef.current?.id !== sourceId) return;
+      setQueue((previous) => {
+        if (currentRef.current?.id !== sourceId) return previous;
+        const existingIds = new Set(previous.map((track) => track.id));
+        const additions = items.filter((track) => !existingIds.has(track.id));
+        return additions.length ? [...previous, ...additions] : previous;
+      });
+    });
+    return () => { active = false; };
+  }, [current?.id, current?.source, current?.videoId, settings.autoPlay, fetchAutoNext]);
+
+  // Turning Autoplay off removes only recommendations it added; manually
+  // queued songs and the current track are preserved.
+  useEffect(() => {
+    if (settings.autoPlay) return;
+    autoNextCacheRef.current.clear();
+    setQueue((previous) => previous.filter((track, index) =>
+      index <= qIndexRef.current || !track.isAutoplayRecommendation
+    ));
+  }, [settings.autoPlay]);
 
   const advance = useCallback(async (reason: "auto" | "manual") => {
     const requestId = ++advanceRequestRef.current;
@@ -698,25 +742,45 @@ function AppMain() {
       showToast("Sleep timer finished — playback stopped");
       return;
     }
-    if (idx < q.length - 1) { playIntentRef.current = true; setQIndex(idx + 1); return; }
-    // at the end: try autoplay (watch-next), else loop or stop
+    if (idx < q.length - 1) {
+      if (reason === "manual") primeAudioAnalyser();
+      playIntentRef.current = true;
+      setQIndex(idx + 1);
+      return;
+    }
+    // At the end, use the shared radio-prefetch request (if already running).
+    // If it hasn't finished yet, wait for it; never require another Play tap.
     const extra = await fetchAutoNext(cur);
     if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
-    if (extra.length) {
-      setQueue((prev) => [...prev, ...extra.map((t) => resolveLocal(t))]);
+    const liveQueue = queueRef.current;
+    if (liveQueue.length > idx + 1) {
+      playIntentRef.current = true;
+      setQIndex(idx + 1);
+      return;
+    }
+    const knownIds = new Set(liveQueue.map((track) => track.id));
+    const additions = extra.filter((track) => !knownIds.has(track.id)).map((track) => ({
+      ...resolveLocal(track),
+      isAutoplayRecommendation: true,
+    }));
+    if (additions.length) {
+      setQueue((previous) => {
+        const ids = new Set(previous.map((track) => track.id));
+        return [...previous, ...additions.filter((track) => !ids.has(track.id))];
+      });
       playIntentRef.current = true;
       setQIndex(idx + 1);
       return;
     }
     if (repeat === "all" || reason === "manual") {
-      if (q.length > 1) { playIntentRef.current = true; setQIndex(0); }
+      if (liveQueue.length > 1) { playIntentRef.current = true; setQIndex(0); }
       else if (reason === "manual") { playIntentRef.current = true; if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); } else { const a = audioRef.current; if (a) { a.currentTime = 0; a.play().catch(() => {}); } } }
       return;
     }
     playIntentRef.current = false;
     audioRef.current?.pause();
     if (embedModeRef.current) embedSend("pauseVideo");
-  }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast]);
+  }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast, primeAudioAnalyser]);
 
   const handleNextRef = useRef(() => {});
   const handlePrevRef = useRef(() => {});
