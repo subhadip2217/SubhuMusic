@@ -1840,14 +1840,27 @@ function AppMain() {
     <button className={`switch ${on ? "on" : ""}`} onClick={onToggle} aria-pressed={on} />
   );
 
+  const selectSetting = (title: string, hint: string, value: string, options: string[], onChange: (value: string) => void) => (
+    <label className="settings-choice">
+      <span className="settings-choice-copy"><b>{title}</b><small>{hint}</small></span>
+      <select className="mini-input" value={value} onChange={(e) => onChange(e.target.value)}>
+        {options.map((option) => <option key={option} value={option}>{option}</option>)}
+      </select>
+    </label>
+  );
+  const toggleSetting = (title: string, hint: string, checked: boolean, onChange: () => void) => (
+    <div className="setting-row"><div className="lbl"><b>{title}</b><span>{hint}</span></div><Switch on={checked} onToggle={onChange} /></div>
+  );
+
   const renderSettings = () => (
     <div className="view">
       <h1 className="greet" style={{ marginTop: 8 }}>Settings</h1>
-      <p className="greet-sub">Appearance & playback — the same controls as the Android app, kept on this device.</p>
+      <p className="greet-sub">Make the web player feel like your SubhuMusic app. Changes are saved on this device.</p>
       <div className="settings-grid">
         <div className="panel">
           <h3>Appearance</h3>
-          <p className="hint">Accent presets from the app's Ocean theme family.</p>
+          <p className="hint">Choose your theme mode, accent palette and artwork-driven colours.</p>
+          {selectSetting("Theme mode", "Follow your browser, or keep a fixed light or dark theme.", settings.themeMode, ["System", "Light", "Dark"], (v) => setSettings((s) => ({ ...s, themeMode: v as Settings["themeMode"] })))}
           <div className="preset-grid">
             {Object.entries(PRESETS).map(([name, hex]) => (
               <button key={name} className={`preset ${settings.preset === name ? "sel" : ""}`} onClick={() => setSettings((s) => ({ ...s, preset: name }))}>
@@ -1855,14 +1868,8 @@ function AppMain() {
               </button>
             ))}
           </div>
-          <div className="setting-row">
-            <div className="lbl"><b>AMOLED black</b><span>Pure-black backgrounds</span></div>
-            <Switch on={settings.amoled} onToggle={() => setSettings((s) => ({ ...s, amoled: !s.amoled }))} />
-          </div>
-          <div className="setting-row">
-            <div className="lbl"><b>Dynamic album colour</b><span>Accent follows the artwork</span></div>
-            <Switch on={settings.dynamicAlbum} onToggle={() => setSettings((s) => ({ ...s, dynamicAlbum: !s.dynamicAlbum }))} />
-          </div>
+          {themeMode === "Dark" && toggleSetting("AMOLED black", "Use a pure-black background in dark mode.", settings.amoled, () => setSettings((s) => ({ ...s, amoled: !s.amoled })))}
+          {toggleSetting("Dynamic album colour", "Let the current artwork tint the accent colour.", settings.dynamicAlbum, () => setSettings((s) => ({ ...s, dynamicAlbum: !s.dynamicAlbum })))}
           <div className="setting-row">
             <div className="lbl"><b>UI density</b><span>Text size</span></div>
             <div className="seg">
