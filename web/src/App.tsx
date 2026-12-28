@@ -2426,9 +2426,12 @@ npm start`}</pre>
 
       {current && (
         <div className={`mini-player mini-${settings.miniPlayerStyle.toLowerCase()} control-${settings.miniPlayerControlShape.toLowerCase()} mini-progress-${settings.miniPlayerProgress.toLowerCase()}`} style={{ "--mini-progress": `${seekPct}%` } as React.CSSProperties}>
-          {duration && settings.miniPlayerProgress !== "None" && settings.miniPlayerProgress !== "Ring" ? <div className="mini-progress"><i style={{ width: `${seekPct}%` }} /></div> : null}
+          {duration && settings.miniPlayerProgress === "Line" ? <div className="mini-progress"><i style={{ width: `${seekPct}%` }} /></div> : null}
           <button className="mini-track" onClick={() => setPlayerOpen(true)}>
+            <span className="mini-art">
             {current.thumbnail ? <Thumb src={current.thumbnail} fallback={<span className="fallback"><Ic n="note" s={22} /></span>} /> : <span className="fallback"><Ic n="note" s={22} /></span>}
+            {settings.miniPlayerProgress === "Ring" && <i className="mini-art-ring" />}
+          </span>
             <span style={{ minWidth: 0 }}>
               <span className="mini-title" style={{ display: "block" }}>{current.title}</span>
               <span className="mini-artist" style={{ display: "block" }}>{current.artist}</span>
