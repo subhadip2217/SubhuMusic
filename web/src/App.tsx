@@ -502,7 +502,7 @@ function AppMain() {
       const at = queueRef.current.findIndex((t) => t.id === list[startIdx].id);
       if (at >= 0 && at === qIndexRef.current) {
         if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); playIntentRef.current = true; }
-        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => setPlaybackUi(false)); } }
+        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => setIsPlaying(false)); } }
         if (opts?.openPlayer) setPlayerOpen(true);
         return;
       }
@@ -557,7 +557,7 @@ function AppMain() {
       if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return cleanup; }
       audio.src = resolved.localUrl;
       audio.load();
-      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
+      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
       return cleanup;
     }
     // Online tracks: play immediately through the hosted server proxy
@@ -613,7 +613,7 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { playIntentRef.current = true; audioRef.current?.play().catch(() => setPlaybackUi(false)); } });
+    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { playIntentRef.current = true; audioRef.current?.play().catch(() => setIsPlaying(false)); } });
     navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { playIntentRef.current = false; audioRef.current?.pause(); } });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
@@ -783,7 +783,7 @@ function AppMain() {
         // Widget booted but never reached PLAYING: usually activation-gated
         // audio or a network filter. Don't dead-end — tell the user what to do.
         window.setTimeout(() => {
-          if (embedModeRef.current && embedStateRef.current !== 1 && embedStateRef.current !== 3) {
+          if (embedModeRef.current && playIntentRef.current && embedStateRef.current !== 1 && embedStateRef.current !== 3) {
             setPlaybackUi(false);
             showToast("Tap the play button to start audio — or set up the home resolver in Settings → Playback for full ad-free playback.");
           }
@@ -924,7 +924,7 @@ function AppMain() {
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
       playIntentRef.current = true;
-      a.play().catch(() => { setPlaybackUi(false); showToast("Couldn't start playback — check your connection."); });
+      a.play().catch(() => { setIsPlaying(false); showToast("Couldn't start playback — check your connection."); });
     } else {
       setPlaybackUi(false);
       a.pause();
