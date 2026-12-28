@@ -1893,6 +1893,7 @@ function AppMain() {
           {selectSetting("Artwork shape", "Shape used for the large album artwork.", settings.artworkShape, ["Rounded", "Square", "Circle", "Squircle", "Flower", "Cookie", "Arch", "Slanted"], (v) => setSettings((s) => ({ ...s, artworkShape: v as Settings["artworkShape"] })))}
           {selectSetting("Mini-player style", "Choose a card, flat, compact or pill mini-player.", settings.miniPlayerStyle, ["Card", "Flat", "Compact", "Pill"], (v) => setSettings((s) => ({ ...s, miniPlayerStyle: v as Settings["miniPlayerStyle"] })))}
           {selectSetting("Mini-player control shape", "Change the play, previous and next control backgrounds.", settings.miniPlayerControlShape, ["Circle", "Rounded", "Pill", "None"], (v) => setSettings((s) => ({ ...s, miniPlayerControlShape: v as Settings["miniPlayerControlShape"] })))}
+          {selectSetting("Mini-player progress", "Show progress as a ring, line, filling track or hide it.", settings.miniPlayerProgress, ["Ring", "Line", "Fill", "None"], (v) => setSettings((s) => ({ ...s, miniPlayerProgress: v as Settings["miniPlayerProgress"] })))}
           {selectSetting("Player button style", "Style the full-player action buttons.", settings.playerButtonStyle, ["Pill", "Rounded", "Minimal"], (v) => setSettings((s) => ({ ...s, playerButtonStyle: v as Settings["playerButtonStyle"] })))}
         </div>
 
