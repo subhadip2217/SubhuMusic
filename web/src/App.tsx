@@ -403,6 +403,11 @@ function AppMain() {
       audioPlaybackRetryRef.current = null;
     }
     playIntentRef.current = playing;
+    try {
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+      }
+    } catch { /* Media Session is optional */ }
     setIsPlaying(playing);
   }, []);
   const retryAudioPlayback = useCallback((trackId: string) => {
@@ -540,7 +545,7 @@ function AppMain() {
       if (!Ctx) { setVisualizerLive(false); return; }
       let ctx = audioCtxRef.current;
       if (!ctx) {
-        ctx = new Ctx() as AudioContext;
+        ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
         audioCtxRef.current = ctx;
       }
       let source = mediaSourceRef.current;
@@ -579,7 +584,7 @@ function AppMain() {
       if (!ctx) {
         const Ctx = window.AudioContext || (window as any).webkitAudioContext;
         if (!Ctx) return;
-        ctx = new Ctx() as AudioContext;
+        ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
         audioCtxRef.current = ctx;
       }
       if (ctx.state === "suspended") {
@@ -912,6 +917,34 @@ function AppMain() {
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
   }, [current?.id, primeAudioAnalyser]);
+
+  // Keep Web Audio's output context active while a track is playing. The
+  // audio element remains the media source, while this context powers the
+  // visualizer; resuming it after Android Chrome backgrounds/restores the tab
+  // prevents a suspended analyser graph from silencing the media element.
+  useEffect(() => {
+    const resumePlaybackContext = () => {
+      if (!playIntentRef.current) return;
+      const context = audioCtxRef.current;
+      if (context?.state === "suspended") {
+        void context.resume().catch(() => { /* The next foreground event retries. */ });
+      }
+      const audio = audioRef.current;
+      if (!document.hidden && audio && !audio.paused && !audio.ended) {
+        try {
+          if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+        } catch { /* Media Session is optional */ }
+      }
+    };
+    const handleVisibilityChange = () => resumePlaybackContext();
+    const handlePageShow = () => resumePlaybackContext();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
@@ -2865,11 +2898,16 @@ npm start`}</pre>
         onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) setPlaybackUi(true); }}
         onPlaying={onPlaying}
         onPause={(e) => {
-          // User/OS pause actions clear playIntentRef before calling pause().
-          // A delayed pause event from the previous source during an automatic
-          // handoff must not cancel the new track's playback intent.
-          if (!embedModeRef.current && e.currentTarget.paused && !playIntentRef.current) {
-            setPlaybackUi(false);
+          // Keep Android's lock-screen media controls in sync even when Chrome
+          // or the operating system pauses the native audio element.
+          if (!embedModeRef.current && e.currentTarget.paused) {
+            try {
+              if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+            } catch { /* Media Session is optional */ }
+            // User/OS pause actions clear playIntentRef before calling pause().
+            // A delayed pause event during a track handoff must not cancel the
+            // new track's playback intent.
+            if (!playIntentRef.current) setPlaybackUi(false);
           }
         }}
         onTimeUpdate={(e) => {
