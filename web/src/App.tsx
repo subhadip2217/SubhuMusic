@@ -1340,19 +1340,26 @@ function AppMain() {
         ctx.fillStyle = glow;
         ctx.fillRect(0, 0, w, h);
 
+        const vizAccent = settings.visualizerColor === "White" ? "#ffffff" : (settings.visualizerColor === "Cover" && dynamicColor ? dynamicColor : accent);
         const gradient = ctx.createLinearGradient(0, center - maxBarHeight, 0, center + maxBarHeight);
-        gradient.addColorStop(0, "#ffffff");
-        gradient.addColorStop(0.2, accent);
-        gradient.addColorStop(0.55, rgba(accent, 0.78));
-        gradient.addColorStop(1, rgba(accent, 0.16));
+        if (settings.visualizerColor === "Spectrum") {
+          gradient.addColorStop(0, "#ff729c");
+          gradient.addColorStop(0.25, "#ffc86b");
+          gradient.addColorStop(0.5, "#69d7ac");
+          gradient.addColorStop(0.75, "#63c9ff");
+          gradient.addColorStop(1, "#b99aff");
+        } else {
+          gradient.addColorStop(0, "#ffffff");
+          gradient.addColorStop(0.2, vizAccent);
+          gradient.addColorStop(0.55, rgba(vizAccent, 0.78));
+          gradient.addColorStop(1, rgba(vizAccent, 0.16));
+        }
         const totalWidth = Math.min(w - 28, 1080);
         const left = Math.max(14, (w - totalWidth) / 2);
         const gap = Math.max(2, totalWidth / BAR_COUNT * 0.24);
         const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
         const time = performance.now() / 1000;
 
-        ctx.fillStyle = rgba(accent, 0.28);
-        ctx.fillRect(left, center, totalWidth, 1);
         for (let i = 0; i < BAR_COUNT; i++) {
           let target = 0.035;
           if (analyser && isPlaying && frequencyData.length) {
@@ -1378,22 +1385,99 @@ function AppMain() {
           const attack = target > levels[i] ? 0.42 : 0.12;
           levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
           peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.012));
-          const height = Math.max(4, levels[i] * maxBarHeight);
-          const x = left + i * (barWidth + gap);
-          const radius = Math.min(barWidth / 2, 5);
-          ctx.globalAlpha = 0.92;
-          ctx.fillStyle = gradient;
+        }
+
+        const style = settings.visualizerStyle;
+        ctx.globalAlpha = 0.92;
+        ctx.strokeStyle = gradient;
+        ctx.fillStyle = gradient;
+        if (style === "Wave") {
           ctx.beginPath();
-          ctx.roundRect(x, center - height, barWidth, height, radius);
-          ctx.fill();
-          ctx.globalAlpha = 0.52;
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const x = left + (i / (BAR_COUNT - 1)) * totalWidth;
+            const y = center - Math.max(3, levels[i] * maxBarHeight);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.lineWidth = 3;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.shadowColor = vizAccent;
+          ctx.shadowBlur = 12;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.globalAlpha = 0.24;
           ctx.beginPath();
-          ctx.roundRect(x, center + 7, barWidth, Math.max(3, height * 0.66), radius);
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const x = left + (i / (BAR_COUNT - 1)) * totalWidth;
+            const y = center + Math.max(3, levels[i] * maxBarHeight * 0.72);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else if (style === "Ring") {
+          const cx = w / 2, cy = h / 2, baseRadius = Math.min(w, h) * 0.22;
+          ctx.save();
+          ctx.translate(cx, cy);
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const angle = (i / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
+            const bar = Math.max(3, levels[i] * maxBarHeight * 0.55);
+            ctx.save();
+            ctx.rotate(angle);
+            ctx.beginPath();
+            ctx.roundRect(-Math.max(1.5, barWidth * 0.32), -baseRadius - bar, Math.max(3, barWidth * 0.64), bar, 3);
+            ctx.fill();
+            ctx.restore();
+          }
+          ctx.beginPath();
+          ctx.arc(0, 0, baseRadius - 5, 0, Math.PI * 2);
+          ctx.globalAlpha = 0.16;
           ctx.fill();
-          const peakY = center - Math.max(5, peaks[i] * maxBarHeight) - 4;
-          ctx.globalAlpha = 0.72;
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(x, peakY, barWidth, 2);
+          ctx.restore();
+        } else if (style === "Pulse") {
+          const average = levels.reduce((sum, value) => sum + value, 0) / BAR_COUNT;
+          const radius = Math.min(w, h) * (0.14 + average * 0.25);
+          ctx.save();
+          ctx.shadowColor = vizAccent;
+          ctx.shadowBlur = isPlaying ? 28 : 8;
+          ctx.beginPath();
+          ctx.arc(w / 2, h / 2, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.globalAlpha = 0.58;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(w / 2, h / 2, radius + 10 + average * 14, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          ctx.fillStyle = rgba(vizAccent, 0.25);
+          ctx.fillRect(left, center, totalWidth, 1);
+          if (style === "Glow") {
+            ctx.shadowColor = vizAccent;
+            ctx.shadowBlur = 14;
+          }
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const height = Math.max(4, levels[i] * maxBarHeight);
+            const x = left + i * (barWidth + gap);
+            const radius = Math.min(barWidth / 2, 5);
+            ctx.globalAlpha = 0.92;
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.roundRect(x, center - height, barWidth, height, radius);
+            ctx.fill();
+            ctx.globalAlpha = 0.52;
+            ctx.beginPath();
+            ctx.roundRect(x, center + 7, barWidth, Math.max(3, height * 0.66), radius);
+            ctx.fill();
+            if (style === "Bars") {
+              const peakY = center - Math.max(5, peaks[i] * maxBarHeight) - 4;
+              ctx.globalAlpha = 0.72;
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(x, peakY, barWidth, 2);
+            }
+          }
+          ctx.shadowBlur = 0;
         }
         ctx.globalAlpha = 1;
       }
@@ -1401,7 +1485,7 @@ function AppMain() {
     };
     draw();
     return () => cancelAnimationFrame(raf);
-  }, [playerOpen, settings.visualizer, isPlaying, accent]);
+  }, [playerOpen, settings.visualizer, isPlaying, accent, settings.visualizerStyle, settings.visualizerColor, dynamicColor]);
 
   /* ---------- queue helpers ---------- */
   const moveInQueue = (from: number, to: number) => {
