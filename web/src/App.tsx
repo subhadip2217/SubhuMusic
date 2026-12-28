@@ -605,13 +605,17 @@ function AppMain() {
         if (!requestIsCurrent() || !audioRef.current) return;
         if (url) {
           resolveErrorRef.current = null;
-          // Direct CDN URL resolved from the home network: detach the
-          // analyser so Chrome doesn't silence a CORS-tainted element.
-          detachAnalyser();
-          audio.removeAttribute("crossorigin");
+          // Give the home resolver a CORS-enabled attempt first so Web Audio
+          // can sample its real spectrum when the resolver permits it.
+          // onError falls back to no-CORS playback if the source rejects it.
+          directAudioUrlRef.current = url;
+          directCorsAttemptRef.current = true;
+          directNoCorsTriedRef.current = false;
+          audio.crossOrigin = "anonymous";
+          ensureAnalyser();
           audio.src = url;
           audio.load();
-          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
+          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) void onError(); });
           armEmbedWatchdog(videoId);
           return;
         }
