@@ -382,6 +382,7 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const directCorsAttemptRef = useRef(false);
   const directNoCorsTriedRef = useRef(false);
   const directAudioUrlRef = useRef<string | null>(null);
@@ -507,9 +508,9 @@ function AppMain() {
       }
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 4096;
-      analyser.smoothingTimeConstant = 0.58;
-      analyser.minDecibels = -92;
-      analyser.maxDecibels = -22;
+      analyser.smoothingTimeConstant = 0.38;
+      analyser.minDecibels = -100;
+      analyser.maxDecibels = -24;
       source.disconnect();
       source.connect(analyser);
       analyser.connect(ctx.destination);
@@ -523,6 +524,17 @@ function AppMain() {
       setVisualizerLive(false);
     }
   }, [detachAnalyser]);
+
+  // Prime Web Audio synchronously from the user gesture that starts a track.
+  // Mobile browsers may otherwise leave a newly-created AudioContext suspended
+  // because the media element starts later from a React effect.
+  const primeAudioAnalyser = useCallback(() => {
+    ensureAnalyser();
+    const ctx = audioCtxRef.current;
+    if (ctx?.state === "suspended") {
+      void ctx.resume().then(() => setVisualizerLive(ctx.state === "running")).catch(() => setVisualizerLive(false));
+    }
+  }, [ensureAnalyser]);
 
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
