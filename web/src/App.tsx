@@ -1077,7 +1077,9 @@ function AppMain() {
     listen();
     let tries = 0;
     const retry = window.setInterval(() => {
-      if (!embedModeRef.current || embedStateRef.current === 1 || embedStateRef.current === 2 || embedStateRef.current === 3 || embedStateRef.current === 5) { window.clearInterval(retry); return; }
+      // "Ready", "paused", and "buffering" are not proof that audio has started.
+      // Keep the same player handshake alive until it actually reports PLAYING.
+      if (!embedModeRef.current || embedStateRef.current === 1) { window.clearInterval(retry); return; }
       tries += 1;
       listen();
       if (playIntentRef.current) embedSend("unMute");
@@ -1091,7 +1093,7 @@ function AppMain() {
         // Widget booted but never reached PLAYING: usually activation-gated
         // audio or a network filter. Don't dead-end — tell the user what to do.
         window.setTimeout(() => {
-          if (embedModeRef.current && playIntentRef.current && embedStateRef.current !== 1 && embedStateRef.current !== 3) {
+          if (embedModeRef.current && playIntentRef.current && embedStateRef.current !== 1) {
             setPlaybackUi(false);
             showToast("Tap the play button to start audio — or set up the home resolver in Settings → Playback for full ad-free playback.");
           }
