@@ -17,6 +17,7 @@ export interface Track {
   localUrl?: string; // object URL (session only)
   explicit?: boolean;
   isVideo?: boolean;
+  isAutoplayRecommendation?: boolean;
 }
 
 export interface Collection {
@@ -36,6 +37,7 @@ export interface HistoryEntry { track: Track; playedAt: number; plays: number }
 
 export interface Settings {
   preset: string;
+  autoPlay: boolean;
   themeMode: "System" | "Light" | "Dark";
   amoled: boolean;
   dynamicAlbum: boolean;
@@ -69,6 +71,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   preset: "Ocean",
+  autoPlay: true,
   themeMode: "Dark",
   amoled: true,
   dynamicAlbum: false,
