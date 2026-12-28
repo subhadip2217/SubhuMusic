@@ -45,6 +45,7 @@ function Ic({ n, s = 22 }: { n: string; s?: number }) {
     timer: <><circle cx="12" cy="13.2" r="7.2" /><path d="M12 9.6v3.8l2.6 1.6" /><path d="M9.5 2.8h5" /><path d="M12 5.8v.4" /></>,
     more: <><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none" /></>,
     close: <><line x1="6" y1="6" x2="18" y2="18" /><line x1="18" y1="6" x2="6" y2="18" /></>,
+    refresh: <><path d="M20 7v5h-5" /><path d="M4 17v-5h5" /><path d="M5.6 9a7 7 0 0 1 11.7-2L20 12M4 12l2.7 5a7 7 0 0 0 11.7-2" /></>,
     chevDown: <path d="M5 9.5 12 16.5 19 9.5" />,
     back: <><path d="M14.5 5 8 12l6.5 7" /></>,
     share: <><circle cx="6" cy="12" r="2.4" /><circle cx="17.5" cy="5.5" r="2.4" /><circle cx="17.5" cy="18.5" r="2.4" /><path d="M8.2 10.8 15.4 6.6M8.2 13.2l7.2 4.2" /></>,
@@ -285,6 +286,7 @@ function AppMain() {
   const qIndexRef = useRef(qIndex); qIndexRef.current = qIndex;
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [visualizerLive, setVisualizerLive] = useState(false);
   const [curTime, setCurTime] = useState(0);
   const [duration, setDuration] = useState<number | undefined>(undefined);
   const [volume, setVolume] = useState(() => load("sm_volume", 0.85));
@@ -344,6 +346,7 @@ function AppMain() {
   const [lyricLines, setLyricLines] = useState<{ time: number | null; text: string }[] | null>(null);
   const [lyricsSynced, setLyricsSynced] = useState(false);
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsRetry, setLyricsRetry] = useState(0);
   const lyricForRef = useRef<string | null>(null);
   const lyricRequestRef = useRef(0);
   const lyricLoadedRef = useRef<string | null>(null);
@@ -425,40 +428,65 @@ function AppMain() {
     });
   }, []);
 
-  // Once a media element is routed through WebAudio it only sounds via the
-  // graph. Switching to a direct (non-CORS) CDN stream must therefore
-  // reconnect the source node straight to the destination — a bare
-  // disconnect() would silence playback.
+  // Reuse one MediaElementAudioSourceNode for the lifetime of the audio
+  // element, and route it to either the analyser or speakers as the stream
+  // origin changes. Browsers do not allow a second source node per element.
   const detachAnalyser = useCallback(() => {
     try {
       const srcNode = mediaSourceRef.current;
       const ctx = audioCtxRef.current;
-      if (srcNode && ctx) { srcNode.disconnect(); srcNode.connect(ctx.destination); }
-    } catch { /* noop */ }
+      if (srcNode && ctx) {
+        srcNode.disconnect();
+        srcNode.connect(ctx.destination);
+      }
+    } catch { /* keep playback available if WebAudio is unavailable */ }
     analyserRef.current = null;
+    setVisualizerLive(false);
   }, []);
 
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio || analyserRef.current || mediaSourceRef.current) return;
-    // Only tap the stream when it is same-origin (proxy/local blob). A
-    // direct cross-origin CDN stream is CORS-tainted and Chrome would
-    // silence a WebAudio-routed element playing it; the visualizer then
-    // uses its animated fallback bars instead.
+    if (!audio) return;
     const srcUrl = audio.currentSrc || audio.src;
-    const safe = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
-    if (!safe) return;
+    const sameOrigin = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
+    // Cross-origin streams without CORS permission cannot be sampled. Keep
+    // them audible and make the limited ambient mode explicit in the UI.
+    if (!sameOrigin) {
+      detachAnalyser();
+      return;
+    }
+    if (analyserRef.current) {
+      setVisualizerLive(true);
+      return;
+    }
     try {
       const Ctx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!Ctx) return;
-      const ctx: AudioContext = new Ctx();
-      const src = ctx.createMediaElementSource(audio);
-      const an = ctx.createAnalyser();
-      an.fftSize = 256;
-      src.connect(an); an.connect(ctx.destination);
-      audioCtxRef.current = ctx; analyserRef.current = an; mediaSourceRef.current = src;
-    } catch { /* visualizer falls back to synthetic bars */ }
-  }, []);
+      if (!Ctx) { setVisualizerLive(false); return; }
+      let ctx = audioCtxRef.current;
+      if (!ctx) {
+        ctx = new Ctx() as AudioContext;
+        audioCtxRef.current = ctx;
+      }
+      let source = mediaSourceRef.current;
+      if (!source) {
+        source = ctx.createMediaElementSource(audio);
+        mediaSourceRef.current = source;
+      }
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.82;
+      analyser.minDecibels = -88;
+      analyser.maxDecibels = -18;
+      source.disconnect();
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      analyserRef.current = analyser;
+      setVisualizerLive(true);
+      if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    } catch {
+      setVisualizerLive(false);
+    }
+  }, [detachAnalyser]);
 
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
@@ -497,6 +525,7 @@ function AppMain() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !current) return;
+    setVisualizerLive(false);
     const generation = ++playbackGenerationRef.current;
     let cancelled = false;
     const requestIsCurrent = () =>
@@ -1205,7 +1234,7 @@ function AppMain() {
         if (lyricLoadedRef.current !== key) lyricForRef.current = null;
       }
     };
-  }, [lyricsOpen, current?.id, current?.title, current?.artist, current?.duration]);
+  }, [lyricsOpen, current?.id, current?.title, current?.artist, current?.duration, lyricsRetry]);
 
   const activeLyricIdx = useMemo(() => {
     if (!lyricsSynced || !lyricLines) return -1;
@@ -1225,45 +1254,113 @@ function AppMain() {
       const panelRect = panel.getBoundingClientRect();
       const lineRect = el.getBoundingClientRect();
       const top = panel.scrollTop + lineRect.top - panelRect.top - panel.clientHeight / 2 + lineRect.height / 2;
-      panel.scrollTo({ top, behavior: "smooth" });
+      const distance = Math.abs(panel.scrollTop - top);
+      panel.scrollTo({ top, behavior: distance > panel.clientHeight * 0.85 ? "smooth" : "auto" });
     }
   }, [activeLyricIdx, lyricsOpen]);
 
   /* ---------- visualizer ---------- */
   useEffect(() => {
     if (!playerOpen || !settings.visualizer) return;
+    const BAR_COUNT = 64;
     let raf = 0;
+    let activeAnalyser: AnalyserNode | null = null;
+    let frequencyData = new Uint8Array(0);
+    const levels = new Float32Array(BAR_COUNT);
+    const peaks = new Float32Array(BAR_COUNT);
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+
     const draw = () => {
       const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          const w = canvas.width, h = canvas.height;
-          ctx.clearRect(0, 0, w, h);
-          const bars = 42;
-          const an = analyserRef.current;
-          const data = new Uint8Array(an ? an.frequencyBinCount : 0);
-          if (an && isPlaying) an.getByteFrequencyData(data);
-          const t = performance.now() / 1000;
-          for (let i = 0; i < bars; i++) {
-            let v: number;
-            if (an && isPlaying) v = (data[Math.floor((i / bars) * data.length * 0.72)] || 0) / 255;
-            else v = isPlaying ? 0.3 + 0.22 * Math.abs(Math.sin(t * 2.4 + i * 0.55)) : 0.12;
-            const bh = Math.max(4, v * (h - 12));
-            const x = (i / bars) * w + 2;
-            const bw = w / bars - 4;
-            const grad = ctx.createLinearGradient(0, h - bh, 0, h);
-            grad.addColorStop(0, accent); grad.addColorStop(1, rgba(accent, 0.25));
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.roundRect(x, h - bh, bw, bh, 3);
-            ctx.fill();
-          }
+      const rect = canvas?.getBoundingClientRect();
+      const ctx = canvas?.getContext("2d");
+      if (canvas && ctx && rect && rect.width > 0 && rect.height > 0) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+        const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+          canvas.width = pixelWidth;
+          canvas.height = pixelHeight;
         }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const w = rect.width;
+        const h = rect.height;
+        const center = h * 0.51;
+        const maxBarHeight = h * 0.39;
+        const analyser = analyserRef.current;
+        if (analyser && analyser !== activeAnalyser) {
+          activeAnalyser = analyser;
+          frequencyData = new Uint8Array(analyser.frequencyBinCount);
+        }
+        if (analyser && isPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
+
+        ctx.clearRect(0, 0, w, h);
+        const glow = ctx.createRadialGradient(w * 0.5, center, 2, w * 0.5, center, w * 0.62);
+        glow.addColorStop(0, rgba(accent, 0.16));
+        glow.addColorStop(1, rgba(accent, 0));
+        ctx.fillStyle = glow;
+        ctx.fillRect(0, 0, w, h);
+
+        const gradient = ctx.createLinearGradient(0, center - maxBarHeight, 0, center + maxBarHeight);
+        gradient.addColorStop(0, "#ffffff");
+        gradient.addColorStop(0.2, accent);
+        gradient.addColorStop(0.55, rgba(accent, 0.78));
+        gradient.addColorStop(1, rgba(accent, 0.16));
+        const totalWidth = Math.min(w - 28, 1080);
+        const left = Math.max(14, (w - totalWidth) / 2);
+        const gap = Math.max(2, totalWidth / BAR_COUNT * 0.24);
+        const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
+        const time = performance.now() / 1000;
+
+        ctx.fillStyle = rgba(accent, 0.28);
+        ctx.fillRect(left, center, totalWidth, 1);
+        for (let i = 0; i < BAR_COUNT; i++) {
+          let target = 0.035;
+          if (analyser && isPlaying && frequencyData.length) {
+            const start = Math.floor(Math.pow(i / BAR_COUNT, 1.85) * frequencyData.length * 0.86);
+            const end = Math.max(start + 1, Math.floor(Math.pow((i + 1) / BAR_COUNT, 1.85) * frequencyData.length * 0.86));
+            let sum = 0;
+            let peak = 0;
+            for (let bin = start; bin < Math.min(end, frequencyData.length); bin++) {
+              const value = frequencyData[bin];
+              sum += value;
+              if (value > peak) peak = value;
+            }
+            const average = sum / Math.max(1, Math.min(end, frequencyData.length) - start);
+            const amplitude = (peak * 0.62 + average * 0.38) / 255;
+            target = Math.pow(Math.max(0, amplitude), 0.82);
+          } else if (isPlaying) {
+            const waveA = Math.sin(time * 2.15 + i * 0.29);
+            const waveB = Math.sin(time * 3.1 - i * 0.13);
+            target = 0.12 + Math.abs(waveA) * 0.14 + Math.abs(waveB) * 0.08;
+          } else {
+            target = 0.025 + Math.abs(Math.sin(i * 0.18)) * 0.025;
+          }
+          const attack = target > levels[i] ? 0.42 : 0.12;
+          levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
+          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.012));
+          const height = Math.max(4, levels[i] * maxBarHeight);
+          const x = left + i * (barWidth + gap);
+          const radius = Math.min(barWidth / 2, 5);
+          ctx.globalAlpha = 0.92;
+          ctx.fillStyle = gradient;
+          ctx.beginPath();
+          ctx.roundRect(x, center - height, barWidth, height, radius);
+          ctx.fill();
+          ctx.globalAlpha = 0.52;
+          ctx.beginPath();
+          ctx.roundRect(x, center + 7, barWidth, Math.max(3, height * 0.66), radius);
+          ctx.fill();
+          const peakY = center - Math.max(5, peaks[i] * maxBarHeight) - 4;
+          ctx.globalAlpha = 0.72;
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(x, peakY, barWidth, 2);
+        }
+        ctx.globalAlpha = 1;
       }
-      raf = requestAnimationFrame(draw);
+      if (!reducedMotion) raf = requestAnimationFrame(draw);
     };
-    raf = requestAnimationFrame(draw);
+    draw();
     return () => cancelAnimationFrame(raf);
   }, [playerOpen, settings.visualizer, isPlaying, accent]);
 
@@ -1890,31 +1987,89 @@ npm start`}</pre>
                     onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } if (embedModeRef.current) { embedSend("unMute"); embedSend("setVolume", [Math.round(v * 100)]); } }} />
                 </div>
                 {settings.visualizer && (
-                  <div className="visualizer-box"><canvas ref={canvasRef} width={720} height={96} /></div>
+                  <section className="visualizer-box" aria-label="Audio visualizer">
+                    <div className="visualizer-head">
+                      <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
+                      <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
+                        {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "AMBIENT MODE" : "STANDBY")}
+                      </span>
+                    </div>
+                    <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
+                    <div className="visualizer-foot"><span>LOW</span><span>MID</span><span>HIGH</span></div>
+                  </section>
                 )}
               </div>
 
               {lyricsOpen && (
-                <div style={{ marginTop: 16 }}>
-                  <div className="row-between" style={{ marginBottom: 10, padding: "0 4px" }}>
-                    <b>Lyrics{lyricsSynced ? " · synced" : ""}</b>
-                    <button className="btn small" onClick={() => setLyricsOpen(false)}>Close</button>
+                <section className="lyrics-section">
+                  <div className="lyrics-heading">
+                    <div className="lyrics-heading-copy">
+                      <div className="lyrics-title-row">
+                        <b>Lyrics</b>
+                        <span className={`lyrics-status ${lyricsSynced ? "synced" : ""}`}>
+                          {lyricsLoading ? "SEARCHING" : lyricsSynced ? "TIME-SYNCED" : lyricLines?.length ? "PLAIN TEXT" : "LRCLIB"}
+                        </span>
+                      </div>
+                      <p className="lyrics-subtitle">
+                        {lyricsLoading ? "Matching this track…" : lyricsSynced ? "Tap any line to jump to that moment." : lyricLines?.length ? "These lyrics are not time-synced." : "Lyrics are matched by song title, artist and duration."}
+                      </p>
+                    </div>
+                    <div className="lyrics-actions">
+                      <button className="btn small" disabled={lyricsLoading} title="Search for lyrics again"
+                        onClick={() => { lyricLoadedRef.current = null; lyricForRef.current = null; setLyricsRetry((v) => v + 1); }}>
+                        <Ic n="refresh" s={15} /> Retry
+                      </button>
+                      <button className="btn small" onClick={() => setLyricsOpen(false)}>Close</button>
+                    </div>
                   </div>
-                  {lyricsLoading && <div className="lyrics-panel"><div className="lyrics-empty">Finding lyrics…</div></div>}
+                  {lyricsLoading && (
+                    <div className="lyrics-panel lyrics-loading">
+                      <div className="lyrics-empty">
+                        <span className="lyrics-loading-mark"><Ic n="mic" s={24} /></span>
+                        <b>Finding the right lyrics</b>
+                        <span>Checking the song title, artist and timing…</span>
+                      </div>
+                    </div>
+                  )}
                   {!lyricsLoading && lyricLines && lyricLines.length > 0 && (
                     <div className="lyrics-panel" ref={lyricsPanelRef}>
-                      {lyricLines.map((ln, i) => (
-                        <div key={i} data-lyric={i} className={`lyric-line ${i === activeLyricIdx ? "active" : ""} ${lyricsSynced ? "synced" : ""}`}
-                          onClick={() => { if (lyricsSynced && ln.time != null) { setCurTime(ln.time); if (embedModeRef.current) embedSend("seekTo", [ln.time, true]); else if (audioRef.current) audioRef.current.currentTime = ln.time; } }}>
-                          {ln.text || "♪"}
-                        </div>
-                      ))}
+                      <div className="lyrics-list">
+                        {lyricLines.map((ln, i) => (
+                          <button
+                            type="button"
+                            key={`${i}-${ln.time ?? "plain"}-${ln.text}`}
+                            data-lyric={i}
+                            className={`lyric-line ${i === activeLyricIdx ? "active" : ""} ${lyricsSynced && ln.time != null ? "synced" : ""}`}
+                            aria-current={i === activeLyricIdx ? "true" : undefined}
+                            disabled={!lyricsSynced || ln.time == null}
+                            aria-label={lyricsSynced && ln.time != null ? `Seek to ${fmtTime(ln.time)}: ${ln.text}` : ln.text}
+                            onClick={() => {
+                              if (!lyricsSynced || ln.time == null) return;
+                              setCurTime(ln.time);
+                              if (embedModeRef.current) embedSend("seekTo", [ln.time, true]);
+                              else if (audioRef.current) audioRef.current.currentTime = ln.time;
+                            }}
+                          >
+                            {lyricsSynced && ln.time != null && <span className="lyric-timestamp">{fmtTime(ln.time)}</span>}
+                            <span className="lyric-text">{ln.text || "♪"}</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
                   {!lyricsLoading && (!lyricLines || lyricLines.length === 0) && (
-                    <div className="lyrics-panel"><div className="lyrics-empty">No lyrics found for this track.<br />Instrumental tracks often have none — try another song.</div></div>
+                    <div className="lyrics-panel">
+                      <div className="lyrics-empty">
+                        <span className="lyrics-empty-icon"><Ic n="mic" s={26} /></span>
+                        <b>No confident lyric match found</b>
+                        <span>Try searching again, or this track may not have published lyrics.</span>
+                        <button className="btn small primary" onClick={() => { lyricLoadedRef.current = null; lyricForRef.current = null; setLyricsRetry((v) => v + 1); }}>
+                          <Ic n="refresh" s={15} /> Search again
+                        </button>
+                      </div>
+                    </div>
                   )}
-                </div>
+                </section>
               )}
             </div>
           </div>

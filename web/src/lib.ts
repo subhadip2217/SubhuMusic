@@ -457,79 +457,119 @@ export function parseLrc(text: string): LyricLine[] {
 
 function cleanForLyrics(title: string): string {
   return title
+    .replace(/\s*[|–—-]\s*(official\s*)?(audio|video|lyrics?|music\s*video|visualizer)(\s*\|.*)?$/i, "")
     .replace(/\((official|lyrics?|audio|video|music|visualizer|hd|4k)[^)]*\)/gi, "")
     .replace(/\[(official|lyrics?|audio|video|music)[^\]]*\]/gi, "")
     .replace(/official\s+(audio|video|music\s*video|lyrics?)/gi, "")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
 function normalizeLyricsMatch(value: string): string {
-  return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
-    .replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  // Retain combining marks: removing them deletes Bengali and other Indic
+  // vowel signs and can change the words being matched.
+  return value.normalize("NFC").toLocaleLowerCase()
+    .replace(/[‘’]/g, "'")
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tokenSimilarity(a: string, b: string): number {
+  const left = new Set(a.split(" ").filter(Boolean));
+  const right = new Set(b.split(" ").filter(Boolean));
+  if (!left.size || !right.size) return 0;
+  let common = 0;
+  for (const token of left) if (right.has(token)) common += 1;
+  return common / (left.size + right.size - common);
 }
 
 function lyricsMatchScore(candidate: any, title: string, artist: string, duration?: number): number {
   const wantedTitle = normalizeLyricsMatch(title);
-  const candidateTitle = normalizeLyricsMatch(String(candidate?.trackName || ""));
+  const candidateTitle = normalizeLyricsMatch(cleanForLyrics(String(candidate?.trackName || "")));
   if (!wantedTitle || !candidateTitle) return -1;
-  let score = 0;
-  if (candidateTitle === wantedTitle) score += 6;
-  else if (candidateTitle.includes(wantedTitle) || wantedTitle.includes(candidateTitle)) score += 3;
-  else return -1;
+  const similarity = tokenSimilarity(wantedTitle, candidateTitle);
+  const titleScore = candidateTitle === wantedTitle ? 8 : similarity >= 0.78 ? 6 : 0;
+  if (!titleScore) return -1;
 
   const wantedArtist = normalizeLyricsMatch(artist);
   const candidateArtist = normalizeLyricsMatch(String(candidate?.artistName || ""));
+  let artistScore = 0;
   if (wantedArtist && candidateArtist) {
-    if (candidateArtist === wantedArtist) score += 3;
-    else if (candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist)) score += 1;
-    else score -= 4;
+    if (candidateArtist === wantedArtist) artistScore = 4;
+    else if (candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist) || tokenSimilarity(wantedArtist, candidateArtist) >= 0.72) artistScore = 2;
+    else artistScore = -5;
+  } else if (wantedArtist) {
+    artistScore = -1;
   }
+
   const candidateDuration = Number(candidate?.duration);
+  let durationScore = 0;
   if (duration && Number.isFinite(candidateDuration) && candidateDuration > 0) {
     const delta = Math.abs(candidateDuration - duration);
-    if (delta <= 3) score += 2;
-    else if (delta <= 8) score += 1;
+    if (delta <= 4) durationScore = 2;
+    else if (delta <= 9) durationScore = 1;
+    else if (delta >= 18) durationScore = -2;
   }
-  return score;
+  return titleScore + artistScore + durationScore;
+}
+
+function lyricsFromEntry(entry: any): { lines: LyricLine[]; synced: boolean } | null {
+  if (typeof entry?.syncedLyrics === "string" && entry.syncedLyrics.trim()) {
+    const lines = parseLrc(entry.syncedLyrics);
+    if (lines.length) return { lines, synced: true };
+  }
+  if (typeof entry?.plainLyrics === "string" && entry.plainLyrics.trim()) {
+    const lines = parseLrc(entry.plainLyrics);
+    if (lines.length) return { lines, synced: false };
+  }
+  return null;
 }
 
 export async function fetchLyrics(track: Track): Promise<{ lines: LyricLine[]; synced: boolean } | null> {
   const title = cleanForLyrics(track.title);
   const artist = (track.artist || "").split("•")[0].trim();
+  const usableArtist = !/^(unknown|unknown artist|various artists)$/i.test(artist) ? artist : "";
   const timeoutSignal = () =>
     typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
       ? AbortSignal.timeout(7000)
       : undefined;
 
-  // /get is the exact-match endpoint; verify its metadata so a similarly
-  // titled song from another artist never silently supplies the lyrics.
   try {
-    const qs = new URLSearchParams({ track_name: title, artist_name: artist });
+    const qs = new URLSearchParams({ track_name: title });
+    if (usableArtist) qs.set("artist_name", usableArtist);
     if (track.duration) qs.set("duration", String(Math.round(track.duration)));
     const r = await fetch(`https://lrclib.net/api/get?${qs}`, { signal: timeoutSignal() });
     if (r.ok) {
-      const d: any = await r.json();
-      if (lyricsMatchScore(d, title, artist, track.duration) >= 6) {
-        if (d.syncedLyrics) return { lines: parseLrc(d.syncedLyrics), synced: true };
-        if (d.plainLyrics) return { lines: parseLrc(d.plainLyrics), synced: false };
-      }
+      const entry: any = await r.json();
+      const score = lyricsMatchScore(entry, title, usableArtist, track.duration);
+      const lyrics = lyricsFromEntry(entry);
+      if (lyrics && score >= (usableArtist ? 10 : 8)) return lyrics;
     }
-  } catch { /* fall through to search */ }
+  } catch { /* search endpoint below is the fallback */ }
 
-  try {
-    const qs = new URLSearchParams({ track_name: title, artist_name: artist });
+  const search = async (withArtist: boolean) => {
+    const qs = new URLSearchParams({ track_name: title });
+    if (withArtist && usableArtist) qs.set("artist_name", usableArtist);
     const r = await fetch(`https://lrclib.net/api/search?${qs}`, { signal: timeoutSignal() });
     if (!r.ok) return null;
-    const arr: any[] = await r.json();
-    const ranked = arr
-      .map((entry) => ({ entry, score: lyricsMatchScore(entry, title, artist, track.duration) }))
-      .filter((x) => x.score >= 3 && (x.entry.syncedLyrics || x.entry.plainLyrics))
+    const entries: any[] = await r.json();
+    const ranked = entries
+      .map((entry) => ({ entry, score: lyricsMatchScore(entry, title, usableArtist, track.duration), lyrics: lyricsFromEntry(entry) }))
+      .filter((item) => item.lyrics && item.score >= (usableArtist ? 8 : 6))
       .sort((a, b) => b.score - a.score);
-    const pick = ranked.find((x) => x.entry.syncedLyrics)?.entry || ranked[0]?.entry;
-    if (!pick) return null;
-    if (pick.syncedLyrics) return { lines: parseLrc(pick.syncedLyrics), synced: true };
-    if (pick.plainLyrics) return { lines: parseLrc(pick.plainLyrics), synced: false };
-  } catch { /* offline or timed out */ }
+    return ranked.find((item) => item.lyrics?.synced)?.lyrics || ranked[0]?.lyrics || null;
+  };
+
+  try {
+    const artistMatch = await search(true);
+    if (artistMatch) return artistMatch;
+  } catch { /* title-only search below */ }
+
+  try {
+    return await search(false);
+  } catch { /* offline, timeout or rate limit */ }
   return null;
 }
 
