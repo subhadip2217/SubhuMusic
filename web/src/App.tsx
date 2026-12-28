@@ -613,8 +613,8 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { playIntentRef.current = true; if (embedModeRef.current) { embedSend("unMute"); embedSend("playVideo"); setIsPlaying(true); } else audioRef.current?.play().catch(() => setPlaybackUi(false)); });
-    navigator.mediaSession.setActionHandler("pause", () => { playIntentRef.current = false; if (embedModeRef.current) { embedSend("pauseVideo"); setPlaybackUi(false); } else audioRef.current?.pause(); });
+    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { playIntentRef.current = true; audioRef.current?.play().catch(() => setPlaybackUi(false)); } });
+    navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { playIntentRef.current = false; audioRef.current?.pause(); } });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
@@ -769,13 +769,14 @@ function AppMain() {
     listen();
     let tries = 0;
     const retry = window.setInterval(() => {
-      if (!embedModeRef.current || embedStateRef.current === 1 || embedStateRef.current === 3) { window.clearInterval(retry); return; }
+      if (!embedModeRef.current || embedStateRef.current === 1 || embedStateRef.current === 2 || embedStateRef.current === 3 || embedStateRef.current === 5) { window.clearInterval(retry); return; }
       tries += 1;
       listen();
-      embedSend("unMute");
+      if (playIntentRef.current) embedSend("unMute");
       embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
       embedSend("setPlaybackRate", [speedRef.current]);
-      embedSend("playVideo");
+      if (playIntentRef.current) embedSend("playVideo");
+      else embedSend("pauseVideo");
       if (embedPollRef.current == null) embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
       if (tries >= 8) {
         window.clearInterval(retry);
