@@ -1180,7 +1180,6 @@ function AppMain() {
   async function handleEmbedError(code?: number) {
     const cur = currentRef.current;
     const generation = playbackGenerationRef.current;
-    stopEmbed();
     fallbackTriedRef.current = true;
     if (cur?.videoId) embedAltsRef.current.add(cur.videoId);
     const why = code === 101 || code === 150 ? "the owner disabled embedding"
@@ -1188,16 +1187,42 @@ function AppMain() {
       : code === 5 ? "a playback error occurred"
       : code === 2 ? "the video ID is invalid"
       : "YouTube blocked embedded playback";
-    // Don't skip: try other uploads of the same song instead.
+    // Don't skip: try other uploads of the same song instead. Keep the existing
+    // iframe alive and load the alternate into it; replacing the iframe would
+    // reset the browser's autoplay permission and require another Play tap.
     if (cur?.source === "online") {
       const alt = await findEmbedAlternate(cur);
       if (generation !== playbackGenerationRef.current || currentRef.current?.id !== cur.id) return;
       if (alt) {
         showToast(`Can't embed that upload (${why}) — playing another upload of the song…`);
+        if (embedModeRef.current && embedIframeRef.current?.contentWindow) {
+          const replacement = { ...cur, videoId: alt };
+          currentRef.current = replacement;
+          const q = queueRef.current;
+          const idx = qIndexRef.current;
+          if (q[idx]?.id === cur.id) {
+            const nextQueue = [...q];
+            nextQueue[idx] = replacement;
+            queueRef.current = nextQueue;
+            setQueue(nextQueue);
+          }
+          embedTransitionTrackRef.current = replacement.id;
+          embedStateRef.current = -1;
+          embedTimeRef.current = 0;
+          setCurTime(0);
+          setPlaybackUi(true);
+          embedSend("unMute");
+          embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+          embedSend("setPlaybackRate", [speedRef.current]);
+          embedSend("loadVideoById", [{ videoId: alt, startSeconds: 0 }]);
+          return;
+        }
+        stopEmbed();
         startEmbed(alt);
         return;
       }
     }
+    stopEmbed();
     setPlaybackUi(false);
     setPlaybackHelp(true);
     showToast(`YouTube won't embed this song (${why}). Tap ⏭ for the next song — or set up the home resolver in Settings → Playback to play everything.`);
@@ -2794,7 +2819,7 @@ npm start`}</pre>
           // the player failed with "configuration error 153".
           referrerPolicy="strict-origin-when-cross-origin"
           onLoad={onEmbedLoad}
-          style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none", border: 0 }}
+          style={{ position: "fixed", left: -210, bottom: 0, width: 200, height: 200, opacity: 0, pointerEvents: "none", border: 0 }}
         />
       )}
 
