@@ -384,6 +384,7 @@ function AppMain() {
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
+  const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
   const directCorsAttemptRef = useRef(false);
   const directNoCorsTriedRef = useRef(false);
   const directAudioUrlRef = useRef<string | null>(null);
@@ -828,13 +829,19 @@ function AppMain() {
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
     const key = from.videoId;
+    const ready = autoNextItemsRef.current.get(key);
+    if (ready?.length) return Promise.resolve(ready);
     const cached = autoNextCacheRef.current.get(key);
     if (cached) return cached;
     const request = apiNext(key)
-      .then((result) => (result.items || [])
-        .filter(isSong)
-        .map((item) => ({ ...toTrack(item), isAutoplayRecommendation: true }))
-        .slice(0, 18))
+      .then((result) => {
+        const tracks = (result.items || [])
+          .filter(isSong)
+          .map((item) => ({ ...toTrack(item), isAutoplayRecommendation: true }))
+          .slice(0, 18);
+        if (tracks.length) autoNextItemsRef.current.set(key, tracks);
+        return tracks;
+      })
       .catch(() => []);
     autoNextCacheRef.current.set(key, request);
     if (autoNextCacheRef.current.size > 20) {
@@ -842,7 +849,10 @@ function AppMain() {
       if (oldest && oldest !== key) autoNextCacheRef.current.delete(oldest);
     }
     void request.then((items) => {
-      if (!items.length) autoNextCacheRef.current.delete(key);
+      if (!items.length) {
+        autoNextCacheRef.current.delete(key);
+        autoNextItemsRef.current.delete(key);
+      }
     });
     return request;
   }, [settings.autoPlay]);
@@ -857,24 +867,34 @@ function AppMain() {
     let active = true;
     void fetchAutoNext(current).then((items) => {
       if (!active || !items.length || currentRef.current?.id !== sourceId) return;
-      setQueue((previous) => {
-        if (currentRef.current?.id !== sourceId) return previous;
-        const existingIds = new Set(previous.map((track) => track.id));
-        const additions = items.filter((track) => !existingIds.has(track.id));
-        return additions.length ? [...previous, ...additions] : previous;
-      });
+      // Update the ref before React renders. The ended event can arrive in
+      // the same frame as this result; it must see the newly appended queue.
+      const previous = queueRef.current;
+      const existingIds = new Set(previous.map((track) => track.id));
+      const additions = items
+        .filter((track) => !existingIds.has(track.id))
+        .map((track) => ({ ...resolveLocal(track), isAutoplayRecommendation: true }));
+      if (!additions.length) return;
+      const nextQueue = [...previous, ...additions];
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
     });
     return () => { active = false; };
-  }, [current?.id, current?.source, current?.videoId, settings.autoPlay, fetchAutoNext]);
+  }, [current?.id, current?.source, current?.videoId, settings.autoPlay, fetchAutoNext, resolveLocal]);
 
   // Turning Autoplay off removes only recommendations it added; manually
   // queued songs and the current track are preserved.
   useEffect(() => {
     if (settings.autoPlay) return;
     autoNextCacheRef.current.clear();
-    setQueue((previous) => previous.filter((track, index) =>
-      index <= qIndexRef.current || !track.isAutoplayRecommendation
-    ));
+    autoNextItemsRef.current.clear();
+    setQueue((previous) => {
+      const next = previous.filter((track, index) =>
+        index <= qIndexRef.current || !track.isAutoplayRecommendation
+      );
+      queueRef.current = next;
+      return next;
+    });
   }, [settings.autoPlay]);
 
   const advance = useCallback(async (reason: "auto" | "manual") => {
@@ -892,7 +912,7 @@ function AppMain() {
     }
     if (reason === "auto" && sleep.mode === "track") {
       setSleep({ mode: "off", endsAt: null, minutes: 0 });
-      playIntentRef.current = false;
+      setPlaybackUi(false);
       audioRef.current?.pause();
       if (embedModeRef.current) embedSend("pauseVideo");
       showToast("Sleep timer finished — playback stopped");
@@ -902,9 +922,33 @@ function AppMain() {
       startTrackImmediately(q[idx + 1], idx + 1);
       return;
     }
-    // At the end, use the shared radio-prefetch request (if already running).
-    // Recommendations are fetched while the current song plays; if the queue
-    // is already extended, the ended event starts its next item immediately.
+
+    const startFromRecommendations = (items: Track[]) => {
+      const latestQueue = queueRef.current;
+      const knownIds = new Set(latestQueue.map((track) => track.id));
+      const additions = items
+        .filter((track) => track.id !== cur.id && !knownIds.has(track.id))
+        .map((track) => ({ ...resolveLocal(track), isAutoplayRecommendation: true }));
+      const nextQueue = additions.length ? [...latestQueue, ...additions] : latestQueue;
+      if (nextQueue.length <= idx + 1) return false;
+      // Sync refs before setState so an immediate ended/next event sees the
+      // new item rather than the previous one-track queue.
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      startTrackImmediately(nextQueue[idx + 1], idx + 1);
+      return true;
+    };
+
+    // A manual Next press should use resolved recommendations synchronously
+    // whenever prefetch has already completed. That preserves the original
+    // tap activation on mobile browsers.
+    const cachedItems = settings.autoPlay && cur.videoId
+      ? autoNextItemsRef.current.get(cur.videoId)
+      : undefined;
+    if (cachedItems?.length && startFromRecommendations(cachedItems)) return;
+
+    // Match Android's playNextSong(): radio/Up Next is fetched proactively,
+    // then awaited only when the current queue truly has no next item.
     const extra = await fetchAutoNext(cur);
     if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
     const liveQueue = queueRef.current;
@@ -912,27 +956,20 @@ function AppMain() {
       startTrackImmediately(liveQueue[idx + 1], idx + 1);
       return;
     }
-    const knownIds = new Set(liveQueue.map((track) => track.id));
-    const additions = extra.filter((track) => !knownIds.has(track.id)).map((track) => ({
-      ...resolveLocal(track),
-      isAutoplayRecommendation: true,
-    }));
-    if (additions.length) {
-      const nextQueue = [...liveQueue, ...additions];
-      queueRef.current = nextQueue;
-      setQueue(nextQueue);
-      startTrackImmediately(nextQueue[idx + 1], idx + 1);
+    if (extra.length && startFromRecommendations(extra)) return;
+
+    if (repeat === "all" && liveQueue.length > 0) {
+      startTrackImmediately(liveQueue[0], 0);
       return;
     }
-    if (repeat === "all" || reason === "manual") {
-      const restartIndex = liveQueue.length > 1 ? 0 : idx;
-      startTrackImmediately(liveQueue[restartIndex], restartIndex);
-      return;
-    }
-    playIntentRef.current = false;
+
+    // Don't restart the same track when Next is pressed at the end. Android
+    // pauses in this case when autoplay has no recommendations available.
+    setPlaybackUi(false);
     audioRef.current?.pause();
     if (embedModeRef.current) embedSend("pauseVideo");
-  }, [repeat, sleep.mode, fetchAutoNext, resolveLocal, showToast, primeAudioAnalyser, startTrackImmediately]);
+    if (reason === "manual") showToast("No next song is available yet. Try again in a moment.");
+  }, [repeat, sleep.mode, settings.autoPlay, fetchAutoNext, resolveLocal, showToast, setPlaybackUi, startTrackImmediately]);
 
   const handleNextRef = useRef(() => {});
   const handlePrevRef = useRef(() => {});
