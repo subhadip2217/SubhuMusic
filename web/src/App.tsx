@@ -1453,24 +1453,18 @@ function AppMain() {
   }, [history, resolveLocal]);
 
   /* ---------- render helpers ---------- */
-  const Eq = ({ playing }: { playing: boolean }) => (
+  const renderEq = (playing: boolean) => (
     <span className={`eq ${playing ? "playing" : ""}`}><i /><i /><i /><i /></span>
   );
 
-  const Art = ({ t, size = 50 }: { t: Track; size?: number }) => (
-    <div className="fallback" style={{ width: size, height: size }}>
-      {t.thumbnail ? <Thumb src={t.thumbnail} style={{ width: "100%", height: "100%", objectFit: "cover" }} fallback={<Ic n="note" s={size * 0.44} />} /> : <Ic n="note" s={size * 0.44} />}
-    </div>
-  );
-
-  const SongRow = ({ t, context, index, showIndex }: { t: Track; context?: Track[]; index?: number; showIndex?: boolean }) => {
+  const renderSongRow = ({ t, context, index, showIndex, key }: { t: Track; context?: Track[]; index?: number; showIndex?: boolean; key?: string | number }) => {
     const isCurrent = current?.id === t.id;
     const list = context || [t];
     return (
-      <div className={`song-row ${isCurrent ? "playing" : ""}`}>
+      <div key={key} className={`song-row ${isCurrent ? "playing" : ""}`}>
         {showIndex != null ? (
           <span style={{ width: 22, textAlign: "center", color: isCurrent ? "var(--accent)" : "var(--text-faint)", fontWeight: 700, flex: "none" }}>
-            {isCurrent ? <Eq playing={isPlaying} /> : (index ?? 0) + 1}
+            {isCurrent ? renderEq(isPlaying) : (index ?? 0) + 1}
           </span>
         ) : null}
         <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
@@ -1489,8 +1483,8 @@ function AppMain() {
     );
   };
 
-  const CollectionCard = ({ item, contextSongs }: { item: Collection; contextSongs?: Track[] }) => (
-    <button className="card" onClick={() => void openCollection(item)}>
+  const renderCollectionCard = ({ item, contextSongs, key }: { item: Collection; contextSongs?: Track[]; key?: string | number }) => (
+    <button key={key} className="card" onClick={() => void openCollection(item)}>
       <div className={`card-art ${item.kind === "artist" ? "round" : ""}`}>
         {item.thumbnail ? <Thumb src={item.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
         {contextSongs && contextSongs.length ? (
@@ -1502,8 +1496,8 @@ function AppMain() {
     </button>
   );
 
-  const SongCard = ({ t, context }: { t: Track; context: Track[] }) => (
-    <button className="card" onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
+  const renderSongCard = ({ t, context, key }: { t: Track; context: Track[]; key?: string | number }) => (
+    <button key={key} className="card" onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
       <div className="card-art">
         {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
         <span className="card-play"><Ic n="play" s={20} /></span>
@@ -1513,16 +1507,16 @@ function AppMain() {
     </button>
   );
 
-  const ShelfSection = ({ shelf }: { shelf: { title: string; items: AnyItem[] } }) => {
+  const renderShelfSection = ({ shelf, key }: { shelf: { title: string; items: AnyItem[] }; key?: string | number }) => {
     const songs = shelf.items.filter(isSong).map(toTrack);
     if (!shelf.items.length) return null;
     return (
-      <section key={shelf.title}>
+      <section key={key ?? shelf.title}>
         <div className="section-head"><h2>{shelf.title}</h2><span>{shelf.items.length} items</span></div>
         <div className="shelf no-scrollbar">
           {shelf.items.map((it, i) => isSong(it)
-            ? <SongCard key={"s" + it.videoId + i} t={toTrack(it)} context={songs} />
-            : <CollectionCard key={"c" + (it as Collection).browseId + i} item={it as Collection} />)}
+            ? renderSongCard({ key: "s" + it.videoId + i, t: toTrack(it), context: songs })
+            : renderCollectionCard({ key: "c" + (it as Collection).browseId + i, item: it as Collection }))}
         </div>
       </section>
     );
@@ -1564,7 +1558,7 @@ function AppMain() {
         <section>
           <div className="section-head"><h2>Listen again</h2><span>from your history</span></div>
           <div className="shelf no-scrollbar">
-            {listenAgain.map((t, i) => <SongCard key={t.id + i} t={t} context={listenAgain} />)}
+            {listenAgain.map((t, i) => renderSongCard({ key: t.id + i, t, context: listenAgain }))}
           </div>
         </section>
       )}
@@ -1573,12 +1567,12 @@ function AppMain() {
         <section>
           <div className="section-head"><h2>Quick picks</h2><span>tap to play</span></div>
           <div className="quick-grid">
-            {quickPicks.map((t) => <SongRow key={t.id} t={t} context={quickPicks} />)}
+            {quickPicks.map((t) => renderSongRow({ key: t.id, t, context: quickPicks }))}
           </div>
         </section>
       )}
 
-      {homeShelves.map((s) => <ShelfSection key={s.title} shelf={s} />)}
+      {homeShelves.map((s) => renderShelfSection({ key: s.title, shelf: s }))}
 
       {!homeLoading && !homeError && homeShelves.length === 0 && listenAgain.length === 0 && (
         <div className="empty">
@@ -1621,7 +1615,7 @@ function AppMain() {
                 <div className="card-sub">{(searchTop as any).artist || (searchTop as any).subtitle}</div>
               </button>
             ) : (
-              <div style={{ width: 220 }}><CollectionCard item={searchTop as Collection} /></div>
+              <div style={{ width: 220 }}>{renderCollectionCard({ item: searchTop as Collection })}</div>
             )}
           </section>
         )}
@@ -1629,7 +1623,7 @@ function AppMain() {
           <section>
             <div className="section-head"><h2>Songs</h2><span>{songs.length} results</span></div>
             <div>
-              {songs.map((t, i) => <SongRow key={t.id + i} t={t} context={songs} index={i} />)}
+              {songs.map((t, i) => renderSongRow({ key: t.id + i, t, context: songs, index: i }))}
             </div>
           </section>
         )}
@@ -1637,7 +1631,7 @@ function AppMain() {
           <section>
             <div className="section-head"><h2>Albums, artists & playlists</h2></div>
             <div className="shelf no-scrollbar">
-              {collections.map((c, i) => <CollectionCard key={c.browseId + i} item={c} />)}
+              {collections.map((c, i) => renderCollectionCard({ key: c.browseId + i, item: c }))}
             </div>
           </section>
         )}
@@ -1677,13 +1671,13 @@ function AppMain() {
         {detailLoading && <div>{[1, 2, 3, 4].map((i) => <div key={i} className="skeleton loading-row" />)}</div>}
         {!detailLoading && detail.songs.length > 0 && (
           <div>
-            {detail.songs.map((t, i) => <SongRow key={t.id + i} t={t} context={detail.songs} index={i} showIndex />)}
+            {detail.songs.map((t, i) => renderSongRow({ key: t.id + i, t, context: detail.songs, index: i, showIndex: true }))}
           </div>
         )}
         {!detailLoading && detail.songs.length === 0 && detail.shelves.length === 0 && (
           <div className="empty"><div className="big">No playable songs listed here</div><p>This page's tracks couldn't be loaded right now. Search for the album or artist instead.</p></div>
         )}
-        {detail.shelves.map((s) => <ShelfSection key={s.title} shelf={s} />)}
+        {detail.shelves.map((s) => renderShelfSection({ key: s.title, shelf: s }))}
       </div>
     );
   };
@@ -1739,7 +1733,7 @@ function AppMain() {
         favs.length ? (
           <>
             <div style={{ marginBottom: 12 }}><button className="btn primary small" onClick={() => playTracks(favs.map((t) => resolveLocal(t)), 0)}><Ic n="shuffle" s={16} /> Shuffle all</button></div>
-            <div>{favs.map((t, i) => <SongRow key={t.id + i} t={resolveLocal(t)} context={favs.map((x) => resolveLocal(x))} index={i} showIndex />)}</div>
+            <div>{favs.map((t, i) => renderSongRow({ key: t.id + i, t: resolveLocal(t), context: favs.map((x) => resolveLocal(x)), index: i, showIndex: true }))}</div>
           </>
         ) : (
           <div className="empty"><div className="big">No liked songs yet</div><p>Tap the heart on any song and it will live here — just like Liked Music in the app.</p></div>
@@ -1756,7 +1750,7 @@ function AppMain() {
             <div>
               {history.map((h, i) => (
                 <div key={h.track.id + i} style={{ display: "contents" }}>
-                  <SongRow t={resolveLocal(h.track)} context={history.map((x) => resolveLocal(x.track))} index={i} showIndex />
+                  {renderSongRow({ t: resolveLocal(h.track), context: history.map((x) => resolveLocal(x.track)), index: i, showIndex: true })}
                 </div>
               ))}
             </div>
@@ -1804,7 +1798,7 @@ function AppMain() {
           <div>
             {localTracks.map((t, i) => (
               <div key={t.id} className="song-row" style={current?.id === t.id ? { background: "var(--accent-soft)" } : undefined}>
-                <span style={{ width: 22, textAlign: "center", color: current?.id === t.id ? "var(--accent)" : "var(--text-faint)", fontWeight: 700, flex: "none" }}>{current?.id === t.id ? <Eq playing={isPlaying} /> : i + 1}</span>
+                <span style={{ width: 22, textAlign: "center", color: current?.id === t.id ? "var(--accent)" : "var(--text-faint)", fontWeight: 700, flex: "none" }}>{current?.id === t.id ? renderEq(isPlaying) : i + 1}</span>
                 <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
                 <button className="row-meta" style={{ textAlign: "left" }} onClick={() => playTracks(localTracks, i)}>
                   <div className="row-title">{t.title}</div>
@@ -2118,7 +2112,7 @@ npm start`}</pre>
                 <div className="row-title">{t.title}</div>
                 <div className="row-sub">{t.artist}</div>
               </button>
-              {i === qIndex && <Eq playing={isPlaying} />}
+              {i === qIndex && renderEq(isPlaying)}
               <span className="row-dur">{t.durationLabel || (t.duration ? fmtTime(t.duration) : "")}</span>
             </div>
           ))}
