@@ -382,6 +382,9 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const directCorsAttemptRef = useRef(false);
+  const directNoCorsTriedRef = useRef(false);
+  const directAudioUrlRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
@@ -473,9 +476,10 @@ function AppMain() {
     if (!audio) return;
     const srcUrl = audio.currentSrc || audio.src;
     const sameOrigin = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
+    const corsReadable = audio.crossOrigin === "anonymous";
     // Cross-origin streams without CORS permission cannot be sampled. Keep
     // them audible and make the limited ambient mode explicit in the UI.
-    if (!sameOrigin) {
+    if (!sameOrigin && !corsReadable) {
       detachAnalyser();
       return;
     }
@@ -497,16 +501,19 @@ function AppMain() {
         mediaSourceRef.current = source;
       }
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.82;
-      analyser.minDecibels = -88;
-      analyser.maxDecibels = -18;
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0.58;
+      analyser.minDecibels = -92;
+      analyser.maxDecibels = -22;
       source.disconnect();
       source.connect(analyser);
       analyser.connect(ctx.destination);
       analyserRef.current = analyser;
-      setVisualizerLive(true);
-      if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+      if (ctx.state === "suspended") {
+        void ctx.resume().then(() => setVisualizerLive(ctx.state === "running")).catch(() => setVisualizerLive(false));
+      } else {
+        setVisualizerLive(ctx.state === "running");
+      }
     } catch {
       setVisualizerLive(false);
     }
@@ -562,6 +569,9 @@ function AppMain() {
       clearEmbedWatchdog();
     };
     fallbackTriedRef.current = false;
+    directCorsAttemptRef.current = false;
+    directNoCorsTriedRef.current = false;
+    directAudioUrlRef.current = null;
     embedTriedRef.current = false;
     embedAltsRef.current.clear();
     mirrorRacingRef.current = false;
@@ -982,6 +992,7 @@ function AppMain() {
   /* audio events */
   const onPlaying = () => {
     if (embedModeRef.current) return;
+    directCorsAttemptRef.current = false;
     clearEmbedWatchdog();
     setPlaybackHelp(false);
     setPlaybackUi(true);
@@ -1004,17 +1015,33 @@ function AppMain() {
     // must not interfere with it.
     if (embedModeRef.current) return;
     clearEmbedWatchdog();
+    if (directCorsAttemptRef.current && !directNoCorsTriedRef.current && directAudioUrlRef.current) {
+      directCorsAttemptRef.current = false;
+      directNoCorsTriedRef.current = true;
+      detachAnalyser();
+      a.removeAttribute("crossorigin");
+      a.src = directAudioUrlRef.current;
+      a.load();
+      if (playIntentRef.current) a.play().catch(() => {});
+      armEmbedWatchdog(cur.videoId || "");
+      return;
+    }
     if (cur.source === "online" && cur.videoId && !fallbackTriedRef.current) {
       fallbackTriedRef.current = true;
       const playDirect = (url: string) => {
         if (!stillCurrent()) return;
-        // Direct CDN URLs are not CORS-enabled: detach the WebAudio
-        // analyser first, otherwise Chrome silences a CORS-tainted
-        // media element routed through an AudioContext. The visualizer
-        // then falls back to its animated (synthetic) bars.
-        detachAnalyser();
-        a.removeAttribute("crossorigin");
-        a.src = url; a.load(); if (playIntentRef.current) a.play().catch(() => {});
+        // First try a CORS-readable media request. Mirrors and some home
+        // resolvers allow this, in which case Web Audio can read the real
+        // spectrum. If the source rejects CORS, onError retries the same URL
+        // without CORS so playback still works (but cannot be analysed).
+        directAudioUrlRef.current = url;
+        directCorsAttemptRef.current = true;
+        directNoCorsTriedRef.current = false;
+        a.crossOrigin = "anonymous";
+        ensureAnalyser();
+        a.src = url;
+        a.load();
+        if (playIntentRef.current) a.play().catch(() => { if (stillCurrent()) void onError(); });
       };
       // 1) Home resolver (if configured) — the only path for tracks
       //    YouTube blocks from datacenter IPs. A server-resolved direct
