@@ -36,10 +36,30 @@ export interface HistoryEntry { track: Track; playedAt: number; plays: number }
 
 export interface Settings {
   preset: string;
+  themeMode: "System" | "Light" | "Dark";
   amoled: boolean;
   dynamicAlbum: boolean;
   density: "Compact" | "Comfortable" | "Large";
   visualizer: boolean;
+  visualizerStyle: "Bars" | "Wave" | "Ring" | "Pulse" | "Glow";
+  visualizerColor: "Accent" | "White" | "Cover" | "Spectrum";
+  playerLayout: "Standard" | "Cover" | "Minimal" | "Vinyl" | "Cassette";
+  playerBackground: "Artwork" | "Theme" | "Black" | "Gradient";
+  artworkShape: "Rounded" | "Square" | "Circle" | "Squircle" | "Flower" | "Cookie" | "Arch" | "Slanted";
+  miniPlayerStyle: "Card" | "Flat" | "Compact" | "Pill";
+  miniPlayerControlShape: "Circle" | "Rounded" | "Pill" | "None";
+  playerButtonStyle: "Pill" | "Rounded" | "Minimal";
+  titleAlign: "Left" | "Centered";
+  titleSize: "Small" | "Medium" | "Large";
+  titleWeight: "Light" | "Regular" | "Bold";
+  titleScroll: boolean;
+  timeLabels: "Both" | "Elapsed" | "Time left" | "None";
+  progressStyle: "Hairline" | "Bold" | "Thumb" | "Waveform";
+  progressThickness: number;
+  lyricsTextSize: "Small" | "Standard" | "Large";
+  lyricsAlignment: "Original" | "Left" | "Center";
+  lyricsFont: "Rounded" | "Sans" | "Serif" | "Mono";
+  navLabels: "Always" | "Selected" | "Never";
   quality: "high" | "auto" | "low";
   displayName: string;
   sleepDefault: number; // minutes, 0 = off
@@ -48,10 +68,30 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   preset: "Ocean",
+  themeMode: "Dark",
   amoled: true,
   dynamicAlbum: false,
   density: "Comfortable",
   visualizer: true,
+  visualizerStyle: "Bars",
+  visualizerColor: "Accent",
+  playerLayout: "Standard",
+  playerBackground: "Theme",
+  artworkShape: "Rounded",
+  miniPlayerStyle: "Card",
+  miniPlayerControlShape: "Circle",
+  playerButtonStyle: "Rounded",
+  titleAlign: "Left",
+  titleSize: "Medium",
+  titleWeight: "Bold",
+  titleScroll: false,
+  timeLabels: "Both",
+  progressStyle: "Thumb",
+  progressThickness: 1,
+  lyricsTextSize: "Standard",
+  lyricsAlignment: "Original",
+  lyricsFont: "Rounded",
+  navLabels: "Always",
   quality: "auto",
   displayName: "",
   sleepDefault: 0,
