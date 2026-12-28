@@ -617,6 +617,7 @@ function AppMain() {
       if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return cleanup; }
       audio.src = resolved.localUrl;
       audio.load();
+      ensureAnalyser();
       if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
       return cleanup;
     }
@@ -643,9 +644,9 @@ function AppMain() {
           directCorsAttemptRef.current = true;
           directNoCorsTriedRef.current = false;
           audio.crossOrigin = "anonymous";
-          ensureAnalyser();
           audio.src = url;
           audio.load();
+          ensureAnalyser();
           if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) void onError(); });
           armEmbedWatchdog(videoId);
           return;
@@ -654,6 +655,7 @@ function AppMain() {
       if (!requestIsCurrent() || !audioRef.current) return;
       audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
+      ensureAnalyser();
       if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
       armEmbedWatchdog(videoId);
     })();
@@ -867,9 +869,10 @@ function AppMain() {
     consecErrorsRef.current = 0;
     playIntentRef.current = true;
     detachAnalyser();
-    a.removeAttribute("crossorigin");
+    a.crossOrigin = "anonymous";
     a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
     a.load();
+    ensureAnalyser();
     a.play().catch(() => setPlaybackUi(false));
     armEmbedWatchdog(cur.videoId);
   }
@@ -1137,9 +1140,9 @@ function AppMain() {
         directCorsAttemptRef.current = true;
         directNoCorsTriedRef.current = false;
         a.crossOrigin = "anonymous";
-        ensureAnalyser();
         a.src = url;
         a.load();
+        ensureAnalyser();
         if (playIntentRef.current) a.play().catch(() => { if (stillCurrent()) void onError(); });
       };
       // 1) Home resolver (if configured) — the only path for tracks
