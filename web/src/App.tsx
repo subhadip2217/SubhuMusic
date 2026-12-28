@@ -272,6 +272,8 @@ function EmbedDiag() {
 
 function AppMain() {
   const audioRef = useRef<HTMLAudioElement>(null);
+  const playbackGenerationRef = useRef(0);
+  const advanceRequestRef = useRef(0);
   const [settings, setSettings] = useState<Settings>(() => load("sm_settings", DEFAULT_SETTINGS));
   const [view, setView] = useState<View>("explore");
   const [queue, setQueue] = useState<Track[]>([]);
@@ -343,6 +345,8 @@ function AppMain() {
   const [lyricsSynced, setLyricsSynced] = useState(false);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const lyricForRef = useRef<string | null>(null);
+  const lyricRequestRef = useRef(0);
+  const lyricLoadedRef = useRef<string | null>(null);
   const lyricsPanelRef = useRef<HTMLDivElement>(null);
 
   const [sleep, setSleep] = useState<{ mode: "off" | "minutes" | "track"; endsAt: number | null; minutes: number }>({ mode: "off", endsAt: null, minutes: 0 });
@@ -493,6 +497,17 @@ function AppMain() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !current) return;
+    const generation = ++playbackGenerationRef.current;
+    let cancelled = false;
+    const requestIsCurrent = () =>
+      !cancelled &&
+      generation === playbackGenerationRef.current &&
+      currentRef.current?.id === current.id;
+    const cleanup = () => {
+      cancelled = true;
+      if (playbackGenerationRef.current === generation) playbackGenerationRef.current += 1;
+      clearEmbedWatchdog();
+    };
     fallbackTriedRef.current = false;
     embedTriedRef.current = false;
     embedAltsRef.current.clear();
@@ -504,11 +519,11 @@ function AppMain() {
     const resolved = resolveLocal(current);
     audio.playbackRate = speed;
     if (resolved.source === "local") {
-      if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return; }
+      if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return cleanup; }
       audio.src = resolved.localUrl;
       audio.load();
-      if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
-      return;
+      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+      return cleanup;
     }
     // Online tracks: play immediately through the hosted server proxy
     // (/api/audio), which resolves server-side and streams using the same
@@ -519,12 +534,11 @@ function AppMain() {
     // Tracks YouTube hard-blocks from datacenter IPs need the optional
     // home resolver (Settings → Playback): when configured, try it first
     // with a short timeout so a powered-off home PC can't stall playback.
-    let cancelled = false;
     (async () => {
       const videoId = resolved.videoId || "";
       if (videoId && isCustomResolverConfigured()) {
         const url = await resolveViaCustomResolver(videoId, 6000).catch(() => null);
-        if (cancelled || !audioRef.current) return;
+        if (!requestIsCurrent() || !audioRef.current) return;
         if (url) {
           resolveErrorRef.current = null;
           // Direct CDN URL resolved from the home network: detach the
@@ -533,18 +547,18 @@ function AppMain() {
           audio.removeAttribute("crossorigin");
           audio.src = url;
           audio.load();
-          if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
           armEmbedWatchdog(videoId);
           return;
         }
       }
-      if (cancelled || !audioRef.current) return;
+      if (!requestIsCurrent() || !audioRef.current) return;
       audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
-      if (playIntentRef.current) audio.play().catch(() => setIsPlaying(false));
+      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
       armEmbedWatchdog(videoId);
     })();
-    return () => { cancelled = true; clearEmbedWatchdog(); };
+    return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, current?.localUrl, current?.videoId]);
 
@@ -580,6 +594,7 @@ function AppMain() {
   }, []);
 
   const advance = useCallback(async (reason: "auto" | "manual") => {
+    const requestId = ++advanceRequestRef.current;
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
     if (!cur) return;
     if (reason === "auto" && repeat === "one") {
@@ -599,8 +614,9 @@ function AppMain() {
     if (idx < q.length - 1) { playIntentRef.current = true; setQIndex(idx + 1); return; }
     // at the end: try autoplay (watch-next), else loop or stop
     const extra = await fetchAutoNext(cur);
+    if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
     if (extra.length) {
-      setQueue([...q, ...extra.map((t) => resolveLocal(t))]);
+      setQueue((prev) => [...prev, ...extra.map((t) => resolveLocal(t))]);
       playIntentRef.current = true;
       setQIndex(idx + 1);
       return;
@@ -657,7 +673,7 @@ function AppMain() {
     clearEmbedWatchdog();
     embedWatchdogRef.current = window.setTimeout(() => {
       embedWatchdogRef.current = null;
-      if (embedModeRef.current || embedTriedRef.current || !playIntentRef.current) return;
+      if (embedModeRef.current || embedTriedRef.current || !playIntentRef.current || currentRef.current?.videoId !== videoId) return;
       // A mirror race is a real chance of playback — never jump to the
       // embed (which aborts the audio element) while it's in flight.
       if (mirrorRacingRef.current) { armEmbedWatchdog(videoId, 4000); return; }
@@ -775,6 +791,7 @@ function AppMain() {
   }
   async function handleEmbedError(code?: number) {
     const cur = currentRef.current;
+    const generation = playbackGenerationRef.current;
     stopEmbed();
     fallbackTriedRef.current = true;
     if (cur?.videoId) embedAltsRef.current.add(cur.videoId);
@@ -786,6 +803,7 @@ function AppMain() {
     // Don't skip: try other uploads of the same song instead.
     if (cur?.source === "online") {
       const alt = await findEmbedAlternate(cur);
+      if (generation !== playbackGenerationRef.current || currentRef.current?.id !== cur.id) return;
       if (alt) {
         showToast(`Can't embed that upload (${why}) — playing another upload of the song…`);
         startEmbed(alt);
@@ -852,7 +870,6 @@ function AppMain() {
         playIntentRef.current = true;
         embedSend("unMute");
         embedSend("playVideo");
-        setIsPlaying(true);
       }
       return;
     }
@@ -904,6 +921,7 @@ function AppMain() {
 
   /* audio events */
   const onPlaying = () => {
+    if (embedModeRef.current) return;
     clearEmbedWatchdog();
     setPlaybackHelp(false);
     setIsPlaying(true);
@@ -920,6 +938,8 @@ function AppMain() {
   const onError = async () => {
     const cur = currentRef.current; const a = audioRef.current;
     if (!cur || !a) return;
+    const generation = playbackGenerationRef.current;
+    const stillCurrent = () => generation === playbackGenerationRef.current && currentRef.current?.id === cur.id;
     // Once the embed owns playback, element errors (aborted fetches etc.)
     // must not interfere with it.
     if (embedModeRef.current) return;
@@ -927,6 +947,7 @@ function AppMain() {
     if (cur.source === "online" && cur.videoId && !fallbackTriedRef.current) {
       fallbackTriedRef.current = true;
       const playDirect = (url: string) => {
+        if (!stillCurrent()) return;
         // Direct CDN URLs are not CORS-enabled: detach the WebAudio
         // analyser first, otherwise Chrome silences a CORS-tainted
         // media element routed through an AudioContext. The visualizer
@@ -941,6 +962,7 @@ function AppMain() {
       //    server that requested them, so they 403 from this device.
       if (isCustomResolverConfigured()) {
         const url = await resolveViaCustomResolver(cur.videoId, 8000).catch(() => null);
+        if (!stillCurrent()) return;
         if (url) { resolveErrorRef.current = null; playDirect(url); armEmbedWatchdog(cur.videoId); return; }
       }
       // 2) Public mirror instances (Piped/Invidious), resolved from this
@@ -949,6 +971,7 @@ function AppMain() {
       //    watchdog while the race is in flight.
       mirrorRacingRef.current = true;
       const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
+      if (!stillCurrent()) { mirrorRacingRef.current = false; return; }
       mirrorRacingRef.current = false;
       if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
       // 3) Retry the server proxy once (it re-resolves fresh each time).
@@ -1152,16 +1175,37 @@ function AppMain() {
   /* ---------- lyrics ---------- */
   useEffect(() => {
     if (!lyricsOpen || !current) return;
-    const key = current.id + "|" + current.title;
-    if (lyricForRef.current === key) return;
+    const key = [current.id, current.title, current.artist, current.duration ?? ""].join("|");
+    if (lyricLoadedRef.current === key) return;
+    const requestId = ++lyricRequestRef.current;
     lyricForRef.current = key;
-    setLyricsLoading(true); setLyricLines(null);
+    setLyricsLoading(true);
+    setLyricLines(null);
+    setLyricsSynced(false);
+    let active = true;
+    const isCurrentRequest = () =>
+      active && requestId === lyricRequestRef.current && lyricForRef.current === key;
     fetchLyrics(current).then((r) => {
-      if (lyricForRef.current !== key) return;
-      if (r) { setLyricLines(r.lines); setLyricsSynced(r.synced); }
+      if (!isCurrentRequest()) return;
+      if (r && r.lines.length) { setLyricLines(r.lines); setLyricsSynced(r.synced); }
       else { setLyricLines([]); setLyricsSynced(false); }
-    }).finally(() => { if (lyricForRef.current === key) setLyricsLoading(false); });
-  }, [lyricsOpen, current?.id]);
+      lyricLoadedRef.current = key;
+    }).catch(() => {
+      if (!isCurrentRequest()) return;
+      setLyricLines([]);
+      setLyricsSynced(false);
+      lyricLoadedRef.current = key;
+    }).finally(() => {
+      if (isCurrentRequest()) setLyricsLoading(false);
+    });
+    return () => {
+      active = false;
+      if (lyricRequestRef.current === requestId) {
+        lyricRequestRef.current += 1;
+        if (lyricLoadedRef.current !== key) lyricForRef.current = null;
+      }
+    };
+  }, [lyricsOpen, current?.id, current?.title, current?.artist, current?.duration]);
 
   const activeLyricIdx = useMemo(() => {
     if (!lyricsSynced || !lyricLines) return -1;
@@ -1177,7 +1221,12 @@ function AppMain() {
     if (activeLyricIdx < 0 || !lyricsOpen) return;
     const panel = lyricsPanelRef.current;
     const el = panel?.querySelector<HTMLElement>(`[data-lyric="${activeLyricIdx}"]`);
-    if (panel && el) panel.scrollTo({ top: el.offsetTop - panel.clientHeight / 2 + 40, behavior: "smooth" });
+    if (panel && el) {
+      const panelRect = panel.getBoundingClientRect();
+      const lineRect = el.getBoundingClientRect();
+      const top = panel.scrollTop + lineRect.top - panelRect.top - panel.clientHeight / 2 + lineRect.height / 2;
+      panel.scrollTo({ top, behavior: "smooth" });
+    }
   }, [activeLyricIdx, lyricsOpen]);
 
   /* ---------- visualizer ---------- */
@@ -2018,9 +2067,10 @@ npm start`}</pre>
         preload="metadata"
         crossOrigin="anonymous"
         onPlaying={onPlaying}
-        onPause={() => setIsPlaying(false)}
-        onTimeUpdate={(e) => setCurTime(e.currentTarget.currentTime)}
+        onPause={() => { if (!embedModeRef.current) setIsPlaying(false); }}
+        onTimeUpdate={(e) => { if (!embedModeRef.current) setCurTime(e.currentTarget.currentTime); }}
         onLoadedMetadata={(e) => {
+          if (embedModeRef.current) return;
           const d = e.currentTarget.duration;
           if (isFinite(d) && d > 0) {
             setDuration(d);
@@ -2028,7 +2078,7 @@ npm start`}</pre>
             if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
           }
         }}
-        onEnded={() => void advance("auto")}
+        onEnded={() => { if (!embedModeRef.current) void advance("auto"); }}
         onError={() => void onError()}
       />
       {embedSrc && (
@@ -2051,7 +2101,7 @@ npm start`}</pre>
 
       <aside className="sidebar">
         <div className="logo">
-          <span className="logo-mark"><Ic n="bars" s={22} /></span>
+          <img className="logo-image" src="/icon.svg" alt="SubhuMusic app logo" />
           <span>
             <span className="logo-name">SubhuMusic</span><br />
             <span className="logo-sub">Web Player</span>
@@ -2076,7 +2126,7 @@ npm start`}</pre>
       <div className="main">
         <header className="topbar">
           <div className="mobile-logo">
-            <span className="logo-mark" style={{ width: 32, height: 32, borderRadius: 10 }}><Ic n="bars" s={18} /></span>
+            <img className="logo-image" src="/icon.svg" alt="" style={{ width: 32, height: 32, borderRadius: 10 }} />
             SubhuMusic
           </div>
           <div className="search-wrap">

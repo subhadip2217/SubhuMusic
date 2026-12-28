@@ -434,13 +434,21 @@ export interface LyricLine { time: number | null; text: string }
 
 export function parseLrc(text: string): LyricLine[] {
   const lines: LyricLine[] = [];
-  for (const raw of text.split("\n")) {
-    const m = raw.match(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/);
-    if (m) {
-      const time = Number(m[1]) * 60 + Number(m[2]) + Number(m[3] || 0) / (m[3]?.length === 2 ? 100 : 1000);
-      const txt = raw.replace(/\[[^\]]*\]/g, "").trim();
-      lines.push({ time, text: txt });
-    } else if (raw.trim()) {
+  let offsetSeconds = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const offset = raw.match(/^\s*\[offset:([+-]?\d+)\]\s*$/i);
+    if (offset) { offsetSeconds = Number(offset[1]) / 1000; continue; }
+    const tagPattern = /\[(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?\]/g;
+    const timestamps: number[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = tagPattern.exec(raw)) !== null) {
+      const fraction = match[3] ? Number(`0.${match[3]}`) : 0;
+      timestamps.push(Math.max(0, Number(match[1]) * 60 + Number(match[2]) + fraction + offsetSeconds));
+    }
+    const lyricText = raw.replace(tagPattern, "").trim();
+    if (timestamps.length && lyricText) {
+      for (const time of timestamps) lines.push({ time, text: lyricText });
+    } else if (!timestamps.length && raw.trim() && !/^\s*\[(?:ar|ti|al|by|re|ve|length):/i.test(raw)) {
       lines.push({ time: null, text: raw.trim() });
     }
   }
@@ -455,30 +463,73 @@ function cleanForLyrics(title: string): string {
     .trim();
 }
 
+function normalizeLyricsMatch(value: string): string {
+  return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
+    .replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function lyricsMatchScore(candidate: any, title: string, artist: string, duration?: number): number {
+  const wantedTitle = normalizeLyricsMatch(title);
+  const candidateTitle = normalizeLyricsMatch(String(candidate?.trackName || ""));
+  if (!wantedTitle || !candidateTitle) return -1;
+  let score = 0;
+  if (candidateTitle === wantedTitle) score += 6;
+  else if (candidateTitle.includes(wantedTitle) || wantedTitle.includes(candidateTitle)) score += 3;
+  else return -1;
+
+  const wantedArtist = normalizeLyricsMatch(artist);
+  const candidateArtist = normalizeLyricsMatch(String(candidate?.artistName || ""));
+  if (wantedArtist && candidateArtist) {
+    if (candidateArtist === wantedArtist) score += 3;
+    else if (candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist)) score += 1;
+    else score -= 4;
+  }
+  const candidateDuration = Number(candidate?.duration);
+  if (duration && Number.isFinite(candidateDuration) && candidateDuration > 0) {
+    const delta = Math.abs(candidateDuration - duration);
+    if (delta <= 3) score += 2;
+    else if (delta <= 8) score += 1;
+  }
+  return score;
+}
+
 export async function fetchLyrics(track: Track): Promise<{ lines: LyricLine[]; synced: boolean } | null> {
   const title = cleanForLyrics(track.title);
   const artist = (track.artist || "").split("•")[0].trim();
-  // /api/get gives the best (exact duration) match first when possible
+  const timeoutSignal = () =>
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(7000)
+      : undefined;
+
+  // /get is the exact-match endpoint; verify its metadata so a similarly
+  // titled song from another artist never silently supplies the lyrics.
   try {
     const qs = new URLSearchParams({ track_name: title, artist_name: artist });
     if (track.duration) qs.set("duration", String(Math.round(track.duration)));
-    const r = await fetch(`https://lrclib.net/api/get?${qs}`);
+    const r = await fetch(`https://lrclib.net/api/get?${qs}`, { signal: timeoutSignal() });
     if (r.ok) {
-      const d = await r.json();
-      if (d.syncedLyrics) return { lines: parseLrc(d.syncedLyrics), synced: true };
-      if (d.plainLyrics) return { lines: parseLrc(d.plainLyrics), synced: false };
+      const d: any = await r.json();
+      if (lyricsMatchScore(d, title, artist, track.duration) >= 6) {
+        if (d.syncedLyrics) return { lines: parseLrc(d.syncedLyrics), synced: true };
+        if (d.plainLyrics) return { lines: parseLrc(d.plainLyrics), synced: false };
+      }
     }
   } catch { /* fall through to search */ }
+
   try {
     const qs = new URLSearchParams({ track_name: title, artist_name: artist });
-    const r = await fetch(`https://lrclib.net/api/search?${qs}`);
+    const r = await fetch(`https://lrclib.net/api/search?${qs}`, { signal: timeoutSignal() });
     if (!r.ok) return null;
     const arr: any[] = await r.json();
-    if (!arr.length) return null;
-    const pick = arr.find((x) => x.syncedLyrics) || arr[0];
+    const ranked = arr
+      .map((entry) => ({ entry, score: lyricsMatchScore(entry, title, artist, track.duration) }))
+      .filter((x) => x.score >= 3 && (x.entry.syncedLyrics || x.entry.plainLyrics))
+      .sort((a, b) => b.score - a.score);
+    const pick = ranked.find((x) => x.entry.syncedLyrics)?.entry || ranked[0]?.entry;
+    if (!pick) return null;
     if (pick.syncedLyrics) return { lines: parseLrc(pick.syncedLyrics), synced: true };
     if (pick.plainLyrics) return { lines: parseLrc(pick.plainLyrics), synced: false };
-  } catch { /* offline */ }
+  } catch { /* offline or timed out */ }
   return null;
 }
 
