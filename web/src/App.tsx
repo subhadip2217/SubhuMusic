@@ -383,6 +383,11 @@ function AppMain() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
+  const lastProgressUiAtRef = useRef(0);
+  const setPlaybackUi = useCallback((playing: boolean) => {
+    playIntentRef.current = playing;
+    setIsPlaying(playing);
+  }, []);
 
   /* ---------- persisted state ---------- */
   useEffect(() => { save("sm_settings", settings); setCustomResolver(settings.resolverUrl); }, [settings]);
@@ -497,7 +502,7 @@ function AppMain() {
       const at = queueRef.current.findIndex((t) => t.id === list[startIdx].id);
       if (at >= 0 && at === qIndexRef.current) {
         if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); playIntentRef.current = true; }
-        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => {}); } }
+        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => setPlaybackUi(false)); } }
         if (opts?.openPlayer) setPlayerOpen(true);
         return;
       }
@@ -544,6 +549,7 @@ function AppMain() {
     stopEmbed();
     consecErrorsRef.current = 0;
     setCurTime(0);
+    lastProgressUiAtRef.current = 0;
     setDuration(current.duration);
     const resolved = resolveLocal(current);
     audio.playbackRate = speed;
@@ -551,7 +557,7 @@ function AppMain() {
       if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return cleanup; }
       audio.src = resolved.localUrl;
       audio.load();
-      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
       return cleanup;
     }
     // Online tracks: play immediately through the hosted server proxy
@@ -576,7 +582,7 @@ function AppMain() {
           audio.removeAttribute("crossorigin");
           audio.src = url;
           audio.load();
-          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+          if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
           armEmbedWatchdog(videoId);
           return;
         }
@@ -584,7 +590,7 @@ function AppMain() {
       if (!requestIsCurrent() || !audioRef.current) return;
       audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
       audio.load();
-      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+      if (playIntentRef.current) audio.play().catch(() => { if (requestIsCurrent()) setPlaybackUi(false); });
       armEmbedWatchdog(videoId);
     })();
     return cleanup;
@@ -607,8 +613,8 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { playIntentRef.current = true; if (embedModeRef.current) { embedSend("unMute"); embedSend("playVideo"); } else audioRef.current?.play().catch(() => {}); });
-    navigator.mediaSession.setActionHandler("pause", () => { playIntentRef.current = false; if (embedModeRef.current) embedSend("pauseVideo"); else audioRef.current?.pause(); });
+    navigator.mediaSession.setActionHandler("play", () => { playIntentRef.current = true; if (embedModeRef.current) { embedSend("unMute"); embedSend("playVideo"); setIsPlaying(true); } else audioRef.current?.play().catch(() => setPlaybackUi(false)); });
+    navigator.mediaSession.setActionHandler("pause", () => { playIntentRef.current = false; if (embedModeRef.current) { embedSend("pauseVideo"); setPlaybackUi(false); } else audioRef.current?.pause(); });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
@@ -684,7 +690,7 @@ function AppMain() {
      may show an ad inside the embed, and the analyser/downloads don't
      apply to it. Driven purely by postMessage (enablejsapi=1), so no
      third-party script loads; CSP frame-src allows youtube.com. */
-  function embedSend(func: string, args: unknown = "") {
+  function embedSend(func: string, args: unknown = []) {
     embedSendRaw(JSON.stringify({ event: "command", func, args }));
   }
   function embedSendRaw(raw: string) {
@@ -736,7 +742,7 @@ function AppMain() {
     a.removeAttribute("crossorigin");
     a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
     a.load();
-    a.play().catch(() => setIsPlaying(false));
+    a.play().catch(() => setPlaybackUi(false));
     armEmbedWatchdog(cur.videoId);
   }
   function startEmbed(videoId: string) {
@@ -777,7 +783,7 @@ function AppMain() {
         // audio or a network filter. Don't dead-end — tell the user what to do.
         window.setTimeout(() => {
           if (embedModeRef.current && embedStateRef.current !== 1 && embedStateRef.current !== 3) {
-            setIsPlaying(false);
+            setPlaybackUi(false);
             showToast("Tap the play button to start audio — or set up the home resolver in Settings → Playback for full ad-free playback.");
           }
         }, 800);
@@ -839,7 +845,7 @@ function AppMain() {
         return;
       }
     }
-    setIsPlaying(false);
+    setPlaybackUi(false);
     setPlaybackHelp(true);
     showToast(`YouTube won't embed this song (${why}). Tap ⏭ for the next song — or set up the home resolver in Settings → Playback to play everything.`);
   }
@@ -855,7 +861,8 @@ function AppMain() {
         embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
         embedSend("setPlaybackRate", [speedRef.current]);
         embedSend("unMute");
-        embedSend("playVideo");
+        if (playIntentRef.current) embedSend("playVideo");
+        else embedSend("pauseVideo");
         if (embedPollRef.current == null) {
           embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
         }
@@ -874,8 +881,13 @@ function AppMain() {
       if (d.event === "onStateChange") {
         const st = Number(info);
         embedStateRef.current = st;
-        if (st === 1) setIsPlaying(true);
-        else if (st === 2) setIsPlaying(false);
+        if (st === 1) {
+          if (playIntentRef.current) setPlaybackUi(true);
+          else embedSend("pauseVideo"); // Ignore a late PLAYING event after the user pressed pause.
+        } else if (st === 2) {
+          if (!playIntentRef.current) setPlaybackUi(false);
+          else embedSend("playVideo"); // Ignore a late PAUSED event after the user pressed play.
+        }
         else if (st === 0) { embedStateRef.current = -1; void advanceRef.current("auto"); }
       }
     };
@@ -891,12 +903,11 @@ function AppMain() {
     const cur = currentRef.current;
     if (!cur) return;
     if (embedModeRef.current) {
-      if (embedStateRef.current === 1 || embedStateRef.current === 3) {
-        playIntentRef.current = false;
+      if (playIntentRef.current) {
+        setPlaybackUi(false);
         embedSend("pauseVideo");
-        setIsPlaying(false);
       } else {
-        playIntentRef.current = true;
+        setPlaybackUi(true);
         embedSend("unMute");
         embedSend("playVideo");
       }
@@ -912,9 +923,9 @@ function AppMain() {
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
       playIntentRef.current = true;
-      a.play().catch(() => showToast("Couldn't start playback — check your connection."));
+      a.play().catch(() => { setPlaybackUi(false); showToast("Couldn't start playback — check your connection."); });
     } else {
-      playIntentRef.current = false;
+      setPlaybackUi(false);
       a.pause();
     }
   }, [ensureAnalyser, showToast]);
@@ -953,7 +964,7 @@ function AppMain() {
     if (embedModeRef.current) return;
     clearEmbedWatchdog();
     setPlaybackHelp(false);
-    setIsPlaying(true);
+    setPlaybackUi(true);
     consecErrorsRef.current = 0;
     const cur = currentRef.current;
     if (cur) recordHistory(resolveLocal(cur));
@@ -1027,7 +1038,7 @@ function AppMain() {
       showToast(`${why} Skipping…`);
       void advance("auto");
     } else {
-      setIsPlaying(false);
+      setPlaybackUi(false);
       setPlaybackHelp(true);
       showToast(why);
     }
@@ -1262,7 +1273,9 @@ function AppMain() {
   /* ---------- visualizer ---------- */
   useEffect(() => {
     if (!playerOpen || !settings.visualizer) return;
-    const BAR_COUNT = 64;
+    const BAR_COUNT = 48;
+    const FRAME_INTERVAL = 1000 / 30;
+    let lastFrameAt = 0;
     let raf = 0;
     let activeAnalyser: AnalyserNode | null = null;
     let frequencyData = new Uint8Array(0);
@@ -1271,11 +1284,17 @@ function AppMain() {
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
     const draw = () => {
+      const frameAt = performance.now();
+      if (frameAt - lastFrameAt < FRAME_INTERVAL) {
+        if (!reducedMotion && isPlaying) raf = requestAnimationFrame(draw);
+        return;
+      }
+      lastFrameAt = frameAt;
       const canvas = canvasRef.current;
       const rect = canvas?.getBoundingClientRect();
       const ctx = canvas?.getContext("2d");
       if (canvas && ctx && rect && rect.width > 0 && rect.height > 0) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
         const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
         const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
         if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -1358,7 +1377,7 @@ function AppMain() {
         }
         ctx.globalAlpha = 1;
       }
-      if (!reducedMotion) raf = requestAnimationFrame(draw);
+      if (!reducedMotion && isPlaying) raf = requestAnimationFrame(draw);
     };
     draw();
     return () => cancelAnimationFrame(raf);
@@ -2223,7 +2242,13 @@ npm start`}</pre>
         crossOrigin="anonymous"
         onPlaying={onPlaying}
         onPause={() => { if (!embedModeRef.current) setIsPlaying(false); }}
-        onTimeUpdate={(e) => { if (!embedModeRef.current) setCurTime(e.currentTarget.currentTime); }}
+        onTimeUpdate={(e) => {
+          if (embedModeRef.current) return;
+          const now = performance.now();
+          if (now - lastProgressUiAtRef.current < 300) return;
+          lastProgressUiAtRef.current = now;
+          setCurTime(e.currentTarget.currentTime);
+        }}
         onLoadedMetadata={(e) => {
           if (embedModeRef.current) return;
           const d = e.currentTarget.duration;
