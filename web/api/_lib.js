@@ -195,13 +195,16 @@ function parseTwoRow(r) {
 }
 
 function parsePanelVideo(r) {
-  const title = runsText(r.title).trim();
+  // Playlist-panel items carry videoId directly. Do not depend exclusively on
+  // navigationEndpoint.watchEndpoint: newer WEB_REMIX responses can omit it.
+  const title = runsText(r.title).trim() || r.title?.simpleText?.trim() || "";
   if (!title) return null;
   const ep = findEndpoint(r.navigationEndpoint || r);
-  if (!ep.videoId) return null;
-  const byline = runsText(r.byline || r.shortBylineText).trim();
+  const videoId = r.videoId || ep.videoId;
+  if (!videoId) return null;
+  const byline = runsText(r.shortBylineText || r.byline).trim();
   const durLabel = r.lengthText?.simpleText || runsText(r.lengthText) || null;
-  return { kind: "song", id: ep.videoId, videoId: ep.videoId, title, artist: cleanParts(byline)[0] || "Unknown artist", album: cleanParts(byline)[1], durationLabel: durLabel || undefined, duration: parseDuration(durLabel), thumbnail: bestThumb(r) };
+  return { kind: "song", id: videoId, videoId, title, artist: cleanParts(byline)[0] || "Unknown artist", album: cleanParts(byline)[1], durationLabel: durLabel || undefined, duration: parseDuration(durLabel), thumbnail: bestThumb(r) };
 }
 
 const PARSERS = [
