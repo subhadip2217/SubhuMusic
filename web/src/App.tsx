@@ -529,12 +529,24 @@ function AppMain() {
   // Mobile browsers may otherwise leave a newly-created AudioContext suspended
   // because the media element starts later from a React effect.
   const primeAudioAnalyser = useCallback(() => {
-    ensureAnalyser();
-    const ctx = audioCtxRef.current;
-    if (ctx?.state === "suspended") {
-      void ctx.resume().then(() => setVisualizerLive(ctx.state === "running")).catch(() => setVisualizerLive(false));
+    // Only create/resume the context inside the tap handler. The actual media
+    // source is attached from onPlaying after the next track URL has loaded,
+    // so an old non-CORS fallback URL cannot taint the new track's analyser.
+    try {
+      let ctx = audioCtxRef.current;
+      if (!ctx) {
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) return;
+        ctx = new Ctx() as AudioContext;
+        audioCtxRef.current = ctx;
+      }
+      if (ctx.state === "suspended") {
+        void ctx.resume().then(() => setVisualizerLive(ctx?.state === "running")).catch(() => setVisualizerLive(false));
+      }
+    } catch {
+      setVisualizerLive(false);
     }
-  }, [ensureAnalyser]);
+  }, []);
 
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
