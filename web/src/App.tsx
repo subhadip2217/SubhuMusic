@@ -2140,7 +2140,8 @@ function AppMain() {
 
         <div className="panel">
           <h3>Playback</h3>
-          <p className="hint">Streaming, resolver and sleep timer preferences.</p>
+          <p className="hint">Autoplay recommendations, streaming, resolver and sleep timer preferences.</p>
+          {toggleSetting("Autoplay", "Continue with similar YouTube Music tracks when your queue ends. New tracks are added before the current song finishes.", settings.autoPlay, () => setSettings((value) => ({ ...value, autoPlay: !value.autoPlay })))}
           <div className="setting-row">
             <div className="lbl"><b>Streaming quality</b><span>Higher uses more data</span></div>
             <select className="mini-input" value={settings.quality} onChange={(e) => setSettings((s) => ({ ...s, quality: e.target.value as Settings["quality"] }))}>
