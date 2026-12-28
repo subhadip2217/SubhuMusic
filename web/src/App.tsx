@@ -2010,8 +2010,15 @@ npm start`}</pre>
   const renderFullPlayer = () => {
     if (!current) return null;
     const t = resolveLocal(current);
+    const fullPlayerBackground: React.CSSProperties = settings.playerBackground === "Black"
+      ? { background: "#000000" }
+      : settings.playerBackground === "Artwork" && t.thumbnail
+        ? { backgroundImage: `linear-gradient(180deg, rgba(8,8,14,.78), rgba(0,0,0,.94)), url(${JSON.stringify(t.thumbnail)})`, backgroundSize: "cover", backgroundPosition: "center" }
+        : settings.playerBackground === "Gradient"
+          ? { background: `radial-gradient(900px 520px at 50% -8%, ${rgba(accent, 0.28)}, transparent 62%), linear-gradient(180deg, #171523, #050508 76%)` }
+          : { background: `radial-gradient(900px 520px at 50% -8%, var(--accent-soft), transparent 62%), linear-gradient(180deg, var(--surface), var(--bg) 76%)` };
     return (
-      <div className="full-player">
+      <div className={`full-player layout-${settings.playerLayout.toLowerCase()} player-buttons-${settings.playerButtonStyle.toLowerCase()}`} data-playing={isPlaying ? "true" : "false"} style={fullPlayerBackground}>
         <div className="full-inner">
           <div className="full-top">
             <button className="icon-btn" onClick={() => setPlayerOpen(false)} title="Minimize"><Ic n="chevDown" s={26} /></button>
@@ -2019,22 +2026,22 @@ npm start`}</pre>
             <button className="icon-btn" title="More actions" onClick={() => setActionTrack(t)}><Ic n="more" s={22} /></button>
           </div>
           <div className="full-grid">
-            <div className="full-art">
+            <div className={`full-art art-${settings.artworkShape.toLowerCase()}`}>
               {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={96} /></div>} /> : <div className="fallback"><Ic n="note" s={96} /></div>}
             </div>
             <div>
-              <div className="full-title">{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
+              <div className={`full-title title-align-${settings.titleAlign.toLowerCase()} title-size-${settings.titleSize.toLowerCase()} title-weight-${settings.titleWeight.toLowerCase()} ${settings.titleScroll ? "title-scroll" : ""}`}>{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
               <div className="full-artist">
                 {t.artistId ? <button style={{ color: "inherit", fontWeight: 650 }} onClick={() => void openCollection({ kind: "artist", id: t.artistId!, browseId: t.artistId!, title: t.artist })}>{t.artist}</button> : t.artist}
                 {t.album ? <span> • {t.album}</span> : null}
               </div>
-              <div className="full-controls-card" style={{ marginTop: 16 }}>
+              <div className={`full-controls-card progress-${settings.progressStyle.toLowerCase()}`} style={{ marginTop: 16, "--progress-thickness": settings.progressThickness } as React.CSSProperties}>
                 <div className="seek-row">
-                  <span className="t">{fmtTime(curTime)}</span>
-                  <input type="range" className="seek" min={0} max={duration || 0} step={0.1} value={curTime}
+                  {(settings.timeLabels === "Both" || settings.timeLabels === "Elapsed") && <span className="t">{fmtTime(curTime)}</span>}
+                  <input type="range" className={`seek seek-${settings.progressStyle.toLowerCase()}`} min={0} max={duration || 0} step={0.1} value={curTime}
                     style={{ "--fill": `${seekPct}%` } as React.CSSProperties}
                     onChange={(e) => { const v = Number(e.target.value); setCurTime(v); if (embedModeRef.current) embedSend("seekTo", [v, true]); else if (audioRef.current) audioRef.current.currentTime = v; }} />
-                  <span className="t right">{fmtTime(duration)}</span>
+                  {(settings.timeLabels === "Both" || settings.timeLabels === "Time left") && <span className="t right">{settings.timeLabels === "Time left" ? `-${fmtTime(Math.max(0, (duration || 0) - curTime))}` : fmtTime(duration)}</span>}
                 </div>
                 <div className="transport">
                   <button className={`icon-btn ${shuffle ? "on" : ""}`} title="Shuffle" onClick={toggleShuffle}><Ic n="shuffle" s={22} /></button>
@@ -2064,7 +2071,7 @@ npm start`}</pre>
                     onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } if (embedModeRef.current) { embedSend("unMute"); embedSend("setVolume", [Math.round(v * 100)]); } }} />
                 </div>
                 {settings.visualizer && (
-                  <section className="visualizer-box" aria-label="Audio visualizer">
+                  <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
                     <div className="visualizer-head">
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
                       <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
@@ -2078,7 +2085,7 @@ npm start`}</pre>
               </div>
 
               {lyricsOpen && (
-                <section className="lyrics-section">
+                <section className={`lyrics-section lyrics-size-${settings.lyricsTextSize.toLowerCase()} lyrics-align-${settings.lyricsAlignment.toLowerCase()} lyrics-font-${settings.lyricsFont.toLowerCase()}`}>
                   <div className="lyrics-heading">
                     <div className="lyrics-heading-copy">
                       <div className="lyrics-title-row">
@@ -2293,7 +2300,7 @@ npm start`}</pre>
 
   /* ---------- shell ---------- */
   return (
-    <div className="app-shell" style={rootStyle}>
+    <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
       <audio
         ref={audioRef}
         preload="metadata"
@@ -2418,8 +2425,8 @@ npm start`}</pre>
       </div>
 
       {current && (
-        <div className="mini-player">
-          {duration ? <div className="mini-progress"><i style={{ width: `${seekPct}%` }} /></div> : null}
+        <div className={`mini-player mini-${settings.miniPlayerStyle.toLowerCase()} control-${settings.miniPlayerControlShape.toLowerCase()} mini-progress-${settings.miniPlayerProgress.toLowerCase()}`} style={{ "--mini-progress": `${seekPct}%` } as React.CSSProperties}>
+          {duration && settings.miniPlayerProgress !== "None" && settings.miniPlayerProgress !== "Ring" ? <div className="mini-progress"><i style={{ width: `${seekPct}%` }} /></div> : null}
           <button className="mini-track" onClick={() => setPlayerOpen(true)}>
             {current.thumbnail ? <Thumb src={current.thumbnail} fallback={<span className="fallback"><Ic n="note" s={22} /></span>} /> : <span className="fallback"><Ic n="note" s={22} /></span>}
             <span style={{ minWidth: 0 }}>
@@ -2438,10 +2445,10 @@ npm start`}</pre>
         </div>
       )}
 
-      <nav className="bottom-nav">
+      <nav className={`bottom-nav nav-labels-${settings.navLabels.toLowerCase()}`}>
         {navItems.map((n) => (
           <button key={n.id} className={activeNav === n.id ? "active" : ""} onClick={() => setView(n.id)}>
-            <Ic n={n.icon} s={22} />{n.label}
+            <Ic n={n.icon} s={22} /><span>{n.label}</span>
           </button>
         ))}
       </nav>
