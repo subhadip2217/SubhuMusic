@@ -1352,7 +1352,7 @@ function AppMain() {
         const w = rect.width;
         const h = rect.height;
         const center = h * 0.51;
-        const maxBarHeight = h * 0.39;
+        const maxBarHeight = h * 0.46;
         const analyser = analyserRef.current;
         if (analyser && analyser !== activeAnalyser) {
           activeAnalyser = analyser;
@@ -1387,31 +1387,45 @@ function AppMain() {
         const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
         const time = performance.now() / 1000;
 
+        const sampleRate = analyser?.context.sampleRate || 48000;
+        const binHz = sampleRate / (analyser?.fftSize || 4096);
+        const minHz = 28;
+        const maxHz = Math.min(18000, sampleRate * 0.46);
         for (let i = 0; i < BAR_COUNT; i++) {
-          let target = 0.035;
+          let target = 0.025;
           if (analyser && isPlaying && frequencyData.length) {
-            const start = Math.floor(Math.pow(i / BAR_COUNT, 1.85) * frequencyData.length * 0.86);
-            const end = Math.max(start + 1, Math.floor(Math.pow((i + 1) / BAR_COUNT, 1.85) * frequencyData.length * 0.86));
-            let sum = 0;
+            // Logarithmic bands give bass notes enough space while retaining
+            // detail in mids and treble. RMS follows sustained notes; peak
+            // response catches drum hits and sharp transients.
+            const startHz = minHz * Math.pow(maxHz / minHz, i / BAR_COUNT);
+            const endHz = minHz * Math.pow(maxHz / minHz, (i + 1) / BAR_COUNT);
+            const start = Math.max(1, Math.min(frequencyData.length - 1, Math.floor(startHz / binHz)));
+            const end = Math.max(start + 1, Math.min(frequencyData.length, Math.ceil(endHz / binHz)));
+            let squareSum = 0;
             let peak = 0;
-            for (let bin = start; bin < Math.min(end, frequencyData.length); bin++) {
+            let samples = 0;
+            for (let bin = start; bin < end; bin++) {
               const value = frequencyData[bin];
-              sum += value;
+              squareSum += value * value;
               if (value > peak) peak = value;
+              samples++;
             }
-            const average = sum / Math.max(1, Math.min(end, frequencyData.length) - start);
-            const amplitude = (peak * 0.62 + average * 0.38) / 255;
-            target = Math.pow(Math.max(0, amplitude), 0.82);
+            const rms = samples ? Math.sqrt(squareSum / samples) : 0;
+            const raw = (peak * 0.58 + rms * 0.42) / 255;
+            const boosted = Math.min(1, raw * 1.72);
+            target = Math.pow(boosted, 0.68);
           } else if (isPlaying) {
+            // This is only a visual idle fallback for sources that do not
+            // expose samples. It is labelled AMBIENT MODE, never live audio.
             const waveA = Math.sin(time * 2.15 + i * 0.29);
             const waveB = Math.sin(time * 3.1 - i * 0.13);
             target = 0.12 + Math.abs(waveA) * 0.14 + Math.abs(waveB) * 0.08;
           } else {
             target = 0.025 + Math.abs(Math.sin(i * 0.18)) * 0.025;
           }
-          const attack = target > levels[i] ? 0.42 : 0.12;
+          const attack = target > levels[i] ? 0.68 : 0.24;
           levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
-          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.012));
+          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.02));
         }
 
         const style = settings.visualizerStyle;
