@@ -370,6 +370,7 @@ function AppMain() {
   // normal audio-source effect tear that iframe down and recreate it.
   const embedTransitionTrackRef = useRef<string | null>(null);
   const embedPollRef = useRef<number | null>(null);
+  const embedPlaybackRetryRef = useRef<number | null>(null);
   const embedWatchdogRef = useRef<number | null>(null);
   const mirrorRacingRef = useRef(false);
   const [playbackHelp, setPlaybackHelp] = useState(false);
@@ -675,6 +676,7 @@ function AppMain() {
       embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
       embedSend("setPlaybackRate", [speedRef.current]);
       embedSend("loadVideoById", [{ videoId: selected.videoId, startSeconds: 0 }]);
+      retryEmbedPlayback(selected.videoId);
       return;
     }
 
@@ -1049,6 +1051,44 @@ function AppMain() {
   function clearEmbedWatchdog() {
     if (embedWatchdogRef.current != null) { window.clearTimeout(embedWatchdogRef.current); embedWatchdogRef.current = null; }
   }
+  function stopEmbedPlaybackRetry() {
+    if (embedPlaybackRetryRef.current != null) {
+      window.clearInterval(embedPlaybackRetryRef.current);
+      embedPlaybackRetryRef.current = null;
+    }
+  }
+  // Keep retrying a track loaded into an already-running YouTube iframe until
+  // that exact track reports PLAYING. The initial iframe onLoad handshake is
+  // not enough for subsequent loadVideoById transitions.
+  function retryEmbedPlayback(videoId: string) {
+    stopEmbedPlaybackRetry();
+    let attempts = 0;
+    const retry = () => {
+      if (!embedModeRef.current || currentRef.current?.videoId !== videoId || !playIntentRef.current) {
+        stopEmbedPlaybackRetry();
+        return;
+      }
+      if (embedStateRef.current === 1) {
+        stopEmbedPlaybackRetry();
+        return;
+      }
+      embedSendRaw(JSON.stringify({ event: "listening", id: "sm-embed", channel: "widget" }));
+      embedSend("unMute");
+      embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+      embedSend("setPlaybackRate", [speedRef.current]);
+      embedSend("playVideo");
+      attempts += 1;
+      if (attempts >= 30) {
+        stopEmbedPlaybackRetry();
+        if (embedModeRef.current && currentRef.current?.videoId === videoId && playIntentRef.current && embedStateRef.current !== 1) {
+          setPlaybackUi(false);
+          showToast("The next video is not starting. Check the connection or try another upload.");
+        }
+      }
+    };
+    retry();
+    embedPlaybackRetryRef.current = window.setInterval(retry, 700);
+  }
   // If the server proxy hasn't produced sound within a few seconds (the
   // bot-wall gauntlet usually ends in a 502), jump straight to the embed
   // instead of letting the user sit in silence through repeated attempts.
@@ -1065,6 +1105,7 @@ function AppMain() {
     }, ms);
   }
   function stopEmbed() {
+    stopEmbedPlaybackRetry();
     embedTransitionTrackRef.current = null;
     embedModeRef.current = false;
     embedStateRef.current = -1;
@@ -1215,6 +1256,7 @@ function AppMain() {
           embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
           embedSend("setPlaybackRate", [speedRef.current]);
           embedSend("loadVideoById", [{ videoId: alt, startSeconds: 0 }]);
+          retryEmbedPlayback(alt);
           return;
         }
         stopEmbed();
@@ -1260,6 +1302,7 @@ function AppMain() {
         const st = Number(info);
         embedStateRef.current = st;
         if (st === 1) {
+          stopEmbedPlaybackRetry();
           if (playIntentRef.current) setPlaybackUi(true);
           else embedSend("pauseVideo"); // Ignore a late PLAYING event after the user pressed pause.
         } else if (st === 2) {
@@ -2782,9 +2825,12 @@ npm start`}</pre>
         onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) setPlaybackUi(true); }}
         onPlaying={onPlaying}
         onPause={(e) => {
-          // Ignore a queued pause event from the old source if a new track is
-          // already playing on this same audio element.
-          if (!embedModeRef.current && e.currentTarget.paused) setPlaybackUi(false);
+          // User/OS pause actions clear playIntentRef before calling pause().
+          // A delayed pause event from the previous source during an automatic
+          // handoff must not cancel the new track's playback intent.
+          if (!embedModeRef.current && e.currentTarget.paused && !playIntentRef.current) {
+            setPlaybackUi(false);
+          }
         }}
         onTimeUpdate={(e) => {
           if (embedModeRef.current) return;
