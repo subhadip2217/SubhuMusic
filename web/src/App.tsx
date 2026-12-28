@@ -274,6 +274,7 @@ function EmbedDiag() {
 function AppMain() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const playbackGenerationRef = useRef(0);
+  const gestureStartedTrackRef = useRef<string | null>(null);
   const advanceRequestRef = useRef(0);
   const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS) }));
   const [systemTheme, setSystemTheme] = useState<"Light" | "Dark">(() => window.matchMedia?.("(prefers-color-scheme: light)").matches ? "Light" : "Dark");
@@ -571,11 +572,67 @@ function AppMain() {
       origQueueRef.current = list;
       setShuffle(true);
     }
+    const selected = finalList[finalIdx];
+    if (selected) {
+      // Keep the refs in sync before media events can fire; onPlaying/onError
+      // read these refs and must see the newly selected track immediately.
+      queueRef.current = finalList;
+      qIndexRef.current = finalIdx;
+      currentRef.current = selected;
+      const audio = audioRef.current;
+      if (audio) {
+        stopEmbed();
+        clearEmbedWatchdog();
+        fallbackTriedRef.current = false;
+        directCorsAttemptRef.current = false;
+        directNoCorsTriedRef.current = false;
+        directAudioUrlRef.current = null;
+        embedTriedRef.current = false;
+        embedAltsRef.current.clear();
+        mirrorRacingRef.current = false;
+        consecErrorsRef.current = 0;
+        playbackGenerationRef.current += 1;
+        playIntentRef.current = true;
+        setCurTime(0);
+        setDuration(selected.duration);
+        setPlaybackHelp(false);
+        audio.pause();
+        audio.playbackRate = speedRef.current;
+        audio.crossOrigin = "anonymous";
+        const sourceUrl = selected.source === "local"
+          ? selected.localUrl
+          : selected.videoId
+            ? `/api/audio?videoId=${encodeURIComponent(selected.videoId)}&quality=${qualityRef.current}`
+            : null;
+        if (sourceUrl) {
+          // Crucially, play() is invoked synchronously in the user's click
+          // event. Deferring it to the current-track effect loses transient
+          // browser user activation, especially on mobile Safari/Chrome.
+          audio.src = sourceUrl;
+          audio.load();
+          ensureAnalyser();
+          gestureStartedTrackRef.current = selected.id;
+          const playRequest = audio.play();
+          void playRequest.catch((error: DOMException) => {
+            if (currentRef.current?.id !== selected.id || error?.name === "AbortError") return;
+            if (error?.name === "NotAllowedError") {
+              setPlaybackUi(false);
+              showToast("Your browser blocked autoplay. Tap Play once to allow audio on this site.");
+            } else {
+              setIsPlaying(false);
+              // Media errors continue through the normal resolver/mirror fallback.
+            }
+          });
+        } else {
+          gestureStartedTrackRef.current = null;
+        }
+      }
+    }
     playIntentRef.current = true;
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, primeAudioAnalyser]);
+  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
@@ -613,6 +670,13 @@ function AppMain() {
     audio.crossOrigin = "anonymous";
     const resolved = resolveLocal(current);
     audio.playbackRate = speed;
+    if (gestureStartedTrackRef.current === current.id) {
+      // Source and play() were already started inside the song-selection
+      // gesture. Do not reload the same track here or interrupt that start.
+      if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
+      ensureAnalyser();
+      return cleanup;
+    }
     if (resolved.source === "local") {
       if (!resolved.localUrl) { showToast("This local file isn't available — please re-add it in Local Music."); return cleanup; }
       audio.src = resolved.localUrl;
