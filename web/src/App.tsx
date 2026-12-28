@@ -620,7 +620,7 @@ function AppMain() {
               setPlaybackUi(false);
               showToast("Your browser blocked autoplay. Tap Play once to allow audio on this site.");
             } else {
-              setIsPlaying(false);
+              setPlaybackUi(false);
               // Media errors continue through the normal resolver/mirror fallback.
             }
           });
@@ -702,7 +702,7 @@ function AppMain() {
         setPlaybackUi(false);
         showToast("Your browser blocked automatic playback. Tap Play once to allow audio on this site.");
       } else {
-        setIsPlaying(false);
+        setPlaybackUi(false);
       }
     });
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
