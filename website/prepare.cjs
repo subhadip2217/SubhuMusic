@@ -33,3 +33,71 @@ for (const required of [
   }
 }
 console.log("Original SubhuMusic cinematic reference source extracted successfully.");
+
+// Apply a lightweight global motion and scrolling layer after extracting the
+// cinematic source. Keep the original GSAP/Three.js scenes and visual design.
+const appDir = path.join(root, "src", "app");
+const layoutFile = path.join(appDir, "layout.tsx");
+const smoothnessFile = path.join(appDir, "smoothness.css");
+
+if (!fs.existsSync(layoutFile)) {
+  throw new Error("Cannot apply SubhuMusic smoothness layer: src/app/layout.tsx is missing.");
+}
+
+const smoothnessCss = `/* SubhuMusic global smoothness and accessibility layer */
+:root {
+  scroll-behavior: smooth;
+  scroll-padding-top: clamp(1rem, 4vh, 3rem);
+  scrollbar-gutter: stable;
+}
+
+html,
+body {
+  min-height: 100%;
+  max-width: 100%;
+  overscroll-behavior-x: none;
+}
+
+body {
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+a,
+button,
+[role="button"] {
+  -webkit-tap-highlight-color: transparent;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:focus-visible {
+  scroll-margin-block: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  html:focus-within {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+`;
+
+fs.writeFileSync(smoothnessFile, smoothnessCss, "utf8");
+
+const smoothnessImport = 'import "./smoothness.css";';
+let layoutSource = fs.readFileSync(layoutFile, "utf8");
+if (!layoutSource.includes(smoothnessImport)) {
+  layoutSource = smoothnessImport + "\\n" + layoutSource;
+  fs.writeFileSync(layoutFile, layoutSource, "utf8");
+}
+console.log("SubhuMusic smooth scrolling, interaction easing, and reduced-motion support applied.");
+
