@@ -681,7 +681,7 @@ function AppMain() {
       gestureStartedTrackRef.current = null;
       audio.removeAttribute("src");
       audio.load();
-      setIsPlaying(false);
+      setPlaybackUi(false);
       showToast(selected.source === "local"
         ? "This local file isn't available — please re-add it in Local Music."
         : "This track has no playable audio source.");
@@ -1636,7 +1636,7 @@ function AppMain() {
         const maxHz = Math.min(16000, sampleRate * 0.46);
         for (let i = 0; i < BAR_COUNT; i++) {
           let target = 0.025;
-          if (analyser && isPlaying && frequencyData.length) {
+          if (analyser && audioPlaying && frequencyData.length) {
             // Logarithmic bands give bass notes enough space while retaining
             // detail in mids and treble. RMS follows sustained notes; peak
             // response catches drum hits and sharp transients.
