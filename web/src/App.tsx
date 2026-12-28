@@ -2101,6 +2101,7 @@ npm start`}</pre>
         : settings.playerBackground === "Gradient"
           ? { background: `radial-gradient(900px 520px at 50% -8%, ${rgba(accent, 0.28)}, transparent 62%), linear-gradient(180deg, #171523, #050508 76%)` }
           : { background: `radial-gradient(900px 520px at 50% -8%, var(--accent-soft), transparent 62%), linear-gradient(180deg, var(--surface), var(--bg) 76%)` };
+    fullPlayerBackground.color = settings.playerBackground === "Theme" && themeMode === "Light" ? "var(--text)" : "#ffffff";
     return (
       <div className={`full-player layout-${settings.playerLayout.toLowerCase()} player-buttons-${settings.playerButtonStyle.toLowerCase()}`} data-playing={isPlaying ? "true" : "false"} style={fullPlayerBackground}>
         <div className="full-inner">
