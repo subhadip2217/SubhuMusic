@@ -366,6 +366,9 @@ function AppMain() {
   const embedTimeRef = useRef(0);
   const embedTriedRef = useRef(false);
   const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
+  // Track changes handled inside the existing YouTube iframe must not let the
+  // normal audio-source effect tear that iframe down and recreate it.
+  const embedTransitionTrackRef = useRef<string | null>(null);
   const embedPollRef = useRef<number | null>(null);
   const embedWatchdogRef = useRef<number | null>(null);
   const mirrorRacingRef = useRef(false);
@@ -643,6 +646,38 @@ function AppMain() {
     const previousId = currentRef.current?.id;
     const audio = audioRef.current;
 
+    // Keep a live YouTube fallback player alive across track changes. Recreating
+    // a cross-origin iframe for every song asks the browser to autoplay a new
+    // unmuted frame without a fresh gesture, which Chrome/Safari can block.
+    // loadVideoById changes the video inside the already-authorized player and
+    // starts it immediately, matching the IFrame Player API's documented
+    // queueing behavior.
+    if (embedModeRef.current && selected.source === "online" && selected.videoId && embedIframeRef.current?.contentWindow) {
+      currentRef.current = selected;
+      qIndexRef.current = index;
+      setPlaybackUi(true);
+      setQIndex(index);
+      setVisualizerLive(false);
+      setCurTime(0);
+      setDuration(selected.duration);
+      setPlaybackHelp(false);
+      playbackGenerationRef.current += 1;
+      fallbackTriedRef.current = false;
+      embedTriedRef.current = true;
+      embedAltsRef.current.clear();
+      mirrorRacingRef.current = false;
+      consecErrorsRef.current = 0;
+      embedTimeRef.current = 0;
+      embedStateRef.current = -1;
+      clearEmbedWatchdog();
+      embedTransitionTrackRef.current = selected.id;
+      embedSend("unMute");
+      embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+      embedSend("setPlaybackRate", [speedRef.current]);
+      embedSend("loadVideoById", [{ videoId: selected.videoId, startSeconds: 0 }]);
+      return;
+    }
+
     currentRef.current = selected;
     qIndexRef.current = index;
     setPlaybackUi(true);
@@ -717,6 +752,12 @@ function AppMain() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !current) return;
+    if (embedModeRef.current && embedTransitionTrackRef.current === current.id) {
+      // startTrackImmediately already issued loadVideoById to the active iframe.
+      // Do not run stopEmbed() or replace the audio source for this transition.
+      embedTransitionTrackRef.current = null;
+      return;
+    }
     setVisualizerLive(false);
     const generation = ++playbackGenerationRef.current;
     let cancelled = false;
@@ -1024,6 +1065,7 @@ function AppMain() {
     }, ms);
   }
   function stopEmbed() {
+    embedTransitionTrackRef.current = null;
     embedModeRef.current = false;
     embedStateRef.current = -1;
     embedTimeRef.current = 0;
