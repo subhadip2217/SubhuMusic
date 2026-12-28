@@ -38,7 +38,6 @@ export default async function handler(req, res) {
         context: webRemixCtx(),
         videoId,
         playlistId: radioPlaylistId,
-        isAudioOnly: true,
       });
       items = songItems(radioResponse, videoId);
     } catch { /* fall back to the normal Up Next request below */ }
@@ -49,7 +48,6 @@ export default async function handler(req, res) {
         normalResponse = await innertube("next", {
           context: webRemixCtx(),
           videoId,
-          isAudioOnly: true,
         });
         items = songItems(normalResponse, videoId);
       } catch { /* retain any radio results, if available */ }
@@ -62,7 +60,6 @@ export default async function handler(req, res) {
           context: webRemixCtx(),
           videoId,
           playlistId: automix,
-          isAudioOnly: true,
         });
         items = songItems(mixed, videoId);
       } catch { /* no recommendations available for this track */ }
