@@ -539,6 +539,7 @@ function AppMain() {
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
     if (!tracks.length) return;
+    primeAudioAnalyser();
     const list = tracks.map((t) => resolveLocal(t));
     const sameList = list.map((t) => t.id).join("|") === queueRef.current.map((t) => t.id).join("|");
     if (sameList && list[startIdx]) {
@@ -562,7 +563,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal]);
+  }, [resolveLocal, primeAudioAnalyser]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
@@ -597,6 +598,7 @@ function AppMain() {
     setCurTime(0);
     lastProgressUiAtRef.current = 0;
     setDuration(current.duration);
+    audio.crossOrigin = "anonymous";
     const resolved = resolveLocal(current);
     audio.playbackRate = speed;
     if (resolved.source === "local") {
@@ -663,12 +665,12 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { playIntentRef.current = true; audioRef.current?.play().catch(() => setIsPlaying(false)); } });
+    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { primeAudioAnalyser(); playIntentRef.current = true; audioRef.current?.play().catch(() => setIsPlaying(false)); } });
     navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { playIntentRef.current = false; audioRef.current?.pause(); } });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
     navigator.mediaSession.setActionHandler("seekto", (d: any) => { if (d.seekTime == null) return; if (embedModeRef.current) { embedSend("seekTo", [d.seekTime, true]); setCurTime(d.seekTime); } else if (audioRef.current) audioRef.current.currentTime = d.seekTime; });
-  }, [current?.id]);
+  }, [current?.id, primeAudioAnalyser]);
 
   const fetchAutoNext = useCallback(async (from: Track): Promise<Track[]> => {
     if (from.source !== "online" || !from.videoId) return [];
