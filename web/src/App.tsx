@@ -619,11 +619,11 @@ function AppMain() {
   // dynamic album colour
   useEffect(() => {
     setDynamicColor(null);
-    if (!settings.dynamicAlbum || !current?.thumbnail || current.thumbnail.startsWith("blob:")) return;
+    if ((!settings.dynamicAlbum && settings.visualizerColor !== "Cover") || !current?.thumbnail || current.thumbnail.startsWith("blob:")) return;
     let alive = true;
     extractDominantColor(current.thumbnail).then((c) => { if (alive && c) setDynamicColor(c); });
     return () => { alive = false; };
-  }, [current?.id, current?.thumbnail, settings.dynamicAlbum]);
+  }, [current?.id, current?.thumbnail, settings.dynamicAlbum, settings.visualizerColor]);
 
   // Media Session (lock screen / OS controls — like Android foreground service)
   useEffect(() => {
