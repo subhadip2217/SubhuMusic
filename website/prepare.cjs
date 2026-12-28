@@ -96,7 +96,7 @@ fs.writeFileSync(smoothnessFile, smoothnessCss, "utf8");
 const smoothnessImport = 'import "./smoothness.css";';
 let layoutSource = fs.readFileSync(layoutFile, "utf8");
 if (!layoutSource.includes(smoothnessImport)) {
-  layoutSource = smoothnessImport + "\\n" + layoutSource;
+  layoutSource = smoothnessImport + "\n" + layoutSource;
   fs.writeFileSync(layoutFile, layoutSource, "utf8");
 }
 console.log("SubhuMusic smooth scrolling, interaction easing, and reduced-motion support applied.");
