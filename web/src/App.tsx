@@ -232,7 +232,13 @@ function EmbedDiag() {
       const st = Number(d.info);
       add(`state: ${st === -1 ? "unstarted" : st === 0 ? "ended" : st === 1 ? "PLAYING ✅" : st === 2 ? "paused" : st === 3 ? "buffering" : st === 5 ? "cued" : st}`);
       if (st === 1 || st === 3) { playingRef.current = true; setPlaying(true); }
-    } else if (d.event === "onError") { add(`❌ onError code=${d.info} (2=id, 5=player, 100=removed, 101/150=embed blocked)`); setFailed(true); }
+    } else if (d.event === "onError") {
+      add(`❌ onError code=${d.info} (2=id, 5=player, 100=removed, 101/150=embed blocked, 153=player configuration)`);
+      if (Number(d.info) === 153) {
+        add("153 = player configuration error. Common causes: the embedding page strips the Referer header (fixed in this build — hard-refresh with Ctrl+Shift+R), or the player's config endpoints are blocked by a VPN/adblocker/DNS filter.");
+      }
+      setFailed(true);
+    }
   }, [add, send]);
   useEffect(() => {
     window.addEventListener("message", onMsg);
@@ -247,7 +253,8 @@ function EmbedDiag() {
         src={`https://www.youtube.com/embed/${VID}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1`}
         title="Self-test video"
         allow="autoplay; encrypted-media; picture-in-picture"
-        onLoad={() => { iframeLoadedRef.current = true; setIframeLoaded(true); add("iframe loaded — waiting for the player…"); }}
+        referrerPolicy="strict-origin-when-cross-origin"
+        onLoad={() => { iframeLoadedRef.current = true; setIframeLoaded(true); add("iframe loaded — www.youtube.com IS reachable from this network ✅"); }}
         style={{ width: 480, maxWidth: "100%", aspectRatio: "16/9", border: 0, borderRadius: 12, background: "#111" }}
       />
       <ul style={{ color: "#a7a5b8", fontSize: 14, lineHeight: 1.7, margin: "14px 0" }}>
@@ -2032,6 +2039,11 @@ npm start`}</pre>
           title="YouTube embed player"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
+          // YouTube's player validates the origin param against the
+          // embedding request's Referer. With the site-wide
+          // Referrer-Policy: no-referrer, the iframe sent no Referer and
+          // the player failed with "configuration error 153".
+          referrerPolicy="strict-origin-when-cross-origin"
           onLoad={onEmbedLoad}
           style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none", border: 0 }}
         />

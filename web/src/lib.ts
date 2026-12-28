@@ -190,7 +190,7 @@ function resolveClients(): ResolveClient[] {
   ];
 }
 
-export const RESOLVER_BUILD = "opaque-thumb-v11";
+export const RESOLVER_BUILD = "embed-referrer-v12";
 
 // URL for the same-origin thumbnail proxy with an OPAQUE target: some
 // client-side blocklists match URL patterns like *googleusercontent*
