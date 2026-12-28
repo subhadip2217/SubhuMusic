@@ -48,6 +48,7 @@ export interface Settings {
   artworkShape: "Rounded" | "Square" | "Circle" | "Squircle" | "Flower" | "Cookie" | "Arch" | "Slanted";
   miniPlayerStyle: "Card" | "Flat" | "Compact" | "Pill";
   miniPlayerControlShape: "Circle" | "Rounded" | "Pill" | "None";
+  miniPlayerProgress: "Ring" | "Line" | "Fill" | "None";
   playerButtonStyle: "Pill" | "Rounded" | "Minimal";
   titleAlign: "Left" | "Centered";
   titleSize: "Small" | "Medium" | "Large";
@@ -80,6 +81,7 @@ export const DEFAULT_SETTINGS: Settings = {
   artworkShape: "Rounded",
   miniPlayerStyle: "Card",
   miniPlayerControlShape: "Circle",
+  miniPlayerProgress: "Line",
   playerButtonStyle: "Rounded",
   titleAlign: "Left",
   titleSize: "Medium",
