@@ -275,7 +275,9 @@ function AppMain() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const playbackGenerationRef = useRef(0);
   const advanceRequestRef = useRef(0);
-  const [settings, setSettings] = useState<Settings>(() => load("sm_settings", DEFAULT_SETTINGS));
+  const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS) }));
+  const [systemTheme, setSystemTheme] = useState<"Light" | "Dark">(() => window.matchMedia?.("(prefers-color-scheme: light)").matches ? "Light" : "Dark");
+  const themeMode = settings.themeMode === "System" ? systemTheme : settings.themeMode;
   const [view, setView] = useState<View>("explore");
   const [queue, setQueue] = useState<Track[]>([]);
   const [qIndex, setQIndex] = useState(0);
@@ -389,6 +391,15 @@ function AppMain() {
     setIsPlaying(playing);
   }, []);
 
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-color-scheme: light)");
+    if (!media) return;
+    const update = () => setSystemTheme(media.matches ? "Light" : "Dark");
+    update();
+    media.addEventListener?.("change", update);
+    return () => media.removeEventListener?.("change", update);
+  }, []);
+
   /* ---------- persisted state ---------- */
   useEffect(() => { save("sm_settings", settings); setCustomResolver(settings.resolverUrl); }, [settings]);
   useEffect(() => { save("sm_favs", favs.map(sanitizeTrack)); }, [favs]);
@@ -397,11 +408,19 @@ function AppMain() {
   useEffect(() => { save("sm_volume", volume); if (audioRef.current) { audioRef.current.volume = volume; } if (embedModeRef.current) embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volume) * 100)]); }, [volume]);
 
   const accent = settings.dynamicAlbum && dynamicColor ? dynamicColor : (PRESETS[settings.preset] || PRESETS.Ocean);
+  const lightTheme = themeMode === "Light";
   const rootStyle = {
     "--accent": accent,
     "--accent-soft": rgba(accent, 0.16),
     "--accent-rgb": accent.replace("#", "").match(/.{2}/g)?.map((x) => parseInt(x, 16)).join(",") || "111,168,255",
-    "--bg": settings.amoled ? "#000000" : "#0a0a13",
+    "--bg": lightTheme ? "#f4f5f9" : settings.amoled ? "#000000" : "#0a0a13",
+    "--surface": lightTheme ? "#ffffff" : "#13131b",
+    "--surface-2": lightTheme ? "#eff0f5" : "#1b1b25",
+    "--surface-3": lightTheme ? "#e5e7ef" : "#232330",
+    "--text": lightTheme ? "#171923" : "#f2f1f8",
+    "--text-dim": lightTheme ? "#555969" : "#a7a5b8",
+    "--text-faint": lightTheme ? "#777d8f" : "#6f6d82",
+    "--line": lightTheme ? "rgba(18,24,40,.12)" : "rgba(255,255,255,.08)",
     "--font-scale": settings.density === "Compact" ? 0.92 : settings.density === "Large" ? 1.1 : 1,
   } as React.CSSProperties;
 
