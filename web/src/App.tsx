@@ -507,7 +507,7 @@ function AppMain() {
         mediaSourceRef.current = source;
       }
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 4096;
+      analyser.fftSize = 2048;
       analyser.smoothingTimeConstant = 0.38;
       analyser.minDecibels = -100;
       analyser.maxDecibels = -24;
@@ -1407,7 +1407,7 @@ function AppMain() {
   /* ---------- visualizer ---------- */
   useEffect(() => {
     if (!playerOpen || !settings.visualizer) return;
-    const BAR_COUNT = 48;
+    const BAR_COUNT = 24;
     const FRAME_INTERVAL = 1000 / (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 18 : 30);
     let lastFrameAt = 0;
     let raf = 0;
@@ -1475,9 +1475,9 @@ function AppMain() {
         const time = performance.now() / 1000;
 
         const sampleRate = analyser?.context.sampleRate || 48000;
-        const binHz = sampleRate / (analyser?.fftSize || 4096);
-        const minHz = 28;
-        const maxHz = Math.min(18000, sampleRate * 0.46);
+        const binHz = sampleRate / (analyser?.fftSize || 2048);
+        const minHz = 35;
+        const maxHz = Math.min(16000, sampleRate * 0.46);
         for (let i = 0; i < BAR_COUNT; i++) {
           let target = 0.025;
           if (analyser && isPlaying && frequencyData.length) {
@@ -1498,9 +1498,11 @@ function AppMain() {
               samples++;
             }
             const rms = samples ? Math.sqrt(squareSum / samples) : 0;
-            const raw = (peak * 0.58 + rms * 0.42) / 255;
-            const boosted = Math.min(1, raw * 1.72);
-            target = Math.pow(boosted, 0.68);
+            const raw = (peak * 0.68 + rms * 0.32) / 255;
+            // Same logarithmic loudness curve used by the Android PCM
+            // processor, so quieter notes remain visible without flattening
+            // drum hits and bass transients.
+            target = Math.log1p(raw * 36) / Math.log(37);
           } else if (isPlaying) {
             // This is only a visual idle fallback for sources that do not
             // expose samples. It is labelled AMBIENT MODE, never live audio.
@@ -1510,9 +1512,9 @@ function AppMain() {
           } else {
             target = 0.025 + Math.abs(Math.sin(i * 0.18)) * 0.025;
           }
-          const attack = target > levels[i] ? 0.68 : 0.24;
+          const attack = target > levels[i] ? 0.76 : 0.24;
           levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
-          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.02));
+          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.024));
         }
 
         const style = settings.visualizerStyle;
