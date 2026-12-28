@@ -1886,12 +1886,48 @@ function AppMain() {
         </div>
 
         <div className="panel">
+          <h3>Player customisation</h3>
+          <p className="hint">Change the full player, mini-player, artwork, controls and progress display.</p>
+          {selectSetting("Player layout", "Choose the main artwork and player arrangement.", settings.playerLayout, ["Standard", "Cover", "Minimal", "Vinyl", "Cassette"], (v) => setSettings((s) => ({ ...s, playerLayout: v as Settings["playerLayout"] }))}
+          {selectSetting("Player background", "Use artwork, theme, black or an accent gradient.", settings.playerBackground, ["Artwork", "Theme", "Black", "Gradient"], (v) => setSettings((s) => ({ ...s, playerBackground: v as Settings["playerBackground"] }))}
+          {selectSetting("Artwork shape", "Shape used for the large album artwork.", settings.artworkShape, ["Rounded", "Square", "Circle", "Squircle", "Flower", "Cookie", "Arch", "Slanted"], (v) => setSettings((s) => ({ ...s, artworkShape: v as Settings["artworkShape"] }))}
+          {selectSetting("Mini-player style", "Choose a card, flat, compact or pill mini-player.", settings.miniPlayerStyle, ["Card", "Flat", "Compact", "Pill"], (v) => setSettings((s) => ({ ...s, miniPlayerStyle: v as Settings["miniPlayerStyle"] }))}
+          {selectSetting("Mini-player control shape", "Change the play, previous and next control backgrounds.", settings.miniPlayerControlShape, ["Circle", "Rounded", "Pill", "None"], (v) => setSettings((s) => ({ ...s, miniPlayerControlShape: v as Settings["miniPlayerControlShape"] }))}
+          {selectSetting("Player button style", "Style the full-player action buttons.", settings.playerButtonStyle, ["Pill", "Rounded", "Minimal"], (v) => setSettings((s) => ({ ...s, playerButtonStyle: v as Settings["playerButtonStyle"] }))}
+        </div>
+
+        <div className="panel">
+          <h3>Typography & progress</h3>
+          <p className="hint">Tune the track title, time labels and progress bar.</p>
+          {selectSetting("Title alignment", "Align the song title left or centre.", settings.titleAlign, ["Left", "Centered"], (v) => setSettings((s) => ({ ...s, titleAlign: v as Settings["titleAlign"] }))}
+          {selectSetting("Title size", "Change the song title size.", settings.titleSize, ["Small", "Medium", "Large"], (v) => setSettings((s) => ({ ...s, titleSize: v as Settings["titleSize"] }))}
+          {selectSetting("Title weight", "Choose light, regular or bold lettering.", settings.titleWeight, ["Light", "Regular", "Bold"], (v) => setSettings((s) => ({ ...s, titleWeight: v as Settings["titleWeight"] }))}
+          {toggleSetting("Scrolling titles", "Scroll long song titles instead of truncating them.", settings.titleScroll, () => setSettings((s) => ({ ...s, titleScroll: !s.titleScroll }))}
+          {selectSetting("Time labels", "Show elapsed time, remaining time, both or neither.", settings.timeLabels, ["Both", "Elapsed", "Time left", "None"], (v) => setSettings((s) => ({ ...s, timeLabels: v as Settings["timeLabels"] }))}
+          {selectSetting("Progress style", "Choose a fine line, bold line, thumb or waveform track.", settings.progressStyle, ["Hairline", "Bold", "Thumb", "Waveform"], (v) => setSettings((s) => ({ ...s, progressStyle: v as Settings["progressStyle"] }))}
+          <label className="settings-choice settings-slider-row"><span className="settings-choice-copy"><b>Progress thickness</b><small>{settings.progressThickness.toFixed(1)}×</small></span><input type="range" min="0.6" max="2" step="0.1" value={settings.progressThickness} onChange={(e) => setSettings((s) => ({ ...s, progressThickness: Number(e.target.value) }))} /></label>
+        </div>
+
+        <div className="panel">
+          <h3>Lyrics & visualizer</h3>
+          <p className="hint">Make lyrics easier to read and set the player animation style.</p>
+          {selectSetting("Lyrics text size", "Change synced and plain lyric line sizes.", settings.lyricsTextSize, ["Small", "Standard", "Large"], (v) => setSettings((s) => ({ ...s, lyricsTextSize: v as Settings["lyricsTextSize"] }))}
+          {selectSetting("Lyrics alignment", "Keep original alignment or align lyrics left or centre.", settings.lyricsAlignment, ["Original", "Left", "Center"], (v) => setSettings((s) => ({ ...s, lyricsAlignment: v as Settings["lyricsAlignment"] }))}
+          {selectSetting("Lyrics font", "Choose rounded, sans-serif, serif or monospaced lettering.", settings.lyricsFont, ["Rounded", "Sans", "Serif", "Mono"], (v) => setSettings((s) => ({ ...s, lyricsFont: v as Settings["lyricsFont"] }))}
+          {toggleSetting("Audio visualizer", "Show the live visualizer in the full player.", settings.visualizer, () => setSettings((s) => ({ ...s, visualizer: !s.visualizer }))}
+          {selectSetting("Visualizer animation", "Choose bars, wave, ring, pulse or glow.", settings.visualizerStyle, ["Bars", "Wave", "Ring", "Pulse", "Glow"], (v) => setSettings((s) => ({ ...s, visualizerStyle: v as Settings["visualizerStyle"] }))}
+          {selectSetting("Visualizer colour", "Use the accent, white, artwork colour or spectrum.", settings.visualizerColor, ["Accent", "White", "Cover", "Spectrum"], (v) => setSettings((s) => ({ ...s, visualizerColor: v as Settings["visualizerColor"] }))}
+        </div>
+
+        <div className="panel">
+          <h3>Navigation</h3>
+          <p className="hint">Choose when labels appear in the mobile bottom navigation.</p>
+          {selectSetting("Navigation labels", "Always show labels, show only the selected tab, or hide them.", settings.navLabels, ["Always", "Selected", "Never"], (v) => setSettings((s) => ({ ...s, navLabels: v as Settings["navLabels"] }))}
+        </div>
+
+        <div className="panel">
           <h3>Playback</h3>
-          <p className="hint">Player behaviour — synced lyrics, queue, sleep timer and visualizer all included.</p>
-          <div className="setting-row">
-            <div className="lbl"><b>Audio visualizer</b><span>Live bars in the full player</span></div>
-            <Switch on={settings.visualizer} onToggle={() => setSettings((s) => ({ ...s, visualizer: !s.visualizer }))} />
-          </div>
+          <p className="hint">Streaming, resolver and sleep timer preferences.</p>
           <div className="setting-row">
             <div className="lbl"><b>Streaming quality</b><span>Higher uses more data</span></div>
             <select className="mini-input" value={settings.quality} onChange={(e) => setSettings((s) => ({ ...s, quality: e.target.value as Settings["quality"] }))}>
