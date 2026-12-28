@@ -522,6 +522,16 @@ function AppMain() {
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    // On Android Chrome, routing an <audio> element through Web Audio can
+    // cause the browser to suspend the AudioContext when the tab is backgrounded.
+    // A suspended context silences the connected media element. Keep native
+    // HTMLMediaElement output untouched on mobile so Chrome can own background
+    // playback and its lock-screen media session.
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) {
+      if (analyserRef.current) detachAnalyser();
+      setVisualizerLive(false);
+      return;
+    }
     const srcUrl = audio.currentSrc || audio.src;
     const sameOrigin = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
     const corsReadable = audio.crossOrigin === "anonymous";
@@ -576,6 +586,9 @@ function AppMain() {
   // Mobile browsers may otherwise leave a newly-created AudioContext suspended
   // because the media element starts later from a React effect.
   const primeAudioAnalyser = useCallback(() => {
+    // Preserve direct native media playback on phones. Creating an AudioContext
+    // here would later reroute the element and can break Android background audio.
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return;
     // Only create/resume the context inside the tap handler. The actual media
     // source is attached from onPlaying after the next track URL has loaded,
     // so an old non-CORS fallback URL cannot taint the new track's analyser.
