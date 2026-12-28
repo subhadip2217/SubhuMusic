@@ -1,8 +1,8 @@
 // SubhuMusic Web service worker — caches the app shell only (never audio,
 // never third-party anything). Keeps the player opening instantly offline.
-const CACHE = "subhumusic-web-v4";
+const CACHE = "subhumusic-web-v5";
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/", "/index.html", "/icon.svg", "/manifest.webmanifest"])));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/", "/index.html", "/icon.svg?v=5", "/manifest.webmanifest?v=5"])));
   self.skipWaiting();
 });
 self.addEventListener("activate", (e) => {
