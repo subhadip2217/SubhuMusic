@@ -42,6 +42,9 @@ function Ic({ n, s = 22 }: { n: string; s?: number }) {
     heartFill: <path d="M12 20.2C7.2 16.6 3.4 13.5 3.4 9.6 3.4 7 5.4 5 7.8 5c1.7 0 3.3.9 4.2 2.3C12.9 5.9 14.5 5 16.2 5c2.4 0 4.4 2 4.4 4.6 0 3.9-3.8 7-8.6 10.6z" fill="currentColor" stroke="none" />,
     queue: <><line x1="8.5" y1="6.5" x2="20.5" y2="6.5" /><line x1="8.5" y1="12" x2="20.5" y2="12" /><line x1="8.5" y1="17.5" x2="14" y2="17.5" /><circle cx="4.6" cy="6.5" r="1" fill="currentColor" stroke="none" /><circle cx="4.6" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="4.6" cy="17.5" r="1" fill="currentColor" stroke="none" /></>,
     mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0" /><line x1="12" y1="17.5" x2="12" y2="21" /></>,
+    lyrics: <><path d="M6 3.5h8l4 4v13H6z" /><path d="M14 3.5v4h4" /><path d="M9 11h6M9 14h6M9 17h3.5" strokeLinecap="round" /></>,
+    video: <><rect x="3.5" y="5.5" width="17" height="13" rx="2.2" /><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none" /></>,
+    audio: <><path d="M4 9.5v5h3.5L12 18.6V5.4L7.5 9.5H4z" fill="currentColor" stroke="none" /><path d="M15 9.2a4.2 4.2 0 0 1 0 5.6M17.6 6.8a7.8 7.8 0 0 1 0 10.4" /></>,
     timer: <><circle cx="12" cy="13.2" r="7.2" /><path d="M12 9.6v3.8l2.6 1.6" /><path d="M9.5 2.8h5" /><path d="M12 5.8v.4" /></>,
     more: <><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none" /></>,
     close: <><line x1="6" y1="6" x2="18" y2="18" /><line x1="18" y1="6" x2="6" y2="18" /></>,
@@ -300,6 +303,9 @@ function AppMain() {
   const [shuffle, setShuffle] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [embedSrc, setEmbedSrc] = useState<string | null>(null);
+  const [videoMode, setVideoMode] = useState(false);
+  const videoFrameRef = useRef<HTMLDivElement | null>(null);
+  const [videoFrameRect, setVideoFrameRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   const [playerOpen, setPlayerOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -389,11 +395,8 @@ function AppMain() {
   const origQueueRef = useRef<Track[] | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
-  // Mobile visualizer reads from a silent duplicate element. The real player
-  // stays on the native media pipeline so Android Chrome can keep it playing
-  // while this tab is in the background.
-  const visualizerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaSourceRef = useRef<AudioNode | null>(null);
+  // Zero-gain analyser output used only for the mobile captureStream tap.
   const visualizerGainRef = useRef<GainNode | null>(null);
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
@@ -513,18 +516,19 @@ function AppMain() {
   // Reuse one MediaElementAudioSourceNode for the lifetime of the audio
   // element, and route it to either the analyser or speakers as the stream
   // origin changes. Browsers do not allow a second source node per element.
+
+  // Detach only the analyser graph. On mobile, the actual audio element
+  // remains on the browser's native output path; captureStream is only a tap.
   const detachAnalyser = useCallback(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     try {
-      const srcNode = mediaSourceRef.current;
-      const ctx = audioCtxRef.current;
-      if (srcNode && ctx) {
-        srcNode.disconnect();
-        if (mobile && visualizerGainRef.current) srcNode.connect(visualizerGainRef.current);
-        else srcNode.connect(ctx.destination);
+      const source = mediaSourceRef.current;
+      const context = audioCtxRef.current;
+      if (source && context) {
+        source.disconnect();
+        if (!mobile) source.connect(context.destination);
       }
     } catch { /* keep playback available if WebAudio is unavailable */ }
-    if (mobile) visualizerAudioRef.current?.pause();
     analyserRef.current = null;
     setVisualizerLive(false);
   }, []);
@@ -534,117 +538,19 @@ function AppMain() {
     if (!audio) return;
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
-    if (mobile) {
-      // Keep the actual player element on Chrome's native media path. A
-      // second, silent element supplies the frequency samples for the canvas.
-      if (!settings.visualizer || !playerOpen) {
-        if (analyserRef.current) detachAnalyser();
-        else visualizerAudioRef.current?.pause();
-        return;
-      }
-      const srcUrl = audio.currentSrc || audio.src;
-      if (!srcUrl) { setVisualizerLive(false); return; }
-      try {
-        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
-        if (!Ctx) { setVisualizerLive(false); return; }
-        let ctx = audioCtxRef.current;
-        if (!ctx) {
-          ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
-          audioCtxRef.current = ctx;
-        }
-
-        let monitor = visualizerAudioRef.current;
-        if (!monitor) {
-          monitor = document.createElement("audio");
-          monitor.preload = "auto";
-          monitor.controls = false;
-          monitor.loop = false;
-          monitor.style.display = "none";
-          visualizerAudioRef.current = monitor;
-        }
-
-        let silentGain = visualizerGainRef.current;
-        if (!silentGain) {
-          silentGain = ctx.createGain();
-          silentGain.gain.value = 0;
-          silentGain.connect(ctx.destination);
-          visualizerGainRef.current = silentGain;
-        }
-
-        let source = mediaSourceRef.current;
-        if (!source) {
-          source = ctx.createMediaElementSource(monitor);
-          mediaSourceRef.current = source;
-        }
-        if (!analyserRef.current) {
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 4096;
-          analyser.smoothingTimeConstant = 0.48;
-          analyser.minDecibels = -92;
-          analyser.maxDecibels = -20;
-          source.disconnect();
-          source.connect(analyser);
-          analyser.connect(silentGain);
-          analyserRef.current = analyser;
-        }
-
-        const monitorUrl = monitor.currentSrc || monitor.src;
-        if (monitorUrl !== srcUrl) {
-          monitor.pause();
-          monitor.crossOrigin = audio.crossOrigin;
-          monitor.src = srcUrl;
-          monitor.load();
-          monitor.addEventListener("loadedmetadata", () => {
-            const main = audioRef.current;
-            if (!main || monitor !== visualizerAudioRef.current) return;
-            try {
-              if (Number.isFinite(main.currentTime)) monitor.currentTime = main.currentTime;
-            } catch { /* wait for the next time update */ }
-            monitor.playbackRate = main.playbackRate;
-            if (!main.paused && !main.ended) {
-              void monitor.play().catch(() => setVisualizerLive(false));
-            }
-          }, { once: true });
-        } else if (monitor.readyState >= 1 && Math.abs(monitor.currentTime - audio.currentTime) > 0.65) {
-          try { monitor.currentTime = audio.currentTime; } catch { /* metadata not ready */ }
-        }
-
-        monitor.playbackRate = audio.playbackRate;
-        const activeContext = ctx;
-        const resume = activeContext.state === "suspended" ? activeContext.resume() : Promise.resolve();
-        if (!audio.paused && !audio.ended) {
-          const monitorPlay = monitor.play();
-          void Promise.all([resume, monitorPlay])
-            .then(() => setVisualizerLive(activeContext.state === "running"))
-            .catch(() => setVisualizerLive(false));
-        } else {
-          monitor.pause();
-          void resume.then(() => setVisualizerLive(activeContext.state === "running")).catch(() => setVisualizerLive(false));
-        }
-      } catch {
-        setVisualizerLive(false);
-      }
+    if (mobile && (!settings.visualizer || !playerOpen)) {
+      if (analyserRef.current) detachAnalyser();
       return;
     }
 
     const srcUrl = audio.currentSrc || audio.src;
     const sameOrigin = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
     const corsReadable = audio.crossOrigin === "anonymous";
-    // Cross-origin streams without CORS permission cannot be sampled. Keep
-    // them audible and make the limited ambient mode explicit in the UI.
-    if (!sameOrigin && !corsReadable) {
+    if (!mobile && !sameOrigin && !corsReadable) {
       detachAnalyser();
       return;
     }
-    if (analyserRef.current) {
-      const activeContext = audioCtxRef.current;
-      if (activeContext?.state === "suspended") {
-        void activeContext.resume().then(() => setVisualizerLive(activeContext.state === "running")).catch(() => setVisualizerLive(false));
-      } else {
-        setVisualizerLive(activeContext?.state === "running");
-      }
-      return;
-    }
+
     try {
       const Ctx = window.AudioContext || (window as any).webkitAudioContext;
       if (!Ctx) { setVisualizerLive(false); return; }
@@ -653,32 +559,71 @@ function AppMain() {
         ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
         audioCtxRef.current = ctx;
       }
+
       let source = mediaSourceRef.current;
       if (!source) {
-        source = ctx.createMediaElementSource(audio);
+        if (mobile) {
+          // Capture the audio already playing in the native element. No second
+          // media player or second play() request is needed on Android Chrome.
+          const media = audio as HTMLAudioElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+            webkitCaptureStream?: () => MediaStream;
+          };
+          const capture = media.captureStream || media.mozCaptureStream || media.webkitCaptureStream;
+          if (!capture) { setVisualizerLive(false); return; }
+          const stream = capture.call(audio);
+          if (!stream.getAudioTracks().length) {
+            // The decoder can expose the audio track only after playback starts.
+            // onPlaying retries the analyser setup once the track is available.
+            setVisualizerLive(false);
+            return;
+          }
+          source = ctx.createMediaStreamSource(stream);
+        } else {
+          source = ctx.createMediaElementSource(audio);
+        }
         mediaSourceRef.current = source;
       }
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 4096;
-      analyser.smoothingTimeConstant = 0.48;
-      analyser.minDecibels = -92;
-      analyser.maxDecibels = -20;
-      source.disconnect();
-      source.connect(analyser);
-      analyser.connect(ctx.destination);
-      analyserRef.current = analyser;
-      if (ctx.state === "suspended") {
-        void ctx.resume().then(() => setVisualizerLive(ctx.state === "running")).catch(() => setVisualizerLive(false));
-      } else {
-        setVisualizerLive(ctx.state === "running");
+
+      if (!analyserRef.current) {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 4096;
+        analyser.smoothingTimeConstant = 0.48;
+        analyser.minDecibels = -92;
+        analyser.maxDecibels = -20;
+        source.disconnect();
+        source.connect(analyser);
+        if (mobile) {
+          // Captured audio feeds the analyser silently; the original element
+          // continues playing directly through the native audio pipeline.
+          let silentGain = visualizerGainRef.current;
+          if (!silentGain) {
+            silentGain = ctx.createGain();
+            silentGain.gain.value = 0;
+            silentGain.connect(ctx.destination);
+            visualizerGainRef.current = silentGain;
+          }
+          analyser.connect(silentGain);
+        } else {
+          analyser.connect(ctx.destination);
+        }
+        analyserRef.current = analyser;
       }
+
+      const activeContext = ctx;
+      const resume = activeContext.state === "suspended" ? activeContext.resume() : Promise.resolve();
+      void resume.then(
+        () => setVisualizerLive(activeContext.state === "running"),
+        () => setVisualizerLive(false)
+      );
     } catch {
       setVisualizerLive(false);
     }
   }, [detachAnalyser, playerOpen, settings.visualizer]);
 
-  // Prime the AudioContext inside the original tap handler. The main mobile
-  // audio element remains native; only its silent monitor enters this graph.
+  // Prime AudioContext inside the user's original play gesture. Mobile audio
+  // remains native; the analyser connects only to the captured media stream.
   const primeAudioAnalyser = useCallback(() => {
     try {
       let ctx = audioCtxRef.current;
