@@ -307,6 +307,7 @@ function AppMain() {
   const videoModeRef = useRef(false);
   videoModeRef.current = videoMode;
   const videoFrameRef = useRef<HTMLDivElement | null>(null);
+  const videoFrameTrackRef = useRef<string | null>(null);
   const [videoFrameRect, setVideoFrameRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   const [playerOpen, setPlayerOpen] = useState(false);
@@ -406,8 +407,22 @@ function AppMain() {
 
   useEffect(() => {
     if (videoMode && (!current || current.source !== "online" || !current.videoId)) {
+      videoModeRef.current = false;
+      videoFrameTrackRef.current = null;
       setVideoMode(false);
+      setEmbedSrc(null);
+      return;
     }
+    if (!videoMode || !current?.videoId || videoFrameTrackRef.current === current.id) return;
+    // The audio queue may advance while video mode is active. Load the new
+    // song in the video layer without replacing the native audio element.
+    videoFrameTrackRef.current = current.id;
+    const audio = audioRef.current;
+    const startAt = audio && !audio.paused ? audio.currentTime : 0;
+    embedStateRef.current = -1;
+    embedTimeRef.current = startAt;
+    lastVideoSyncAtRef.current = 0;
+    setEmbedSrc(`https://www.youtube.com/embed/${current.videoId}?enablejsapi=1&autoplay=${audio && !audio.paused ? 1 : 0}&controls=0&mute=1&start=${Math.floor(startAt)}&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
   }, [videoMode, current?.id, current?.source, current?.videoId]);
 
   const [dynamicColor, setDynamicColor] = useState<string | null>(null);
@@ -1369,6 +1384,7 @@ function AppMain() {
           a.pause();
         }
       }
+      videoFrameTrackRef.current = currentRef.current?.id || null;
       setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=0&mute=1&start=${Math.floor(resumeAt)}&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
       return;
     }
@@ -1397,6 +1413,7 @@ function AppMain() {
     }
     if (videoMode) {
       videoModeRef.current = false;
+      videoFrameTrackRef.current = null;
       setVideoMode(false);
       setVideoFrameRect(null);
       if (embedPollRef.current != null) {
