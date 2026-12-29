@@ -1020,7 +1020,6 @@ function AppMain() {
       }
       const audio = audioRef.current;
       const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-      if (mobile && document.hidden) visualizerAudioRef.current?.pause();
       if (mobile && !document.hidden && playerOpen && settings.visualizer && audio && !audio.paused && !audio.ended) {
         ensureAnalyser();
       }
@@ -1048,7 +1047,6 @@ function AppMain() {
       ensureAnalyser();
     } else if (!playerOpen || !settings.visualizer) {
       if (analyserRef.current) detachAnalyser();
-      else visualizerAudioRef.current?.pause();
     }
   }, [playerOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
 
@@ -3040,10 +3038,6 @@ npm start`}</pre>
   );
 
   useEffect(() => () => {
-    const monitor = visualizerAudioRef.current;
-    if (monitor) {
-      try { monitor.pause(); monitor.removeAttribute("src"); monitor.load(); } catch { /* already stopped */ }
-    }
     try { visualizerGainRef.current?.disconnect(); mediaSourceRef.current?.disconnect(); } catch { /* graph already closed */ }
     void audioCtxRef.current?.close().catch(() => {});
   }, []);
@@ -3062,7 +3056,6 @@ npm start`}</pre>
           // Keep Android's lock-screen media controls in sync even when Chrome
           // or the operating system pauses the native audio element.
           if (!embedModeRef.current && e.currentTarget.paused) {
-            visualizerAudioRef.current?.pause();
             try {
               if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
             } catch { /* Media Session is optional */ }
@@ -3078,10 +3071,6 @@ npm start`}</pre>
           if (now - lastProgressUiAtRef.current < 300) return;
           lastProgressUiAtRef.current = now;
           setCurTime(e.currentTarget.currentTime);
-          const monitor = visualizerAudioRef.current;
-          if (monitor && !monitor.paused && monitor.readyState >= 1 && Math.abs(monitor.currentTime - e.currentTarget.currentTime) > 0.75) {
-            try { monitor.currentTime = e.currentTarget.currentTime; } catch { /* metadata not ready */ }
-          }
         }}
         onLoadedMetadata={(e) => {
           if (embedModeRef.current) return;
