@@ -319,6 +319,14 @@ input[type="range"].vol::-webkit-slider-thumb { -webkit-appearance: none; width:
   border: 1px solid var(--line); box-shadow: inset 0 1px 0 rgba(255,255,255,.035);
 }
 .visualizer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.visualizer-head-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.visualizer-pip-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; height: 30px; padding: 0 10px; border-radius: 999px; font-size: .68rem; font-weight: 800; white-space: nowrap; }
+.visualizer-pip-btn.on { background: var(--accent-soft); color: var(--accent); }
+@media (max-width: 480px) {
+  .visualizer-head-actions { gap: 5px; }
+  .visualizer-mode { display: none; }
+  .visualizer-pip-btn { padding: 0 8px; }
+}
 .visualizer-label { display: flex; align-items: center; gap: 9px; color: var(--text-dim); font-size: .76rem; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
 .visualizer-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
 .visualizer-dot.active { background: #58d99b; box-shadow: 0 0 12px rgba(88,217,155,.75); }
