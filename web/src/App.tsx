@@ -1719,6 +1719,87 @@ function AppMain() {
     });
   }, [showToast]);
 
+  /* ---------- keyboard shortcuts ---------- */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.isContentEditable ||
+        target?.closest("input, textarea, select, button, a, [contenteditable='true'], [role='button'], [role='slider']")
+      ) return;
+
+      const key = event.key.toLowerCase();
+      if (event.code === "Space" || event.key === " ") {
+        event.preventDefault();
+        togglePlay();
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        const delta = event.key === "ArrowUp" ? 0.05 : -0.05;
+        setMuted(false);
+        mutedRef.current = false;
+        if (audioRef.current) audioRef.current.muted = false;
+        setVolume((previous) => Math.round(Math.max(0, Math.min(1, previous + delta)) * 100) / 100);
+        if (embedModeRef.current) embedSend("unMute");
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        handleNext();
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        handlePrev();
+        return;
+      }
+
+      switch (key) {
+        case "m": {
+          event.preventDefault();
+          const nextMuted = !mutedRef.current;
+          mutedRef.current = nextMuted;
+          setMuted(nextMuted);
+          if (audioRef.current) audioRef.current.muted = nextMuted;
+          if (embedModeRef.current) embedSend(nextMuted ? "mute" : "unMute");
+          break;
+        }
+        case "l":
+          event.preventDefault();
+          setLyricsOpen((open) => !open);
+          break;
+        case "q":
+          event.preventDefault();
+          setQueueOpen((open) => !open);
+          break;
+        case "s":
+          event.preventDefault();
+          toggleShuffle();
+          break;
+        case "r":
+          event.preventDefault();
+          cycleRepeat();
+          break;
+        case "f": {
+          const track = currentRef.current;
+          if (!track) return;
+          event.preventDefault();
+          toggleFav(resolveLocal(track));
+          break;
+        }
+        case "?":
+          event.preventDefault();
+          showToast("Shortcuts: Space Play/Pause · ↑/↓ Volume · ←/→ Previous/Next · M Mute · L Lyrics · Q Queue · S Shuffle · R Repeat · F Like");
+          break;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [togglePlay, handleNext, handlePrev, toggleShuffle, cycleRepeat, toggleFav, resolveLocal, showToast]);
+
   /* audio events */
   const onPlaying = () => {
     if (embedModeRef.current) return;
