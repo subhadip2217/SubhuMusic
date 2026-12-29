@@ -304,6 +304,8 @@ function AppMain() {
   const [speed, setSpeed] = useState(1);
   const [embedSrc, setEmbedSrc] = useState<string | null>(null);
   const [videoMode, setVideoMode] = useState(false);
+  const videoModeRef = useRef(false);
+  videoModeRef.current = videoMode;
   const videoFrameRef = useRef<HTMLDivElement | null>(null);
   const [videoFrameRect, setVideoFrameRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
@@ -414,6 +416,7 @@ function AppMain() {
   const embedModeRef = useRef(false);
   const embedStateRef = useRef(-1);
   const embedTimeRef = useRef(0);
+  const lastVideoSyncAtRef = useRef(0);
   const embedTriedRef = useRef(false);
   const embedIframeRef = useRef<HTMLIFrameElement | null>(null);
   // Track changes handled inside the existing YouTube iframe must not let the
@@ -1328,6 +1331,48 @@ function AppMain() {
     }
   }
   function startEmbed(videoId: string, options: { autoplay?: boolean; videoView?: boolean } = {}) {
+    const autoplay = options.autoplay ?? true;
+    if (options.videoView) {
+      // Show the video muted, but keep the real audio element as the audible
+      // source so the spectrum analyser can sample the same track.
+      const a = audioRef.current;
+      const wasEmbedAudio = embedModeRef.current;
+      const resumeAt = wasEmbedAudio ? embedTimeRef.current : (a?.currentTime || 0);
+      clearEmbedWatchdog();
+      if (wasEmbedAudio) {
+        stopEmbed();
+        if (a && currentRef.current?.videoId) {
+          a.crossOrigin = "anonymous";
+          a.src = `/api/audio?videoId=${encodeURIComponent(currentRef.current.videoId)}&quality=${qualityRef.current}`;
+          a.load();
+          if (resumeAt > 0) {
+            a.addEventListener("loadedmetadata", () => {
+              if (Number.isFinite(a.duration) && resumeAt < a.duration) {
+                try { a.currentTime = resumeAt; } catch { /* optional seek */ }
+              }
+            }, { once: true });
+          }
+        }
+      }
+      embedModeRef.current = false;
+      embedTriedRef.current = false;
+      embedStateRef.current = -1;
+      embedTimeRef.current = resumeAt;
+      lastVideoSyncAtRef.current = 0;
+      playIntentRef.current = autoplay;
+      if (a) {
+        a.playbackRate = speedRef.current;
+        if (autoplay && a.paused) {
+          void a.play().catch(() => setPlaybackUi(false));
+          if (currentRef.current) retryAudioPlayback(currentRef.current.id);
+        } else if (!autoplay && !a.paused) {
+          a.pause();
+        }
+      }
+      setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=0&mute=1&start=${Math.floor(resumeAt)}&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+      return;
+    }
+
     embedTriedRef.current = true;
     embedModeRef.current = true;
     embedStateRef.current = -1;
@@ -1341,9 +1386,7 @@ function AppMain() {
     }
     if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
-    const autoplay = options.autoplay ?? true;
-    const controls = options.videoView ? 1 : 0;
-    setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=${controls}&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+    setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=0&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
   }
   function toggleVideoMode() {
     const track = currentRef.current;
@@ -1353,15 +1396,20 @@ function AppMain() {
       return;
     }
     if (videoMode) {
-      const wasPlaying = embedModeRef.current ? playIntentRef.current : Boolean(audio && !audio.paused && !audio.ended);
+      videoModeRef.current = false;
       setVideoMode(false);
       setVideoFrameRect(null);
-      restartOnlinePlayback(wasPlaying);
+      if (embedPollRef.current != null) {
+        window.clearInterval(embedPollRef.current);
+        embedPollRef.current = null;
+      }
+      setEmbedSrc(null);
       showToast("Audio mode");
       return;
     }
     const wasPlaying = embedModeRef.current ? playIntentRef.current : Boolean(audio && !audio.paused && !audio.ended);
     playIntentRef.current = wasPlaying;
+    videoModeRef.current = true;
     setVideoMode(true);
     startEmbed(track.videoId, { autoplay: wasPlaying, videoView: true });
     showToast("Video mode");
@@ -1375,10 +1423,40 @@ function AppMain() {
   // next tap (e.g. the play button) and is then allowed to start with sound.
   function onEmbedLoad() {
     const listen = () => embedSendRaw(JSON.stringify({ event: "listening", id: "sm-embed", channel: "widget" }));
+    if (videoModeRef.current && !embedModeRef.current) {
+      const syncVideoPreview = () => {
+        if (!videoModeRef.current || embedModeRef.current) {
+          if (embedPollRef.current != null) {
+            window.clearInterval(embedPollRef.current);
+            embedPollRef.current = null;
+          }
+          return;
+        }
+        listen();
+        embedSend("mute");
+        embedSend("setVolume", [0]);
+        embedSend("setPlaybackRate", [speedRef.current]);
+        embedSend("getCurrentTime");
+        const audio = audioRef.current;
+        if (!audio || audio.paused || audio.ended || !playIntentRef.current || !playerOpen) {
+          embedSend("pauseVideo");
+          return;
+        }
+        if (embedStateRef.current !== 1) embedSend("playVideo");
+        const now = performance.now();
+        if (Math.abs(embedTimeRef.current - audio.currentTime) > 1.25 && now - lastVideoSyncAtRef.current > 1200) {
+          lastVideoSyncAtRef.current = now;
+          embedSend("seekTo", [audio.currentTime, true]);
+        }
+      };
+      syncVideoPreview();
+      if (embedPollRef.current != null) window.clearInterval(embedPollRef.current);
+      embedPollRef.current = window.setInterval(syncVideoPreview, 700);
+      return;
+    }
+
     listen();
     const retry = window.setInterval(() => {
-      // Keep the same player handshake alive until it actually reports PLAYING
-      // or the user explicitly pauses playback.
       if (!embedModeRef.current || !playIntentRef.current || embedStateRef.current === 1) { window.clearInterval(retry); return; }
       listen();
       if (playIntentRef.current) embedSend("unMute");
@@ -1477,35 +1555,72 @@ function AppMain() {
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       if (e.origin !== "https://www.youtube.com" && e.origin !== "https://www.youtube-nocookie.com") return;
-      if (!embedModeRef.current) return;
+      const videoPreviewMode = videoModeRef.current && !embedModeRef.current;
+      if (!embedModeRef.current && !videoPreviewMode) return;
       let d: any;
       try { d = JSON.parse(String(e.data)); } catch { return; }
       if (!d || typeof d !== "object" || !d.event) return;
       if (d.event === "onReady") {
-        embedStateRef.current = 5; // cued & ready — stops the handshake retry loop
-        embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+        embedStateRef.current = 5;
         embedSend("setPlaybackRate", [speedRef.current]);
-        embedSend("unMute");
-        if (playIntentRef.current) embedSend("playVideo");
-        else embedSend("pauseVideo");
-        if (embedPollRef.current == null) {
-          embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
+        if (videoPreviewMode) {
+          const audio = audioRef.current;
+          embedSend("mute");
+          embedSend("setVolume", [0]);
+          if (audio && !audio.paused && !audio.ended) {
+            embedSend("seekTo", [audio.currentTime, true]);
+            embedSend("playVideo");
+          } else {
+            embedSend("pauseVideo");
+          }
+        } else {
+          embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+          embedSend("unMute");
+          if (playIntentRef.current) embedSend("playVideo");
+          else embedSend("pauseVideo");
+          if (embedPollRef.current == null) {
+            embedPollRef.current = window.setInterval(() => { embedSend("getCurrentTime"); embedSend("getDuration"); }, 500);
+          }
         }
         return;
       }
       if (d.event === "onError") {
+        if (videoPreviewMode) {
+          videoModeRef.current = false;
+          setVideoMode(false);
+          setVideoFrameRect(null);
+          setEmbedSrc(null);
+          showToast("This upload does not allow video playback here. Audio will continue.");
+          return;
+        }
         const rc = typeof d.info === "number" ? d.info : (typeof d.info === "string" ? Number(d.info) : NaN);
         void handleEmbedError(Number.isFinite(rc) ? rc : undefined);
         return;
       }
       const info = d.info;
       if (info && typeof info === "object") {
-        if (typeof info.currentTime === "number") { embedTimeRef.current = info.currentTime; setCurTime(info.currentTime); }
-        if (typeof info.duration === "number" && info.duration > 0) setDuration(info.duration);
+        if (typeof info.currentTime === "number") {
+          embedTimeRef.current = info.currentTime;
+          if (!videoPreviewMode) setCurTime(info.currentTime);
+        }
+        if (typeof info.duration === "number" && info.duration > 0 && !videoPreviewMode) setDuration(info.duration);
       }
       if (d.event === "onStateChange") {
         const st = Number(info);
         embedStateRef.current = st;
+        if (videoPreviewMode) {
+          if (st === 2) {
+            const audio = audioRef.current;
+            if (audio && !audio.paused && !audio.ended) embedSend("playVideo");
+          } else if (st === 0) {
+            const audio = audioRef.current;
+            if (audio && !audio.paused && !audio.ended) {
+              embedSend("seekTo", [audio.currentTime, true]);
+              embedSend("playVideo");
+            }
+          }
+          return;
+        }
         if (st === 1) {
           stopEmbedPlaybackRetry();
           if (playIntentRef.current) setPlaybackUi(true);
@@ -1712,6 +1827,22 @@ function AppMain() {
 
   /* auto-apply default speed */
   useEffect(() => { if (audioRef.current) audioRef.current.playbackRate = speed; if (embedModeRef.current) embedSend("setPlaybackRate", [speed]); }, [speed]);
+
+  // The muted video follows the native audio clock. The native stream remains
+  // the only audible source, so the spectrum analyser receives real samples.
+  useEffect(() => {
+    if (!videoMode || embedModeRef.current) return;
+    embedSend("mute");
+    embedSend("setVolume", [0]);
+    embedSend("setPlaybackRate", [speed]);
+    const audio = audioRef.current;
+    if (audio && !audio.paused && !audio.ended && isPlaying && playerOpen) {
+      embedSend("seekTo", [audio.currentTime, true]);
+      embedSend("playVideo");
+    } else {
+      embedSend("pauseVideo");
+    }
+  }, [videoMode, isPlaying, playerOpen, speed, current?.id]);
 
   /* ---------- home ---------- */
   const loadHome = useCallback(async () => {
@@ -2774,7 +2905,16 @@ npm start`}</pre>
                   {(settings.timeLabels === "Both" || settings.timeLabels === "Elapsed") && <span className="t">{fmtTime(curTime)}</span>}
                   <input type="range" className={`seek seek-${settings.progressStyle.toLowerCase()}`} min={0} max={duration || 0} step={0.1} value={curTime}
                     style={{ "--fill": `${seekPct}%` } as React.CSSProperties}
-                    onChange={(e) => { const v = Number(e.target.value); setCurTime(v); if (embedModeRef.current) embedSend("seekTo", [v, true]); else if (audioRef.current) audioRef.current.currentTime = v; }} />
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setCurTime(v);
+                      if (embedModeRef.current) embedSend("seekTo", [v, true]);
+                      else if (audioRef.current) audioRef.current.currentTime = v;
+                      if (videoModeRef.current && !embedModeRef.current) {
+                        embedTimeRef.current = v;
+                        embedSend("seekTo", [v, true]);
+                      }
+                    }} />
                   {(settings.timeLabels === "Both" || settings.timeLabels === "Time left") && <span className="t right">{settings.timeLabels === "Time left" ? `-${fmtTime(Math.max(0, (duration || 0) - curTime))}` : fmtTime(duration)}</span>}
                 </div>
                 <div className="transport">
@@ -3070,7 +3210,15 @@ npm start`}</pre>
           const now = performance.now();
           if (now - lastProgressUiAtRef.current < 300) return;
           lastProgressUiAtRef.current = now;
-          setCurTime(e.currentTarget.currentTime);
+          const audio = e.currentTarget;
+          setCurTime(audio.currentTime);
+          if (videoModeRef.current && !embedModeRef.current) {
+            const now = performance.now();
+            if (Math.abs(embedTimeRef.current - audio.currentTime) > 1.25 && now - lastVideoSyncAtRef.current > 1200) {
+              lastVideoSyncAtRef.current = now;
+              embedSend("seekTo", [audio.currentTime, true]);
+            }
+          }
         }}
         onLoadedMetadata={(e) => {
           if (embedModeRef.current) return;
