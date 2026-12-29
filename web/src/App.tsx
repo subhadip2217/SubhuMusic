@@ -476,6 +476,9 @@ function AppMain() {
   const visualizerPipCurrentLyricRef = useRef<HTMLElement | null>(null);
   const visualizerPipNextLyricRef = useRef<HTMLElement | null>(null);
   const visualizerPipPlayButtonRef = useRef<HTMLButtonElement | null>(null);
+  const visualizerPipVolumeRef = useRef<HTMLInputElement | null>(null);
+  const visualizerPipMuteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const visualizerPipVolumeLabelRef = useRef<HTMLElement | null>(null);
   const togglePlayRef = useRef<() => void>(() => {});
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
@@ -2379,15 +2382,27 @@ function AppMain() {
     const canvas = visualizerPipCanvasRef.current;
     if (!pipWindow || pipWindow.closed || !canvas) return;
 
-    const BAR_COUNT = 36;
+    const BAR_COUNT = 24;
+    const FRAME_INTERVAL = 1000 / (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 18 : 30);
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
     const levels = new Float32Array(BAR_COUNT);
+    const peaks = new Float32Array(BAR_COUNT);
     let frequencyData = new Uint8Array(0);
     let activeAnalyser: AnalyserNode | null = null;
     let frameId = 0;
+    let lastFrameAt = 0;
 
     const draw = () => {
       if (pipWindow.closed || visualizerPipCanvasRef.current !== canvas) return;
+      const frameAt = performance.now();
+      if (frameAt - lastFrameAt < FRAME_INTERVAL) {
+        frameId = pipWindow.requestAnimationFrame(draw);
+        return;
+      }
+      lastFrameAt = frameAt;
+
       const ctx = canvas.getContext("2d");
+      const rect = canvas.getBoundingClientRect();
       const audio = audioRef.current;
       const audioPlaying = !!audio && !audio.paused && !audio.ended && !embedModeRef.current;
       const analyser = analyserRef.current;
@@ -2397,20 +2412,29 @@ function AppMain() {
       }
       if (analyser && audioPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
 
-      if (ctx) {
-        const w = canvas.width;
-        const h = canvas.height;
-        const center = h * 0.52;
+      if (ctx && rect.width > 0 && rect.height > 0) {
+        const dpr = Math.min(pipWindow.devicePixelRatio || 1, 1.5);
+        const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+        const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+          canvas.width = pixelWidth;
+          canvas.height = pixelHeight;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const w = rect.width;
+        const h = rect.height;
+        const center = h * 0.51;
+        const maxBarHeight = h * 0.46;
+        const glow = ctx.createRadialGradient(w * 0.5, center, 2, w * 0.5, center, w * 0.62);
+        glow.addColorStop(0, rgba(accent, 0.16));
+        glow.addColorStop(1, rgba(accent, 0));
         ctx.clearRect(0, 0, w, h);
-        const glow = ctx.createRadialGradient(w / 2, center, 2, w / 2, center, w * 0.55);
-        glow.addColorStop(0, rgba(accent, 0.22));
-        glow.addColorStop(1, "rgba(0,0,0,0)");
         ctx.fillStyle = glow;
         ctx.fillRect(0, 0, w, h);
 
         const vizAccent = settings.visualizerColor === "White" ? "#ffffff"
           : settings.visualizerColor === "Cover" && dynamicColor ? dynamicColor : accent;
-        const gradient = ctx.createLinearGradient(0, 0, 0, h);
+        const gradient = ctx.createLinearGradient(0, center - maxBarHeight, 0, center + maxBarHeight);
         if (settings.visualizerColor === "Spectrum") {
           gradient.addColorStop(0, "#ff729c");
           gradient.addColorStop(0.25, "#ffc86b");
@@ -2419,28 +2443,30 @@ function AppMain() {
           gradient.addColorStop(1, "#b99aff");
         } else {
           gradient.addColorStop(0, "#ffffff");
-          gradient.addColorStop(0.26, vizAccent);
-          gradient.addColorStop(1, rgba(vizAccent, 0.18));
+          gradient.addColorStop(0.2, vizAccent);
+          gradient.addColorStop(0.55, rgba(vizAccent, 0.78));
+          gradient.addColorStop(1, rgba(vizAccent, 0.16));
         }
 
+        const totalWidth = Math.min(w - 28, 1080);
+        const left = Math.max(14, (w - totalWidth) / 2);
+        const gap = Math.max(2, totalWidth / BAR_COUNT * 0.24);
+        const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
         const sampleRate = analyser?.context.sampleRate || 48000;
         const binHz = sampleRate / (analyser?.fftSize || 2048);
         const minHz = 35;
         const maxHz = Math.min(16000, sampleRate * 0.46);
-        const gap = 5;
-        const barWidth = (w - 48 - gap * (BAR_COUNT - 1)) / BAR_COUNT;
-        const startX = 24;
-        ctx.fillStyle = "rgba(255,255,255,.10)";
-        ctx.fillRect(startX, center, w - 48, 1);
 
         for (let i = 0; i < BAR_COUNT; i++) {
-          let target = 0.018;
+          let target = 0.025;
           if (analyser && audioPlaying && frequencyData.length) {
             const startHz = minHz * Math.pow(maxHz / minHz, i / BAR_COUNT);
             const endHz = minHz * Math.pow(maxHz / minHz, (i + 1) / BAR_COUNT);
             const start = Math.max(1, Math.min(frequencyData.length - 1, Math.floor(startHz / binHz)));
             const end = Math.max(start + 1, Math.min(frequencyData.length, Math.ceil(endHz / binHz)));
-            let squareSum = 0, peak = 0, samples = 0;
+            let squareSum = 0;
+            let peak = 0;
+            let samples = 0;
             for (let bin = start; bin < end; bin++) {
               const value = frequencyData[bin];
               squareSum += value * value;
@@ -2448,21 +2474,106 @@ function AppMain() {
               samples++;
             }
             const rms = samples ? Math.sqrt(squareSum / samples) : 0;
-            target = Math.pow(Math.max(0, Math.min(1, (peak * 0.28 + rms * 0.72) / 255)), 0.78);
+            const raw = Math.max(0, Math.min(1, (peak * 0.28 + rms * 0.72) / 255));
+            target = Math.pow(raw, 0.78);
+          } else {
+            target = 0.018;
           }
-          levels[i] += (target - levels[i]) * (target > levels[i] ? 0.58 : 0.18);
-          const barHeight = Math.max(3, levels[i] * h * 0.76);
-          const x = startX + i * (barWidth + gap);
-          const radius = Math.min(5, barWidth / 2);
-          ctx.fillStyle = gradient;
-          ctx.globalAlpha = 0.96;
+          const attack = target > levels[i] ? 0.62 : 0.20;
+          levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
+          peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.028));
+        }
+
+        const style = settings.visualizerStyle;
+        ctx.globalAlpha = 0.92;
+        ctx.strokeStyle = gradient;
+        ctx.fillStyle = gradient;
+        if (style === "Wave") {
           ctx.beginPath();
-          ctx.roundRect(x, center - barHeight, barWidth, barHeight, radius);
-          ctx.fill();
-          ctx.globalAlpha = 0.38;
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const x = left + (i / (BAR_COUNT - 1)) * totalWidth;
+            const y = center - Math.max(3, levels[i] * maxBarHeight);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.lineWidth = 3;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.shadowColor = vizAccent;
+          ctx.shadowBlur = 12;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.globalAlpha = 0.24;
           ctx.beginPath();
-          ctx.roundRect(x, center + 7, barWidth, Math.max(2, barHeight * 0.55), radius);
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const x = left + (i / (BAR_COUNT - 1)) * totalWidth;
+            const y = center + Math.max(3, levels[i] * maxBarHeight * 0.72);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else if (style === "Ring") {
+          const cx = w / 2, cy = h / 2, baseRadius = Math.min(w, h) * 0.22;
+          ctx.save();
+          ctx.translate(cx, cy);
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const angle = (i / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
+            const bar = Math.max(3, levels[i] * maxBarHeight * 0.55);
+            ctx.save();
+            ctx.rotate(angle);
+            ctx.beginPath();
+            ctx.roundRect(-Math.max(1.5, barWidth * 0.32), -baseRadius - bar, Math.max(3, barWidth * 0.64), bar, 3);
+            ctx.fill();
+            ctx.restore();
+          }
+          ctx.beginPath();
+          ctx.arc(0, 0, baseRadius - 5, 0, Math.PI * 2);
+          ctx.globalAlpha = 0.16;
           ctx.fill();
+          ctx.restore();
+        } else if (style === "Pulse") {
+          const average = levels.reduce((sum, value) => sum + value, 0) / BAR_COUNT;
+          const radius = Math.min(w, h) * (0.14 + average * 0.25);
+          ctx.save();
+          ctx.shadowColor = vizAccent;
+          ctx.shadowBlur = isPlaying ? 28 : 8;
+          ctx.beginPath();
+          ctx.arc(w / 2, h / 2, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.globalAlpha = 0.58;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(w / 2, h / 2, radius + 10 + average * 14, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          ctx.fillStyle = rgba(vizAccent, 0.25);
+          ctx.fillRect(left, center, totalWidth, 1);
+          if (style === "Glow") {
+            ctx.shadowColor = vizAccent;
+            ctx.shadowBlur = 14;
+          }
+          for (let i = 0; i < BAR_COUNT; i++) {
+            const height = Math.max(4, levels[i] * maxBarHeight);
+            const x = left + i * (barWidth + gap);
+            const radius = Math.min(barWidth / 2, 5);
+            ctx.globalAlpha = 0.92;
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.roundRect(x, center - height, barWidth, height, radius);
+            ctx.fill();
+            ctx.globalAlpha = 0.52;
+            ctx.beginPath();
+            ctx.roundRect(x, center + 7, barWidth, Math.max(3, height * 0.66), radius);
+            ctx.fill();
+            if (style === "Bars") {
+              const peakY = center - Math.max(5, peaks[i] * maxBarHeight) - 4;
+              ctx.globalAlpha = 0.72;
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(x, peakY, barWidth, 2);
+            }
+          }
+          ctx.shadowBlur = 0;
         }
         ctx.globalAlpha = 1;
       }
@@ -2470,11 +2581,11 @@ function AppMain() {
       if (visualizerPipStatusRef.current) {
         visualizerPipStatusRef.current.textContent = analyser && audioPlaying
           ? "LIVE AUDIO · REAL-TIME SPECTRUM"
-          : audioPlaying ? "AUDIO PLAYING · SPECTRUM LIMITED"
+          : audioPlaying ? "AUDIO PLAYING · SOURCE LIMITED"
           : "PAUSED · READY";
       }
-      // Use the PiP window's animation clock, not the hidden tab's throttled
-      // requestAnimationFrame clock.
+      // Animate in the PiP window itself so background-tab timer throttling
+      // does not freeze the floating visualiser.
       frameId = pipWindow.requestAnimationFrame(draw);
     };
 
@@ -2482,7 +2593,7 @@ function AppMain() {
     return () => {
       if (!pipWindow.closed) pipWindow.cancelAnimationFrame(frameId);
     };
-  }, [visualizerPipOpen, settings.visualizer, settings.visualizerColor, accent, dynamicColor, current?.id]);
+  }, [visualizerPipOpen, settings.visualizer, settings.visualizerStyle, settings.visualizerColor, isPlaying, accent, dynamicColor, current?.id]);
 
   /* ---------- queue helpers ---------- */
   const moveInQueue = (from: number, to: number) => {
@@ -3102,7 +3213,7 @@ npm start`}</pre>
     }).documentPictureInPicture;
 
     if (!pipApi) {
-      showToast("Floating visualizer needs desktop Chrome, Edge or Firefox with Document PiP support.");
+      showToast("Floating visualizer needs a browser with Document Picture-in-Picture support.");
       return;
     }
     if (!settings.visualizer) {
@@ -3111,9 +3222,8 @@ npm start`}</pre>
     }
 
     try {
-      // requestWindow must be called directly from this click to satisfy the
-      // browser's transient-user-activation requirement.
-      const pipWindow = await pipApi.requestWindow({ width: 440, height: 330 });
+      // requestWindow must run directly inside this click for browser activation.
+      const pipWindow = await pipApi.requestWindow({ width: 440, height: 390 });
       const doc = pipWindow.document;
       doc.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
 
@@ -3131,13 +3241,23 @@ npm start`}</pre>
             radial-gradient(ellipse at 50% -15%, ${rgba(accent, 0.30)}, transparent 65%),
             linear-gradient(145deg, #14141f, #06060b 78%);
           font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif;
-          padding: 14px 16px 12px;
+          padding: 12px 14px 10px;
         }
-        #sm-visualizer-pip { height: 100%; display: flex; flex-direction: column; gap: 5px; position: relative; overflow: hidden; }
-        .sm-pip-brand { position: relative; z-index: 2; color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
-        .sm-pip-title { position: relative; z-index: 2; color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .sm-pip-artist { position: relative; z-index: 2; color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .sm-pip-stage { position: relative; flex: 1; min-height: 170px; margin: 2px -5px 0; overflow: hidden; border-radius: 14px; background: rgba(0,0,0,.18); }
+        #sm-visualizer-pip {
+          height: 100%; min-height: 0; display: flex; flex-direction: column;
+          gap: 5px; position: relative; overflow: hidden;
+        }
+        .sm-pip-header { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+        .sm-pip-brand { color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sm-pip-compact-toggle {
+          appearance: none; flex: none; width: 28px; height: 25px; display: inline-grid; place-items: center;
+          border: 1px solid rgba(255,255,255,.16); border-radius: 8px; color: #f7f6fc;
+          background: rgba(255,255,255,.08); font: 800 14px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer;
+        }
+        .sm-pip-compact-toggle:hover { background: rgba(255,255,255,.17); }
+        .sm-pip-title { position: relative; z-index: 2; color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+        .sm-pip-artist { position: relative; z-index: 2; color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+        .sm-pip-stage { position: relative; flex: 1 1 auto; min-height: 100px; margin: 2px -4px 0; overflow: hidden; border-radius: 14px; background: rgba(0,0,0,.18); }
         #sm-pip-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
         .sm-pip-stage-shade { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(90deg, rgba(4,5,12,.42), rgba(4,5,12,.13) 50%, rgba(4,5,12,.42)), linear-gradient(0deg, rgba(4,5,12,.32), transparent 38%, rgba(4,5,12,.25)); }
         .sm-pip-lyrics { position: absolute; inset: 10px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; pointer-events: none; }
@@ -3145,30 +3265,87 @@ npm start`}</pre>
         .sm-pip-lyric-current { color: #fff; font-size: 18px; line-height: 1.32; font-weight: 850; letter-spacing: -.015em; -webkit-line-clamp: 2; text-shadow: 0 2px 18px rgba(0,0,0,.95), 0 0 26px rgba(0,0,0,.55); }
         .sm-pip-lyric-next:empty, .sm-pip-lyric-previous:empty { display: none; }
         .sm-pip-lyrics-status { position: absolute; left: 0; right: 0; bottom: -1px; color: rgba(255,255,255,.65); font-size: 8px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
-        .sm-pip-controls { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 1px 0 3px; }
+        .sm-pip-controls { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 1px 0 2px; }
         .sm-pip-control { appearance: none; border: 1px solid rgba(255,255,255,.15); border-radius: 999px; min-width: 84px; height: 34px; padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: #f7f6fc; background: rgba(255,255,255,.08); font: 750 11px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; transition: background .15s ease, transform .15s ease; }
         .sm-pip-control:hover { background: rgba(255,255,255,.16); transform: translateY(-1px); }
-        .sm-pip-control:focus-visible { outline: 2px solid ${accent}; outline-offset: 2px; }
+        .sm-pip-control:focus-visible, .sm-pip-compact-toggle:focus-visible, .sm-pip-mute:focus-visible { outline: 2px solid ${accent}; outline-offset: 2px; }
         .sm-pip-control:disabled { opacity: .4; cursor: not-allowed; transform: none; }
         .sm-pip-control-primary { color: #090912; background: ${accent}; border-color: transparent; }
         .sm-pip-control-primary:hover { background: ${accent}; filter: brightness(1.08); }
         .sm-pip-control-icon { font-size: 14px; line-height: 1; }
+        .sm-pip-sound { position: relative; z-index: 3; flex: none; display: flex; align-items: center; gap: 9px; min-width: 0; padding: 2px 3px 1px; }
+        .sm-pip-mute { appearance: none; flex: none; width: 34px; height: 30px; border: 1px solid rgba(255,255,255,.14); border-radius: 9px; color: #f7f6fc; background: rgba(255,255,255,.08); font: 700 15px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; }
+        .sm-pip-volume { appearance: none; flex: 1 1 auto; min-width: 55px; width: 100%; height: 5px; border-radius: 999px; outline: none; cursor: pointer; accent-color: ${accent}; }
+        .sm-pip-volume-label { flex: none; width: 34px; text-align: right; color: rgba(255,255,255,.64); font-size: 10px; font-variant-numeric: tabular-nums; }
         .sm-pip-foot { position: relative; z-index: 2; flex: none; color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
         .sm-pip-status { color: #78e6b3; letter-spacing: .08em; }
+        #sm-visualizer-pip.sm-pip-compact { gap: 4px; }
+        .sm-pip-compact .sm-pip-artist, .sm-pip-compact .sm-pip-foot { display: none; }
+        .sm-pip-compact .sm-pip-brand { font-size: 8px; }
+        .sm-pip-compact .sm-pip-title { font-size: 12px; }
+        .sm-pip-compact .sm-pip-stage { min-height: 54px; max-height: 110px; margin: 0 -3px; }
+        .sm-pip-compact .sm-pip-lyrics { inset: 5px 10px; gap: 2px; }
+        .sm-pip-compact .sm-pip-lyric-line:not(.sm-pip-lyric-current) { display: none; }
+        .sm-pip-compact .sm-pip-lyric-current { font-size: 12px; -webkit-line-clamp: 1; }
+        .sm-pip-compact .sm-pip-controls { gap: 7px; padding: 0; }
+        .sm-pip-compact .sm-pip-control { width: 38px; min-width: 38px; height: 30px; padding: 0; }
+        .sm-pip-compact .sm-pip-control-label { display: none; }
+        .sm-pip-compact .sm-pip-sound { gap: 7px; padding: 0 2px; }
+        .sm-pip-compact .sm-pip-mute { width: 31px; height: 28px; }
+        .sm-pip-compact .sm-pip-volume-label { display: none; }
+        @media (max-height: 250px) {
+          body { padding: 5px 8px; }
+          #sm-visualizer-pip { gap: 3px; }
+          .sm-pip-brand, .sm-pip-artist, .sm-pip-foot { display: none; }
+          .sm-pip-title { font-size: 12px; }
+          .sm-pip-stage { min-height: 42px; margin: 0 -3px; }
+          .sm-pip-lyrics { inset: 3px 8px; }
+          .sm-pip-lyric-current { font-size: 12px; -webkit-line-clamp: 1; }
+          .sm-pip-controls { gap: 6px; padding: 0; }
+          .sm-pip-control { width: 38px; min-width: 38px; height: 28px; padding: 0; }
+          .sm-pip-control-label { display: none; }
+          .sm-pip-sound { gap: 6px; padding: 0 2px; }
+          .sm-pip-mute { width: 30px; height: 27px; }
+          .sm-pip-volume-label { display: none; }
+        }
+        @media (max-width: 330px) {
+          body { padding-left: 7px; padding-right: 7px; }
+          .sm-pip-controls { gap: 6px; }
+          .sm-pip-control { min-width: 76px; padding: 0 9px; }
+          .sm-pip-volume { min-width: 35px; }
+        }
       `;
       doc.head.appendChild(style);
 
       const shell = doc.createElement("main");
       shell.id = "sm-visualizer-pip";
+
+      const header = doc.createElement("div");
+      header.className = "sm-pip-header";
       const brand = doc.createElement("div");
       brand.className = "sm-pip-brand";
-      brand.textContent = "SUBHUMUSIC · FLOATING VISUALIZER";
+      brand.textContent = "SUBHUMUSIC · FLOATING PLAYER";
+      const compactButton = doc.createElement("button");
+      compactButton.type = "button";
+      compactButton.className = "sm-pip-compact-toggle";
+      compactButton.textContent = "−";
+      compactButton.title = "Switch to compact PiP layout";
+      compactButton.setAttribute("aria-label", compactButton.title);
+      compactButton.addEventListener("click", () => {
+        const compact = shell.classList.toggle("sm-pip-compact");
+        compactButton.textContent = compact ? "↗" : "−";
+        compactButton.title = compact ? "Expand PiP layout" : "Switch to compact PiP layout";
+        compactButton.setAttribute("aria-label", compactButton.title);
+      });
+      header.append(brand, compactButton);
+
       const title = doc.createElement("div");
       title.className = "sm-pip-title";
       title.textContent = current?.title || "Nothing playing";
       const artist = doc.createElement("div");
       artist.className = "sm-pip-artist";
       artist.textContent = current?.artist || "Choose a song to start listening";
+
       const stage = doc.createElement("div");
       stage.className = "sm-pip-stage";
       const canvas = doc.createElement("canvas");
@@ -3223,6 +3400,51 @@ npm start`}</pre>
       nextButton.addEventListener("click", () => handleNextRef.current());
       controls.append(playButton, nextButton);
 
+      const sound = doc.createElement("div");
+      sound.className = "sm-pip-sound";
+      const muteButton = doc.createElement("button");
+      muteButton.type = "button";
+      muteButton.className = "sm-pip-mute";
+      muteButton.textContent = muted || volume <= 0 ? "🔇" : "🔊";
+      muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
+      muteButton.setAttribute("aria-label", muteButton.title);
+      muteButton.addEventListener("click", () => {
+        const nextMuted = !mutedRef.current;
+        mutedRef.current = nextMuted;
+        setMuted(nextMuted);
+        const audio = audioRef.current;
+        if (audio) audio.muted = nextMuted;
+        if (embedModeRef.current) embedSend(nextMuted ? "mute" : "unMute");
+      });
+
+      const volumeSlider = doc.createElement("input");
+      volumeSlider.type = "range";
+      volumeSlider.className = "sm-pip-volume";
+      volumeSlider.min = "0";
+      volumeSlider.max = "1";
+      volumeSlider.step = "0.01";
+      volumeSlider.value = String(muted ? 0 : volume);
+      volumeSlider.title = "Playback volume";
+      volumeSlider.setAttribute("aria-label", "Playback volume");
+      volumeSlider.addEventListener("input", () => {
+        const nextVolume = Number(volumeSlider.value);
+        volumeRef.current = nextVolume;
+        mutedRef.current = false;
+        setVolume(nextVolume);
+        setMuted(false);
+        const audio = audioRef.current;
+        if (audio) { audio.volume = nextVolume; audio.muted = false; }
+        if (embedModeRef.current) {
+          embedSend("unMute");
+          embedSend("setVolume", [Math.round(nextVolume * 100)]);
+        }
+      });
+
+      const volumeLabel = doc.createElement("span");
+      volumeLabel.className = "sm-pip-volume-label";
+      volumeLabel.textContent = `${Math.round((muted ? 0 : volume) * 100)}%`;
+      sound.append(muteButton, volumeSlider, volumeLabel);
+
       const foot = doc.createElement("div");
       foot.className = "sm-pip-foot";
       const status = doc.createElement("span");
@@ -3231,7 +3453,7 @@ npm start`}</pre>
       const scale = doc.createElement("span");
       scale.textContent = "LOW  ·  MID  ·  HIGH";
       foot.append(status, scale);
-      shell.append(brand, title, artist, stage, controls, foot);
+      shell.append(header, title, artist, stage, controls, sound, foot);
       doc.body.replaceChildren(shell);
 
       visualizerPipWindowRef.current = pipWindow;
@@ -3244,6 +3466,9 @@ npm start`}</pre>
       visualizerPipCurrentLyricRef.current = currentLyric;
       visualizerPipNextLyricRef.current = nextLyric;
       visualizerPipPlayButtonRef.current = playButton;
+      visualizerPipVolumeRef.current = volumeSlider;
+      visualizerPipMuteButtonRef.current = muteButton;
+      visualizerPipVolumeLabelRef.current = volumeLabel;
       pipWindow.addEventListener("pagehide", () => {
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
@@ -3256,15 +3481,31 @@ npm start`}</pre>
           visualizerPipCurrentLyricRef.current = null;
           visualizerPipNextLyricRef.current = null;
           visualizerPipPlayButtonRef.current = null;
+          visualizerPipVolumeRef.current = null;
+          visualizerPipMuteButtonRef.current = null;
+          visualizerPipVolumeLabelRef.current = null;
           setVisualizerPipOpen(false);
         }
       }, { once: true });
       setVisualizerPipOpen(true);
-      showToast("Floating visualizer opened — switch tabs or minimize this window.");
+      showToast("Floating player opened. Use Compact layout to keep it small while you work.");
     } catch {
       showToast("Picture-in-picture couldn't be opened. Check your browser permissions.");
     }
   }
+
+  useEffect(() => {
+    const slider = visualizerPipVolumeRef.current;
+    const muteButton = visualizerPipMuteButtonRef.current;
+    const label = visualizerPipVolumeLabelRef.current;
+    if (!slider || !muteButton || !label) return;
+    const effectiveVolume = muted ? 0 : volume;
+    slider.value = String(effectiveVolume);
+    label.textContent = `${Math.round(effectiveVolume * 100)}%`;
+    muteButton.textContent = muted || volume <= 0 ? "🔇" : "🔊";
+    muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
+    muteButton.setAttribute("aria-label", muteButton.title);
+  }, [visualizerPipOpen, volume, muted]);
 
   useEffect(() => {
     const button = visualizerPipPlayButtonRef.current;
