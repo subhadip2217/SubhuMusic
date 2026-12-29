@@ -43,6 +43,7 @@ function Ic({ n, s = 22 }: { n: string; s?: number }) {
     queue: <><line x1="8.5" y1="6.5" x2="20.5" y2="6.5" /><line x1="8.5" y1="12" x2="20.5" y2="12" /><line x1="8.5" y1="17.5" x2="14" y2="17.5" /><circle cx="4.6" cy="6.5" r="1" fill="currentColor" stroke="none" /><circle cx="4.6" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="4.6" cy="17.5" r="1" fill="currentColor" stroke="none" /></>,
     mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0" /><line x1="12" y1="17.5" x2="12" y2="21" /></>,
     lyrics: <><path d="M6 3.5h8l4 4v13H6z" /><path d="M14 3.5v4h4" /><path d="M9 11h6M9 14h6M9 17h3.5" strokeLinecap="round" /></>,
+    pip: <><rect x="3" y="4.5" width="18" height="15" rx="2" /><rect x="12" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none" /></>,
     video: <><rect x="3.5" y="5.5" width="17" height="13" rx="2.2" /><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none" /></>,
     audio: <><path d="M4 9.5v5h3.5L12 18.6V5.4L7.5 9.5H4z" fill="currentColor" stroke="none" /><path d="M15 9.2a4.2 4.2 0 0 1 0 5.6M17.6 6.8a7.8 7.8 0 0 1 0 10.4" /></>,
     timer: <><circle cx="12" cy="13.2" r="7.2" /><path d="M12 9.6v3.8l2.6 1.6" /><path d="M9.5 2.8h5" /><path d="M12 5.8v.4" /></>,
@@ -309,6 +310,7 @@ function AppMain() {
   const videoFrameRef = useRef<HTMLDivElement | null>(null);
   const videoFrameTrackRef = useRef<string | null>(null);
   const [videoFrameRect, setVideoFrameRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [visualizerPipOpen, setVisualizerPipOpen] = useState(false);
 
   const [playerOpen, setPlayerOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -464,6 +466,11 @@ function AppMain() {
   const directNoCorsTriedRef = useRef(false);
   const directAudioUrlRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const visualizerPipWindowRef = useRef<Window | null>(null);
+  const visualizerPipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const visualizerPipTitleRef = useRef<HTMLElement | null>(null);
+  const visualizerPipArtistRef = useRef<HTMLElement | null>(null);
+  const visualizerPipStatusRef = useRef<HTMLElement | null>(null);
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
   const lastProgressUiAtRef = useRef(0);
@@ -598,7 +605,7 @@ function AppMain() {
     if (!audio) return;
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
-    if (mobile && (!settings.visualizer || !playerOpen)) {
+    if (mobile && (!settings.visualizer || (!playerOpen && !visualizerPipOpen))) {
       if (analyserRef.current) detachAnalyser();
       return;
     }
@@ -680,7 +687,7 @@ function AppMain() {
     } catch {
       setVisualizerLive(false);
     }
-  }, [detachAnalyser, playerOpen, settings.visualizer]);
+  }, [detachAnalyser, playerOpen, settings.visualizer, visualizerPipOpen]);
 
   // Prime AudioContext inside the user's original play gesture. Mobile audio
   // remains native; the analyser connects only to the captured media stream.
@@ -1038,7 +1045,7 @@ function AppMain() {
       }
       const audio = audioRef.current;
       const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-      if (mobile && !document.hidden && playerOpen && settings.visualizer && audio && !audio.paused && !audio.ended) {
+      if (mobile && !document.hidden && (playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
         ensureAnalyser();
       }
       if (!document.hidden && audio && !audio.paused && !audio.ended) {
@@ -1055,18 +1062,18 @@ function AppMain() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pageshow", handlePageShow);
     };
-  }, [ensureAnalyser, playerOpen, settings.visualizer]);
+  }, [ensureAnalyser, playerOpen, settings.visualizer, visualizerPipOpen]);
 
   useEffect(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     if (!mobile) return;
     const audio = audioRef.current;
-    if (playerOpen && settings.visualizer && audio && !audio.paused && !audio.ended) {
+    if ((playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
       ensureAnalyser();
-    } else if (!playerOpen || !settings.visualizer) {
+    } else if ((!playerOpen && !visualizerPipOpen) || !settings.visualizer) {
       if (analyserRef.current) detachAnalyser();
     }
-  }, [playerOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
+  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
 
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
@@ -2150,7 +2157,7 @@ function AppMain() {
 
   /* ---------- visualizer ---------- */
   useEffect(() => {
-    if (!playerOpen || !settings.visualizer) return;
+    if ((!playerOpen && !visualizerPipOpen) || !settings.visualizer) return;
     const BAR_COUNT = 24;
     const FRAME_INTERVAL = 1000 / (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 18 : 30);
     let lastFrameAt = 0;
@@ -2164,7 +2171,7 @@ function AppMain() {
     const draw = () => {
       const audioElement = audioRef.current;
       const audioPlaying = !!audioElement && !audioElement.paused && !audioElement.ended && !embedModeRef.current;
-      const shouldAnimate = isPlaying || audioPlaying;
+      const shouldAnimate = isPlaying || audioPlaying || visualizerPipOpen;
       const frameAt = performance.now();
       if (frameAt - lastFrameAt < FRAME_INTERVAL) {
         if (shouldAnimate) raf = requestAnimationFrame(draw);
@@ -2356,7 +2363,118 @@ function AppMain() {
     };
     draw();
     return () => cancelAnimationFrame(raf);
-  }, [playerOpen, settings.visualizer, isPlaying, accent, settings.visualizerStyle, settings.visualizerColor, dynamicColor]);
+  }, [playerOpen, visualizerPipOpen, settings.visualizer, isPlaying, accent, settings.visualizerStyle, settings.visualizerColor, dynamicColor]);
+
+  useEffect(() => {
+    if (!visualizerPipOpen || !settings.visualizer) return;
+    const pipWindow = visualizerPipWindowRef.current;
+    const canvas = visualizerPipCanvasRef.current;
+    if (!pipWindow || pipWindow.closed || !canvas) return;
+
+    const BAR_COUNT = 36;
+    const levels = new Float32Array(BAR_COUNT);
+    let frequencyData = new Uint8Array(0);
+    let activeAnalyser: AnalyserNode | null = null;
+    let frameId = 0;
+
+    const draw = () => {
+      if (pipWindow.closed || visualizerPipCanvasRef.current !== canvas) return;
+      const ctx = canvas.getContext("2d");
+      const audio = audioRef.current;
+      const audioPlaying = !!audio && !audio.paused && !audio.ended && !embedModeRef.current;
+      const analyser = analyserRef.current;
+      if (analyser && analyser !== activeAnalyser) {
+        activeAnalyser = analyser;
+        frequencyData = new Uint8Array(analyser.frequencyBinCount);
+      }
+      if (analyser && audioPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
+
+      if (ctx) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const center = h * 0.52;
+        ctx.clearRect(0, 0, w, h);
+        const glow = ctx.createRadialGradient(w / 2, center, 2, w / 2, center, w * 0.55);
+        glow.addColorStop(0, rgba(accent, 0.22));
+        glow.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(0, 0, w, h);
+
+        const vizAccent = settings.visualizerColor === "White" ? "#ffffff"
+          : settings.visualizerColor === "Cover" && dynamicColor ? dynamicColor : accent;
+        const gradient = ctx.createLinearGradient(0, 0, 0, h);
+        if (settings.visualizerColor === "Spectrum") {
+          gradient.addColorStop(0, "#ff729c");
+          gradient.addColorStop(0.25, "#ffc86b");
+          gradient.addColorStop(0.5, "#69d7ac");
+          gradient.addColorStop(0.75, "#63c9ff");
+          gradient.addColorStop(1, "#b99aff");
+        } else {
+          gradient.addColorStop(0, "#ffffff");
+          gradient.addColorStop(0.26, vizAccent);
+          gradient.addColorStop(1, rgba(vizAccent, 0.18));
+        }
+
+        const sampleRate = analyser?.context.sampleRate || 48000;
+        const binHz = sampleRate / (analyser?.fftSize || 2048);
+        const minHz = 35;
+        const maxHz = Math.min(16000, sampleRate * 0.46);
+        const gap = 5;
+        const barWidth = (w - 48 - gap * (BAR_COUNT - 1)) / BAR_COUNT;
+        const startX = 24;
+        ctx.fillStyle = "rgba(255,255,255,.10)";
+        ctx.fillRect(startX, center, w - 48, 1);
+
+        for (let i = 0; i < BAR_COUNT; i++) {
+          let target = 0.018;
+          if (analyser && audioPlaying && frequencyData.length) {
+            const startHz = minHz * Math.pow(maxHz / minHz, i / BAR_COUNT);
+            const endHz = minHz * Math.pow(maxHz / minHz, (i + 1) / BAR_COUNT);
+            const start = Math.max(1, Math.min(frequencyData.length - 1, Math.floor(startHz / binHz)));
+            const end = Math.max(start + 1, Math.min(frequencyData.length, Math.ceil(endHz / binHz)));
+            let squareSum = 0, peak = 0, samples = 0;
+            for (let bin = start; bin < end; bin++) {
+              const value = frequencyData[bin];
+              squareSum += value * value;
+              if (value > peak) peak = value;
+              samples++;
+            }
+            const rms = samples ? Math.sqrt(squareSum / samples) : 0;
+            target = Math.pow(Math.max(0, Math.min(1, (peak * 0.28 + rms * 0.72) / 255)), 0.78);
+          }
+          levels[i] += (target - levels[i]) * (target > levels[i] ? 0.58 : 0.18);
+          const barHeight = Math.max(3, levels[i] * h * 0.76);
+          const x = startX + i * (barWidth + gap);
+          const radius = Math.min(5, barWidth / 2);
+          ctx.fillStyle = gradient;
+          ctx.globalAlpha = 0.96;
+          ctx.beginPath();
+          ctx.roundRect(x, center - barHeight, barWidth, barHeight, radius);
+          ctx.fill();
+          ctx.globalAlpha = 0.38;
+          ctx.beginPath();
+          ctx.roundRect(x, center + 7, barWidth, Math.max(2, barHeight * 0.55), radius);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      if (visualizerPipStatusRef.current) {
+        visualizerPipStatusRef.current.textContent = analyser && audioPlaying
+          ? "LIVE AUDIO · REAL-TIME SPECTRUM"
+          : audioPlaying ? "AUDIO PLAYING · SPECTRUM LIMITED"
+          : "PAUSED · READY";
+      }
+      // Use the PiP window's animation clock, not the hidden tab's throttled
+      // requestAnimationFrame clock.
+      frameId = pipWindow.requestAnimationFrame(draw);
+    };
+
+    frameId = pipWindow.requestAnimationFrame(draw);
+    return () => {
+      if (!pipWindow.closed) pipWindow.cancelAnimationFrame(frameId);
+    };
+  }, [visualizerPipOpen, settings.visualizer, settings.visualizerColor, accent, dynamicColor, current?.id]);
 
   /* ---------- queue helpers ---------- */
   const moveInQueue = (from: number, to: number) => {
@@ -2962,6 +3080,117 @@ npm start`}</pre>
   );
 
   /* ---------- full player ---------- */
+  async function toggleVisualizerPiP() {
+    const openWindow = visualizerPipWindowRef.current;
+    if (openWindow && !openWindow.closed) {
+      openWindow.close();
+      return;
+    }
+
+    const pipApi = (window as Window & {
+      documentPictureInPicture?: {
+        requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
+      };
+    }).documentPictureInPicture;
+
+    if (!pipApi) {
+      showToast("Floating visualizer needs desktop Chrome, Edge or Firefox with Document PiP support.");
+      return;
+    }
+    if (!settings.visualizer) {
+      showToast("Turn on Audio visualizer in Settings first.");
+      return;
+    }
+
+    try {
+      // requestWindow must be called directly from this click to satisfy the
+      // browser's transient-user-activation requirement.
+      const pipWindow = await pipApi.requestWindow({ width: 380, height: 250 });
+      const doc = pipWindow.document;
+      doc.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
+
+      const viewport = doc.createElement("meta");
+      viewport.name = "viewport";
+      viewport.content = "width=device-width, initial-scale=1";
+      doc.head.appendChild(viewport);
+
+      const style = doc.createElement("style");
+      style.textContent = `
+        * { box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+        body {
+          color: #f4f3fb; background:
+            radial-gradient(ellipse at 50% -15%, ${rgba(accent, 0.30)}, transparent 65%),
+            linear-gradient(145deg, #14141f, #06060b 78%);
+          font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif;
+          padding: 14px 16px 12px;
+        }
+        #sm-visualizer-pip { height: 100%; display: flex; flex-direction: column; gap: 7px; }
+        .sm-pip-brand { color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+        .sm-pip-title { color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sm-pip-artist { color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #sm-pip-canvas { display: block; width: 100%; height: 138px; flex: 1; min-height: 105px; border-radius: 12px; background: rgba(0,0,0,.22); }
+        .sm-pip-foot { color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
+        .sm-pip-status { color: #78e6b3; letter-spacing: .08em; }
+      `;
+      doc.head.appendChild(style);
+
+      const shell = doc.createElement("main");
+      shell.id = "sm-visualizer-pip";
+      const brand = doc.createElement("div");
+      brand.className = "sm-pip-brand";
+      brand.textContent = "SUBHUMUSIC · FLOATING VISUALIZER";
+      const title = doc.createElement("div");
+      title.className = "sm-pip-title";
+      title.textContent = current?.title || "Nothing playing";
+      const artist = doc.createElement("div");
+      artist.className = "sm-pip-artist";
+      artist.textContent = current?.artist || "Choose a song to start listening";
+      const canvas = doc.createElement("canvas");
+      canvas.id = "sm-pip-canvas";
+      canvas.width = 720;
+      canvas.height = 260;
+      const foot = doc.createElement("div");
+      foot.className = "sm-pip-foot";
+      const status = doc.createElement("span");
+      status.className = "sm-pip-status";
+      status.textContent = isPlaying ? "LIVE AUDIO" : "READY";
+      const scale = doc.createElement("span");
+      scale.textContent = "LOW  ·  MID  ·  HIGH";
+      foot.append(status, scale);
+      shell.append(brand, title, artist, canvas, foot);
+      doc.body.replaceChildren(shell);
+
+      visualizerPipWindowRef.current = pipWindow;
+      visualizerPipCanvasRef.current = canvas;
+      visualizerPipTitleRef.current = title;
+      visualizerPipArtistRef.current = artist;
+      visualizerPipStatusRef.current = status;
+      pipWindow.addEventListener("pagehide", () => {
+        if (visualizerPipWindowRef.current === pipWindow) {
+          visualizerPipWindowRef.current = null;
+          visualizerPipCanvasRef.current = null;
+          visualizerPipTitleRef.current = null;
+          visualizerPipArtistRef.current = null;
+          visualizerPipStatusRef.current = null;
+          setVisualizerPipOpen(false);
+        }
+      }, { once: true });
+      setVisualizerPipOpen(true);
+      showToast("Floating visualizer opened — switch tabs or minimize this window.");
+    } catch {
+      showToast("Picture-in-picture couldn't be opened. Check your browser permissions.");
+    }
+  }
+
+  useEffect(() => {
+    if (visualizerPipTitleRef.current) visualizerPipTitleRef.current.textContent = current?.title || "Nothing playing";
+    if (visualizerPipArtistRef.current) visualizerPipArtistRef.current.textContent = current?.artist || "";
+    const pipWindow = visualizerPipWindowRef.current;
+    if (pipWindow && !pipWindow.closed) pipWindow.document.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
+  }, [current?.id, current?.title, current?.artist]);
+
+  /* ---------- full player ---------- */
   const seekPct = duration && duration > 0 ? (curTime / duration) * 100 : 0;
   const renderFullPlayer = () => {
     if (!current) return null;
@@ -3051,9 +3280,15 @@ npm start`}</pre>
                   <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
                     <div className="visualizer-head">
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
-                      <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
-                        {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
-                      </span>
+                      <div className="visualizer-head-actions">
+                        <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
+                          {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
+                        </span>
+                        <button className={`icon-btn visualizer-pip-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} aria-label={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} onClick={() => void toggleVisualizerPiP()}>
+                          <Ic n={visualizerPipOpen ? "close" : "pip"} s={16} />
+                          <span>{visualizerPipOpen ? "Close PiP" : "Picture in picture"}</span>
+                        </button>
+                      </div>
                     </div>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
                     <div className="visualizer-foot"><span>LOW</span><span>MID</span><span>HIGH</span></div>
