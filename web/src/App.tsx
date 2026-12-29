@@ -482,6 +482,9 @@ function AppMain() {
   const visualizerPipVolumeRef = useRef<HTMLInputElement | null>(null);
   const visualizerPipMuteButtonRef = useRef<HTMLButtonElement | null>(null);
   const visualizerPipVolumeLabelRef = useRef<HTMLElement | null>(null);
+  const visualizerPipSeekRef = useRef<HTMLInputElement | null>(null);
+  const visualizerPipElapsedRef = useRef<HTMLElement | null>(null);
+  const visualizerPipDurationRef = useRef<HTMLElement | null>(null);
   const togglePlayRef = useRef<() => void>(() => {});
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
@@ -3274,6 +3277,16 @@ npm start`}</pre>
         .sm-pip-lyric-current { color: #fff; font-size: 18px; line-height: 1.32; font-weight: 850; letter-spacing: -.015em; -webkit-line-clamp: 2; text-shadow: 0 2px 18px rgba(0,0,0,.95), 0 0 26px rgba(0,0,0,.55); }
         .sm-pip-lyric-next:empty, .sm-pip-lyric-previous:empty { display: none; }
         .sm-pip-lyrics-status { position: absolute; left: 0; right: 0; bottom: -1px; color: rgba(255,255,255,.65); font-size: 8px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+        .sm-pip-seek-row { position: relative; z-index: 3; flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; padding: 2px 1px 3px; }
+        .sm-pip-time { flex: none; width: 36px; color: rgba(255,255,255,.76); font-size: 10px; line-height: 1; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
+        .sm-pip-time-end { color: rgba(255,255,255,.56); }
+        .sm-pip-seek { appearance: none; -webkit-appearance: none; flex: 1 1 auto; min-width: 45px; width: 100%; height: 18px; margin: 0; padding: 0; background: transparent; cursor: pointer; accent-color: ${accent}; }
+        .sm-pip-seek:disabled { cursor: default; opacity: .45; }
+        .sm-pip-seek::-webkit-slider-runnable-track { height: 5px; border-radius: 999px; background: linear-gradient(to right, ${accent} 0 var(--fill, 0%), rgba(255,255,255,.2) var(--fill, 0%) 100%); }
+        .sm-pip-seek::-moz-range-track { height: 5px; border-radius: 999px; background: rgba(255,255,255,.2); }
+        .sm-pip-seek::-moz-range-progress { height: 5px; border-radius: 999px; background: ${accent}; }
+        .sm-pip-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -4.5px; border: 2px solid #fff; border-radius: 50%; background: ${accent}; box-shadow: 0 1px 8px rgba(0,0,0,.5); }
+        .sm-pip-seek::-moz-range-thumb { width: 11px; height: 11px; border: 2px solid #fff; border-radius: 50%; background: ${accent}; box-shadow: 0 1px 8px rgba(0,0,0,.5); }
         .sm-pip-controls { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 1px 0 2px; }
         .sm-pip-control { appearance: none; border: 1px solid rgba(255,255,255,.15); border-radius: 999px; min-width: 84px; height: 34px; padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: #f7f6fc; background: rgba(255,255,255,.08); font: 750 11px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; transition: background .15s ease, transform .15s ease; }
         .sm-pip-control:hover { background: rgba(255,255,255,.16); transform: translateY(-1px); }
@@ -3296,6 +3309,11 @@ npm start`}</pre>
         .sm-pip-compact .sm-pip-lyrics { inset: 5px 10px; gap: 2px; }
         .sm-pip-compact .sm-pip-lyric-line:not(.sm-pip-lyric-current) { display: none; }
         .sm-pip-compact .sm-pip-lyric-current { font-size: 12px; -webkit-line-clamp: 1; }
+        .sm-pip-compact .sm-pip-seek-row { gap: 6px; padding: 0; }
+        .sm-pip-compact .sm-pip-time { width: 31px; font-size: 9px; }
+        .sm-pip-compact .sm-pip-seek { height: 15px; }
+        .sm-pip-compact .sm-pip-seek::-webkit-slider-thumb { width: 12px; height: 12px; margin-top: -3.5px; }
+        .sm-pip-compact .sm-pip-seek::-moz-range-thumb { width: 9px; height: 9px; }
         .sm-pip-compact .sm-pip-controls { gap: 7px; padding: 0; }
         .sm-pip-compact .sm-pip-control { width: 38px; min-width: 38px; height: 30px; padding: 0; }
         .sm-pip-compact .sm-pip-control-label { display: none; }
@@ -3310,6 +3328,9 @@ npm start`}</pre>
           .sm-pip-stage { min-height: 42px; margin: 0 -3px; }
           .sm-pip-lyrics { inset: 3px 8px; }
           .sm-pip-lyric-current { font-size: 12px; -webkit-line-clamp: 1; }
+          .sm-pip-seek-row { gap: 5px; padding: 0; }
+          .sm-pip-time { width: 30px; font-size: 9px; }
+          .sm-pip-seek { height: 14px; }
           .sm-pip-controls { gap: 6px; padding: 0; }
           .sm-pip-control { width: 38px; min-width: 38px; height: 28px; padding: 0; }
           .sm-pip-control-label { display: none; }
@@ -3375,6 +3396,42 @@ npm start`}</pre>
       lyricsStatus.className = "sm-pip-lyrics-status";
       lyrics.append(previousLyric, currentLyric, nextLyric, lyricsStatus);
       stage.append(canvas, shade, lyrics);
+
+      const seekRow = doc.createElement("div");
+      seekRow.className = "sm-pip-seek-row";
+      const elapsed = doc.createElement("span");
+      elapsed.className = "sm-pip-time";
+      elapsed.textContent = fmtTime(curTime);
+      const seekSlider = doc.createElement("input");
+      seekSlider.type = "range";
+      seekSlider.className = "sm-pip-seek";
+      seekSlider.min = "0";
+      seekSlider.max = String(Math.max(0, duration || 0));
+      seekSlider.step = "0.1";
+      seekSlider.value = String(Math.max(0, curTime));
+      seekSlider.disabled = !(duration && duration > 0);
+      seekSlider.title = "Seek through this song";
+      seekSlider.setAttribute("aria-label", "Song position");
+      seekSlider.style.setProperty("--fill", `${duration && duration > 0 ? Math.min(100, Math.max(0, curTime / duration * 100)) : 0}%`);
+      seekSlider.addEventListener("input", () => {
+        const limit = durationRef.current || Number(seekSlider.max) || 0;
+        if (!limit) return;
+        const position = Math.min(limit, Math.max(0, Number(seekSlider.value)));
+        setCurTime(position);
+        if (embedModeRef.current) {
+          embedSend("seekTo", [position, true]);
+        } else if (audioRef.current) {
+          audioRef.current.currentTime = position;
+        }
+        if (videoModeRef.current && !embedModeRef.current) {
+          embedTimeRef.current = position;
+          embedSend("seekTo", [position, true]);
+        }
+      });
+      const total = doc.createElement("span");
+      total.className = "sm-pip-time sm-pip-time-end";
+      total.textContent = fmtTime(duration || 0);
+      seekRow.append(elapsed, seekSlider, total);
 
       const controls = doc.createElement("div");
       controls.className = "sm-pip-controls";
@@ -3462,7 +3519,7 @@ npm start`}</pre>
       const scale = doc.createElement("span");
       scale.textContent = "LOW  ·  MID  ·  HIGH";
       foot.append(status, scale);
-      shell.append(header, title, artist, stage, controls, sound, foot);
+      shell.append(header, title, artist, stage, seekRow, controls, sound, foot);
       doc.body.replaceChildren(shell);
 
       visualizerPipWindowRef.current = pipWindow;
@@ -3478,6 +3535,9 @@ npm start`}</pre>
       visualizerPipVolumeRef.current = volumeSlider;
       visualizerPipMuteButtonRef.current = muteButton;
       visualizerPipVolumeLabelRef.current = volumeLabel;
+      visualizerPipSeekRef.current = seekSlider;
+      visualizerPipElapsedRef.current = elapsed;
+      visualizerPipDurationRef.current = total;
       pipWindow.addEventListener("pagehide", () => {
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
@@ -3493,6 +3553,9 @@ npm start`}</pre>
           visualizerPipVolumeRef.current = null;
           visualizerPipMuteButtonRef.current = null;
           visualizerPipVolumeLabelRef.current = null;
+          visualizerPipSeekRef.current = null;
+          visualizerPipElapsedRef.current = null;
+          visualizerPipDurationRef.current = null;
           setVisualizerPipOpen(false);
         }
       }, { once: true });
@@ -3515,6 +3578,21 @@ npm start`}</pre>
     muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
     muteButton.setAttribute("aria-label", muteButton.title);
   }, [visualizerPipOpen, volume, muted]);
+
+  useEffect(() => {
+    const slider = visualizerPipSeekRef.current;
+    const elapsed = visualizerPipElapsedRef.current;
+    const total = visualizerPipDurationRef.current;
+    if (!slider || !elapsed || !total) return;
+    const max = Number.isFinite(duration) && (duration || 0) > 0 ? duration! : 0;
+    const position = max ? Math.min(max, Math.max(0, curTime)) : 0;
+    slider.max = String(max);
+    slider.value = String(position);
+    slider.disabled = max <= 0;
+    slider.style.setProperty("--fill", `${max ? position / max * 100 : 0}%`);
+    elapsed.textContent = fmtTime(position);
+    total.textContent = fmtTime(max);
+  }, [visualizerPipOpen, curTime, duration, current?.id]);
 
   useEffect(() => {
     const button = visualizerPipPlayButtonRef.current;
