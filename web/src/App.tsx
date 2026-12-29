@@ -471,6 +471,10 @@ function AppMain() {
   const visualizerPipTitleRef = useRef<HTMLElement | null>(null);
   const visualizerPipArtistRef = useRef<HTMLElement | null>(null);
   const visualizerPipStatusRef = useRef<HTMLElement | null>(null);
+  const visualizerPipLyricsStatusRef = useRef<HTMLElement | null>(null);
+  const visualizerPipPreviousLyricRef = useRef<HTMLElement | null>(null);
+  const visualizerPipCurrentLyricRef = useRef<HTMLElement | null>(null);
+  const visualizerPipNextLyricRef = useRef<HTMLElement | null>(null);
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
   const lastProgressUiAtRef = useRef(0);
@@ -2099,7 +2103,7 @@ function AppMain() {
 
   /* ---------- lyrics ---------- */
   useEffect(() => {
-    if (!lyricsOpen || !current) return;
+    if ((!lyricsOpen && !visualizerPipOpen) || !current) return;
     const key = [current.id, current.title, current.artist, current.duration ?? ""].join("|");
     if (lyricLoadedRef.current === key) return;
     const requestId = ++lyricRequestRef.current;
@@ -2130,7 +2134,7 @@ function AppMain() {
         if (lyricLoadedRef.current !== key) lyricForRef.current = null;
       }
     };
-  }, [lyricsOpen, current?.id, current?.title, current?.artist, current?.duration, lyricsRetry]);
+  }, [lyricsOpen, visualizerPipOpen, current?.id, current?.title, current?.artist, current?.duration, lyricsRetry]);
 
   const activeLyricIdx = useMemo(() => {
     if (!lyricsSynced || !lyricLines) return -1;
@@ -3105,7 +3109,7 @@ npm start`}</pre>
     try {
       // requestWindow must be called directly from this click to satisfy the
       // browser's transient-user-activation requirement.
-      const pipWindow = await pipApi.requestWindow({ width: 380, height: 250 });
+      const pipWindow = await pipApi.requestWindow({ width: 440, height: 330 });
       const doc = pipWindow.document;
       doc.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
 
@@ -3125,12 +3129,19 @@ npm start`}</pre>
           font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif;
           padding: 14px 16px 12px;
         }
-        #sm-visualizer-pip { height: 100%; display: flex; flex-direction: column; gap: 7px; }
-        .sm-pip-brand { color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
-        .sm-pip-title { color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .sm-pip-artist { color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        #sm-pip-canvas { display: block; width: 100%; height: 138px; flex: 1; min-height: 105px; border-radius: 12px; background: rgba(0,0,0,.22); }
-        .sm-pip-foot { color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
+        #sm-visualizer-pip { height: 100%; display: flex; flex-direction: column; gap: 5px; position: relative; overflow: hidden; }
+        .sm-pip-brand { position: relative; z-index: 2; color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+        .sm-pip-title { position: relative; z-index: 2; color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sm-pip-artist { position: relative; z-index: 2; color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sm-pip-stage { position: relative; flex: 1; min-height: 170px; margin: 2px -5px 0; overflow: hidden; border-radius: 14px; background: rgba(0,0,0,.18); }
+        #sm-pip-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+        .sm-pip-stage-shade { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(90deg, rgba(4,5,12,.42), rgba(4,5,12,.13) 50%, rgba(4,5,12,.42)), linear-gradient(0deg, rgba(4,5,12,.32), transparent 38%, rgba(4,5,12,.25)); }
+        .sm-pip-lyrics { position: absolute; inset: 10px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; pointer-events: none; }
+        .sm-pip-lyric-line { width: 100%; overflow: hidden; text-overflow: ellipsis; color: rgba(255,255,255,.50); font-size: 12px; line-height: 1.35; font-weight: 550; text-shadow: 0 2px 12px rgba(0,0,0,.85); white-space: normal; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; }
+        .sm-pip-lyric-current { color: #fff; font-size: 18px; line-height: 1.32; font-weight: 850; letter-spacing: -.015em; -webkit-line-clamp: 2; text-shadow: 0 2px 18px rgba(0,0,0,.95), 0 0 26px rgba(0,0,0,.55); }
+        .sm-pip-lyric-next:empty, .sm-pip-lyric-previous:empty { display: none; }
+        .sm-pip-lyrics-status { position: absolute; left: 0; right: 0; bottom: -1px; color: rgba(255,255,255,.65); font-size: 8px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+        .sm-pip-foot { position: relative; z-index: 2; flex: none; color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
         .sm-pip-status { color: #78e6b3; letter-spacing: .08em; }
       `;
       doc.head.appendChild(style);
@@ -3146,10 +3157,27 @@ npm start`}</pre>
       const artist = doc.createElement("div");
       artist.className = "sm-pip-artist";
       artist.textContent = current?.artist || "Choose a song to start listening";
+      const stage = doc.createElement("div");
+      stage.className = "sm-pip-stage";
       const canvas = doc.createElement("canvas");
       canvas.id = "sm-pip-canvas";
-      canvas.width = 720;
-      canvas.height = 260;
+      canvas.width = 880;
+      canvas.height = 340;
+      const shade = doc.createElement("div");
+      shade.className = "sm-pip-stage-shade";
+      const lyrics = doc.createElement("div");
+      lyrics.className = "sm-pip-lyrics";
+      const previousLyric = doc.createElement("div");
+      previousLyric.className = "sm-pip-lyric-line sm-pip-lyric-previous";
+      const currentLyric = doc.createElement("div");
+      currentLyric.className = "sm-pip-lyric-line sm-pip-lyric-current";
+      const nextLyric = doc.createElement("div");
+      nextLyric.className = "sm-pip-lyric-line sm-pip-lyric-next";
+      const lyricsStatus = doc.createElement("div");
+      lyricsStatus.className = "sm-pip-lyrics-status";
+      lyrics.append(previousLyric, currentLyric, nextLyric, lyricsStatus);
+      stage.append(canvas, shade, lyrics);
+
       const foot = doc.createElement("div");
       foot.className = "sm-pip-foot";
       const status = doc.createElement("span");
@@ -3158,7 +3186,7 @@ npm start`}</pre>
       const scale = doc.createElement("span");
       scale.textContent = "LOW  ·  MID  ·  HIGH";
       foot.append(status, scale);
-      shell.append(brand, title, artist, canvas, foot);
+      shell.append(brand, title, artist, stage, foot);
       doc.body.replaceChildren(shell);
 
       visualizerPipWindowRef.current = pipWindow;
@@ -3166,6 +3194,10 @@ npm start`}</pre>
       visualizerPipTitleRef.current = title;
       visualizerPipArtistRef.current = artist;
       visualizerPipStatusRef.current = status;
+      visualizerPipLyricsStatusRef.current = lyricsStatus;
+      visualizerPipPreviousLyricRef.current = previousLyric;
+      visualizerPipCurrentLyricRef.current = currentLyric;
+      visualizerPipNextLyricRef.current = nextLyric;
       pipWindow.addEventListener("pagehide", () => {
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
@@ -3173,6 +3205,10 @@ npm start`}</pre>
           visualizerPipTitleRef.current = null;
           visualizerPipArtistRef.current = null;
           visualizerPipStatusRef.current = null;
+          visualizerPipLyricsStatusRef.current = null;
+          visualizerPipPreviousLyricRef.current = null;
+          visualizerPipCurrentLyricRef.current = null;
+          visualizerPipNextLyricRef.current = null;
           setVisualizerPipOpen(false);
         }
       }, { once: true });
@@ -3189,6 +3225,43 @@ npm start`}</pre>
     const pipWindow = visualizerPipWindowRef.current;
     if (pipWindow && !pipWindow.closed) pipWindow.document.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
   }, [current?.id, current?.title, current?.artist]);
+
+  useEffect(() => {
+    const previous = visualizerPipPreviousLyricRef.current;
+    const active = visualizerPipCurrentLyricRef.current;
+    const next = visualizerPipNextLyricRef.current;
+    const label = visualizerPipLyricsStatusRef.current;
+    if (!previous || !active || !next || !label) return;
+
+    const hasLyrics = !!lyricLines?.length;
+    if (lyricsLoading) {
+      previous.textContent = "";
+      active.textContent = "Finding lyrics…";
+      next.textContent = "";
+      label.textContent = "LYRICS";
+      return;
+    }
+    if (!hasLyrics) {
+      previous.textContent = "";
+      active.textContent = "";
+      next.textContent = "";
+      label.textContent = "NO LYRICS FOUND";
+      return;
+    }
+
+    if (lyricsSynced) {
+      const index = activeLyricIdx >= 0 ? activeLyricIdx : 0;
+      previous.textContent = lyricLines[index - 1]?.text || "";
+      active.textContent = lyricLines[index]?.text || "";
+      next.textContent = lyricLines[index + 1]?.text || "";
+      label.textContent = "LIVE LYRICS · SYNCED";
+    } else {
+      previous.textContent = "";
+      active.textContent = lyricLines[0]?.text || "";
+      next.textContent = lyricLines[1]?.text || "";
+      label.textContent = "LYRICS · NOT SYNCED";
+    }
+  }, [visualizerPipOpen, lyricLines, lyricsSynced, lyricsLoading, activeLyricIdx]);
 
   /* ---------- full player ---------- */
   const seekPct = duration && duration > 0 ? (curTime / duration) * 100 : 0;
