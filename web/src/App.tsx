@@ -475,6 +475,8 @@ function AppMain() {
   const visualizerPipPreviousLyricRef = useRef<HTMLElement | null>(null);
   const visualizerPipCurrentLyricRef = useRef<HTMLElement | null>(null);
   const visualizerPipNextLyricRef = useRef<HTMLElement | null>(null);
+  const visualizerPipPlayButtonRef = useRef<HTMLButtonElement | null>(null);
+  const togglePlayRef = useRef<() => void>(() => {});
   const dragIdxRef = useRef<number | null>(null);
   const defaultSleepAppliedRef = useRef(false);
   const lastProgressUiAtRef = useRef(0);
@@ -1700,6 +1702,8 @@ function AppMain() {
       a.pause();
     }
   }, [ensureAnalyser, showToast, isPlaying]);
+
+  togglePlayRef.current = togglePlay;
 
   const toggleShuffle = useCallback(() => {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
@@ -3141,6 +3145,14 @@ npm start`}</pre>
         .sm-pip-lyric-current { color: #fff; font-size: 18px; line-height: 1.32; font-weight: 850; letter-spacing: -.015em; -webkit-line-clamp: 2; text-shadow: 0 2px 18px rgba(0,0,0,.95), 0 0 26px rgba(0,0,0,.55); }
         .sm-pip-lyric-next:empty, .sm-pip-lyric-previous:empty { display: none; }
         .sm-pip-lyrics-status { position: absolute; left: 0; right: 0; bottom: -1px; color: rgba(255,255,255,.65); font-size: 8px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+        .sm-pip-controls { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 1px 0 3px; }
+        .sm-pip-control { appearance: none; border: 1px solid rgba(255,255,255,.15); border-radius: 999px; min-width: 84px; height: 34px; padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: #f7f6fc; background: rgba(255,255,255,.08); font: 750 11px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; transition: background .15s ease, transform .15s ease; }
+        .sm-pip-control:hover { background: rgba(255,255,255,.16); transform: translateY(-1px); }
+        .sm-pip-control:focus-visible { outline: 2px solid ${accent}; outline-offset: 2px; }
+        .sm-pip-control:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+        .sm-pip-control-primary { color: #090912; background: ${accent}; border-color: transparent; }
+        .sm-pip-control-primary:hover { background: ${accent}; filter: brightness(1.08); }
+        .sm-pip-control-icon { font-size: 14px; line-height: 1; }
         .sm-pip-foot { position: relative; z-index: 2; flex: none; color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
         .sm-pip-status { color: #78e6b3; letter-spacing: .08em; }
       `;
@@ -3178,6 +3190,39 @@ npm start`}</pre>
       lyrics.append(previousLyric, currentLyric, nextLyric, lyricsStatus);
       stage.append(canvas, shade, lyrics);
 
+      const controls = doc.createElement("div");
+      controls.className = "sm-pip-controls";
+      const playButton = doc.createElement("button");
+      playButton.type = "button";
+      playButton.className = "sm-pip-control sm-pip-control-primary";
+      playButton.title = isPlaying ? "Pause playback" : "Play playback";
+      playButton.setAttribute("aria-label", playButton.title);
+      const playIcon = doc.createElement("span");
+      playIcon.className = "sm-pip-control-icon";
+      playIcon.setAttribute("aria-hidden", "true");
+      playIcon.textContent = isPlaying ? "Ⅱ" : "▶";
+      const playLabel = doc.createElement("span");
+      playLabel.className = "sm-pip-control-label";
+      playLabel.textContent = isPlaying ? "Pause" : "Play";
+      playButton.append(playIcon, playLabel);
+      playButton.addEventListener("click", () => togglePlayRef.current());
+
+      const nextButton = doc.createElement("button");
+      nextButton.type = "button";
+      nextButton.className = "sm-pip-control";
+      nextButton.title = "Play next song";
+      nextButton.setAttribute("aria-label", "Play next song");
+      const nextIcon = doc.createElement("span");
+      nextIcon.className = "sm-pip-control-icon";
+      nextIcon.setAttribute("aria-hidden", "true");
+      nextIcon.textContent = "⏭";
+      const nextLabel = doc.createElement("span");
+      nextLabel.className = "sm-pip-control-label";
+      nextLabel.textContent = "Next";
+      nextButton.append(nextIcon, nextLabel);
+      nextButton.addEventListener("click", () => handleNextRef.current());
+      controls.append(playButton, nextButton);
+
       const foot = doc.createElement("div");
       foot.className = "sm-pip-foot";
       const status = doc.createElement("span");
@@ -3186,7 +3231,7 @@ npm start`}</pre>
       const scale = doc.createElement("span");
       scale.textContent = "LOW  ·  MID  ·  HIGH";
       foot.append(status, scale);
-      shell.append(brand, title, artist, stage, foot);
+      shell.append(brand, title, artist, stage, controls, foot);
       doc.body.replaceChildren(shell);
 
       visualizerPipWindowRef.current = pipWindow;
@@ -3198,6 +3243,7 @@ npm start`}</pre>
       visualizerPipPreviousLyricRef.current = previousLyric;
       visualizerPipCurrentLyricRef.current = currentLyric;
       visualizerPipNextLyricRef.current = nextLyric;
+      visualizerPipPlayButtonRef.current = playButton;
       pipWindow.addEventListener("pagehide", () => {
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
@@ -3209,6 +3255,7 @@ npm start`}</pre>
           visualizerPipPreviousLyricRef.current = null;
           visualizerPipCurrentLyricRef.current = null;
           visualizerPipNextLyricRef.current = null;
+          visualizerPipPlayButtonRef.current = null;
           setVisualizerPipOpen(false);
         }
       }, { once: true });
@@ -3218,6 +3265,19 @@ npm start`}</pre>
       showToast("Picture-in-picture couldn't be opened. Check your browser permissions.");
     }
   }
+
+  useEffect(() => {
+    const button = visualizerPipPlayButtonRef.current;
+    if (button) {
+      const icon = button.querySelector(".sm-pip-control-icon");
+      const label = button.querySelector(".sm-pip-control-label");
+      if (icon) icon.textContent = isPlaying ? "Ⅱ" : "▶";
+      if (label) label.textContent = isPlaying ? "Pause" : "Play";
+      button.title = isPlaying ? "Pause playback" : "Play playback";
+      button.setAttribute("aria-label", button.title);
+      button.disabled = !current;
+    }
+  }, [visualizerPipOpen, isPlaying, current?.id]);
 
   useEffect(() => {
     if (visualizerPipTitleRef.current) visualizerPipTitleRef.current.textContent = current?.title || "Nothing playing";
