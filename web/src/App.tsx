@@ -3722,9 +3722,11 @@ npm start`}</pre>
 
       <aside className="sidebar">
         <div className="logo">
-          <img className="logo-image" src="/icon.svg" alt="SubhuMusic app logo" />
+          <a href="https://github.com/subhadip2217/SubHuMusic" target="_blank" rel="noreferrer" aria-label="Open SubhuMusic GitHub repository" title="Open SubhuMusic on GitHub" style={{ display: "inline-flex", flex: "none" }}>
+            <img className="logo-image" src="/icon.svg" alt="SubhuMusic app logo" />
+          </a>
           <span>
-            <span className="logo-name">SubhuMusic</span><br />
+            <a className="logo-name" href="https://github.com/subhadip2217/SubHuMusic" target="_blank" rel="noreferrer" title="Open SubhuMusic on GitHub" style={{ color: "inherit", textDecoration: "none" }}>SubhuMusic</a><br />
             <span className="logo-sub">Web Player</span>
           </span>
         </div>
