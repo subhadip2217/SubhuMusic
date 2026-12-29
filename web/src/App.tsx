@@ -705,6 +705,7 @@ function AppMain() {
     if (sameList && list[startIdx]) {
       const at = queueRef.current.findIndex((t) => t.id === list[startIdx].id);
       if (at >= 0 && at === qIndexRef.current) {
+        playbackGenerationRef.current += 1;
         if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); playIntentRef.current = true; }
         else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => setIsPlaying(false)); } }
         if (opts?.openPlayer) setPlayerOpen(true);
@@ -1170,13 +1171,14 @@ function AppMain() {
       const additions = items
         .filter((track) => track.id !== cur.id && !knownIds.has(track.id))
         .map((track) => ({ ...resolveLocal(track), isAutoplayRecommendation: true }));
-      const nextQueue = additions.length ? [...latestQueue, ...additions] : latestQueue;
-      if (nextQueue.length <= idx + 1) return false;
+      if (!additions.length) return false;
+      const nextQueue = [...latestQueue, ...additions];
+      const nextIndex = latestQueue.length;
       // Sync refs before setState so an immediate ended/next event sees the
-      // new item rather than the previous one-track queue.
+      // newly appended distinct track rather than a duplicate current item.
       queueRef.current = nextQueue;
       setQueue(nextQueue);
-      startTrackImmediately(nextQueue[idx + 1], idx + 1);
+      startTrackImmediately(nextQueue[nextIndex], nextIndex);
       return true;
     };
 
@@ -1529,6 +1531,7 @@ function AppMain() {
     const a = audioRef.current;
     if (!a) return;
     if (a.paused) {
+      if (a.ended) { playbackGenerationRef.current += 1; a.currentTime = 0; }
       // A failed attempt can leave the element with no source or a stuck
       // error state (the embed fallback removes the src). Restart the full
       // playback chain instead of pressing play on a dead element.
