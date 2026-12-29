@@ -458,6 +458,9 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<AudioNode | null>(null);
+  // "capture" keeps mobile audio on the native element output; "element"
+  // routes the element through Web Audio when captureStream is unavailable.
+  const mediaSourceKindRef = useRef<"capture" | "element" | null>(null);
   // Zero-gain analyser output used only for the mobile captureStream tap.
   const visualizerGainRef = useRef<GainNode | null>(null);
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
@@ -593,16 +596,16 @@ function AppMain() {
   // element, and route it to either the analyser or speakers as the stream
   // origin changes. Browsers do not allow a second source node per element.
 
-  // Detach only the analyser graph. On mobile, the actual audio element
-  // remains on the browser's native output path; captureStream is only a tap.
+  // Detach only the analyser graph. Capture-stream mode leaves the HTML audio
+  // element on its native path; element-source mode reconnects directly to
+  // speakers so disabling the visualiser never mutes playback.
   const detachAnalyser = useCallback(() => {
-    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     try {
       const source = mediaSourceRef.current;
       const context = audioCtxRef.current;
       if (source && context) {
         source.disconnect();
-        if (!mobile) source.connect(context.destination);
+        if (mediaSourceKindRef.current === "element") source.connect(context.destination);
       }
     } catch { /* keep playback available if WebAudio is unavailable */ }
     analyserRef.current = null;
@@ -638,26 +641,30 @@ function AppMain() {
 
       let source = mediaSourceRef.current;
       if (!source) {
+        // Prefer a captureStream tap on mobile so the native media element
+        // remains audible even if Android later suspends Web Audio in the
+        // background. Some mobile Chrome builds do not expose captureStream()
+        // on audio elements (or expose it before its audio track exists), so
+        // fall back to a normal MediaElementAudioSourceNode instead of
+        // permanently disabling the visualiser.
         if (mobile) {
-          // Capture the audio already playing in the native element. No second
-          // media player or second play() request is needed on Android Chrome.
-          const media = audio as HTMLAudioElement & {
-            captureStream?: () => MediaStream;
-            mozCaptureStream?: () => MediaStream;
-            webkitCaptureStream?: () => MediaStream;
-          };
-          const capture = media.captureStream || media.mozCaptureStream || media.webkitCaptureStream;
-          if (!capture) { setVisualizerLive(false); return; }
-          const stream = capture.call(audio);
-          if (!stream.getAudioTracks().length) {
-            // The decoder can expose the audio track only after playback starts.
-            // onPlaying retries the analyser setup once the track is available.
-            setVisualizerLive(false);
-            return;
-          }
-          source = ctx.createMediaStreamSource(stream);
-        } else {
+          try {
+            const media = audio as HTMLAudioElement & {
+              captureStream?: () => MediaStream;
+              mozCaptureStream?: () => MediaStream;
+              webkitCaptureStream?: () => MediaStream;
+            };
+            const capture = media.captureStream || media.mozCaptureStream || media.webkitCaptureStream;
+            const stream = capture?.call(audio);
+            if (stream?.getAudioTracks().length) {
+              source = ctx.createMediaStreamSource(stream);
+              mediaSourceKindRef.current = "capture";
+            }
+          } catch { /* use the media-element fallback below */ }
+        }
+        if (!source) {
           source = ctx.createMediaElementSource(audio);
+          mediaSourceKindRef.current = "element";
         }
         mediaSourceRef.current = source;
       }
@@ -670,7 +677,7 @@ function AppMain() {
         analyser.maxDecibels = -20;
         source.disconnect();
         source.connect(analyser);
-        if (mobile) {
+        if (mediaSourceKindRef.current === "capture") {
           // Captured audio feeds the analyser silently; the original element
           // continues playing directly through the native audio pipeline.
           let silentGain = visualizerGainRef.current;
@@ -682,6 +689,8 @@ function AppMain() {
           }
           analyser.connect(silentGain);
         } else {
+          // The fallback element source must stay connected to the destination
+          // or the media element itself becomes silent.
           analyser.connect(ctx.destination);
         }
         analyserRef.current = analyser;
