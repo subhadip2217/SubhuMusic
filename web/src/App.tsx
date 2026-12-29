@@ -3414,7 +3414,7 @@ npm start`}</pre>
       seekSlider.setAttribute("aria-label", "Song position");
       seekSlider.style.setProperty("--fill", `${duration && duration > 0 ? Math.min(100, Math.max(0, curTime / duration * 100)) : 0}%`);
       seekSlider.addEventListener("input", () => {
-        const limit = duration || Number(seekSlider.max) || 0;
+        const limit = Number(seekSlider.max) || 0;
         if (!limit) return;
         const position = Math.min(limit, Math.max(0, Number(seekSlider.value)));
         setCurTime(position);
