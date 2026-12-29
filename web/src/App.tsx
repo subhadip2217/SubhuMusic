@@ -274,6 +274,7 @@ function EmbedDiag() {
 function AppMain() {
   const audioRef = useRef<HTMLAudioElement>(null);
   const playbackGenerationRef = useRef(0);
+  const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
   const gestureStartedTrackRef = useRef<string | null>(null);
   const advanceRequestRef = useRef(0);
   const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS) }));
@@ -295,6 +296,7 @@ function AppMain() {
   const [volume, setVolume] = useState(() => load("sm_volume", 0.85));
   const [muted, setMuted] = useState(false);
   const [repeat, setRepeat] = useState<"off" | "all" | "one">("off");
+  const repeatRef = useRef(repeat); repeatRef.current = repeat;
   const [shuffle, setShuffle] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [embedSrc, setEmbedSrc] = useState<string | null>(null);
@@ -388,6 +390,11 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  // Mobile visualizer reads from a silent duplicate element. The real player
+  // stays on the native media pipeline so Android Chrome can keep it playing
+  // while this tab is in the background.
+  const visualizerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const visualizerGainRef = useRef<GainNode | null>(null);
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
   const directCorsAttemptRef = useRef(false);
@@ -507,14 +514,17 @@ function AppMain() {
   // element, and route it to either the analyser or speakers as the stream
   // origin changes. Browsers do not allow a second source node per element.
   const detachAnalyser = useCallback(() => {
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     try {
       const srcNode = mediaSourceRef.current;
       const ctx = audioCtxRef.current;
       if (srcNode && ctx) {
         srcNode.disconnect();
-        srcNode.connect(ctx.destination);
+        if (mobile && visualizerGainRef.current) srcNode.connect(visualizerGainRef.current);
+        else srcNode.connect(ctx.destination);
       }
     } catch { /* keep playback available if WebAudio is unavailable */ }
+    if (mobile) visualizerAudioRef.current?.pause();
     analyserRef.current = null;
     setVisualizerLive(false);
   }, []);
@@ -522,16 +532,101 @@ function AppMain() {
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
-    // On Android Chrome, routing an <audio> element through Web Audio can
-    // cause the browser to suspend the AudioContext when the tab is backgrounded.
-    // A suspended context silences the connected media element. Keep native
-    // HTMLMediaElement output untouched on mobile so Chrome can own background
-    // playback and its lock-screen media session.
-    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) {
-      if (analyserRef.current) detachAnalyser();
-      setVisualizerLive(false);
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+    if (mobile) {
+      // Keep the actual player element on Chrome's native media path. A
+      // second, silent element supplies the frequency samples for the canvas.
+      if (!settings.visualizer || !playerOpen) {
+        if (analyserRef.current) detachAnalyser();
+        else visualizerAudioRef.current?.pause();
+        return;
+      }
+      const srcUrl = audio.currentSrc || audio.src;
+      if (!srcUrl) { setVisualizerLive(false); return; }
+      try {
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) { setVisualizerLive(false); return; }
+        let ctx = audioCtxRef.current;
+        if (!ctx) {
+          ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
+          audioCtxRef.current = ctx;
+        }
+
+        let monitor = visualizerAudioRef.current;
+        if (!monitor) {
+          monitor = document.createElement("audio");
+          monitor.preload = "auto";
+          monitor.controls = false;
+          monitor.loop = false;
+          monitor.style.display = "none";
+          visualizerAudioRef.current = monitor;
+        }
+
+        let silentGain = visualizerGainRef.current;
+        if (!silentGain) {
+          silentGain = ctx.createGain();
+          silentGain.gain.value = 0;
+          silentGain.connect(ctx.destination);
+          visualizerGainRef.current = silentGain;
+        }
+
+        let source = mediaSourceRef.current;
+        if (!source) {
+          source = ctx.createMediaElementSource(monitor);
+          mediaSourceRef.current = source;
+        }
+        if (!analyserRef.current) {
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 4096;
+          analyser.smoothingTimeConstant = 0.48;
+          analyser.minDecibels = -92;
+          analyser.maxDecibels = -20;
+          source.disconnect();
+          source.connect(analyser);
+          analyser.connect(silentGain);
+          analyserRef.current = analyser;
+        }
+
+        const monitorUrl = monitor.currentSrc || monitor.src;
+        if (monitorUrl !== srcUrl) {
+          monitor.pause();
+          monitor.crossOrigin = audio.crossOrigin;
+          monitor.src = srcUrl;
+          monitor.load();
+          monitor.addEventListener("loadedmetadata", () => {
+            const main = audioRef.current;
+            if (!main || monitor !== visualizerAudioRef.current) return;
+            try {
+              if (Number.isFinite(main.currentTime)) monitor.currentTime = main.currentTime;
+            } catch { /* wait for the next time update */ }
+            monitor.playbackRate = main.playbackRate;
+            if (!main.paused && !main.ended) {
+              void monitor.play().catch(() => setVisualizerLive(false));
+            }
+          }, { once: true });
+        } else if (monitor.readyState >= 1 && Math.abs(monitor.currentTime - audio.currentTime) > 0.65) {
+          try { monitor.currentTime = audio.currentTime; } catch { /* metadata not ready */ }
+        }
+
+        monitor.playbackRate = audio.playbackRate;
+        const activeContext = ctx;
+        const resume = activeContext.state === "suspended" ? activeContext.resume() : Promise.resolve();
+        if (!audio.paused && !audio.ended) {
+          const monitorPlay = monitor.play();
+          void Promise.all([resume, monitorPlay])
+            .then(() => setVisualizerLive(activeContext.state === "running"))
+            .catch(() => setVisualizerLive(false));
+        } else {
+          monitor.pause();
+          void resume.then(() => setVisualizerLive(activeContext.state === "running")).catch(() => setVisualizerLive(false));
+        }
+      } catch {
+        setVisualizerLive(false);
+      }
       return;
     }
+
     const srcUrl = audio.currentSrc || audio.src;
     const sameOrigin = !srcUrl || srcUrl.startsWith(window.location.origin) || srcUrl.startsWith("blob:");
     const corsReadable = audio.crossOrigin === "anonymous";
@@ -580,18 +675,11 @@ function AppMain() {
     } catch {
       setVisualizerLive(false);
     }
-  }, [detachAnalyser]);
+  }, [detachAnalyser, playerOpen, settings.visualizer]);
 
-  // Prime Web Audio synchronously from the user gesture that starts a track.
-  // Mobile browsers may otherwise leave a newly-created AudioContext suspended
-  // because the media element starts later from a React effect.
+  // Prime the AudioContext inside the original tap handler. The main mobile
+  // audio element remains native; only its silent monitor enters this graph.
   const primeAudioAnalyser = useCallback(() => {
-    // Preserve direct native media playback on phones. Creating an AudioContext
-    // here would later reroute the element and can break Android background audio.
-    if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return;
-    // Only create/resume the context inside the tap handler. The actual media
-    // source is attached from onPlaying after the next track URL has loaded,
-    // so an old non-CORS fallback URL cannot taint the new track's analyser.
     try {
       let ctx = audioCtxRef.current;
       if (!ctx) {
@@ -943,6 +1031,11 @@ function AppMain() {
         void context.resume().catch(() => { /* The next foreground event retries. */ });
       }
       const audio = audioRef.current;
+      const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+      if (mobile && document.hidden) visualizerAudioRef.current?.pause();
+      if (mobile && !document.hidden && playerOpen && settings.visualizer && audio && !audio.paused && !audio.ended) {
+        ensureAnalyser();
+      }
       if (!document.hidden && audio && !audio.paused && !audio.ended) {
         try {
           if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
@@ -957,7 +1050,19 @@ function AppMain() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pageshow", handlePageShow);
     };
-  }, []);
+  }, [ensureAnalyser, playerOpen, settings.visualizer]);
+
+  useEffect(() => {
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (!mobile) return;
+    const audio = audioRef.current;
+    if (playerOpen && settings.visualizer && audio && !audio.paused && !audio.ended) {
+      ensureAnalyser();
+    } else if (!playerOpen || !settings.visualizer) {
+      if (analyserRef.current) detachAnalyser();
+      else visualizerAudioRef.current?.pause();
+    }
+  }, [playerOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
 
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
@@ -1034,12 +1139,13 @@ function AppMain() {
     const requestId = ++advanceRequestRef.current;
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
     if (!cur) return;
-    if (reason === "auto" && repeat === "one") {
+    if (reason === "auto" && repeatRef.current === "one") {
+      playbackGenerationRef.current += 1;
       setPlaybackUi(true);
       if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); }
       else {
         const a = audioRef.current;
-        if (a) { a.currentTime = 0; a.play().catch(() => setPlaybackUi(false)); }
+        if (a) { a.loop = false; a.currentTime = 0; a.play().catch(() => setPlaybackUi(false)); }
       }
       return;
     }
@@ -1051,8 +1157,10 @@ function AppMain() {
       showToast("Sleep timer finished — playback stopped");
       return;
     }
-    if (idx < q.length - 1) {
-      startTrackImmediately(q[idx + 1], idx + 1);
+    let nextQueuedIndex = idx + 1;
+    while (nextQueuedIndex < q.length && q[nextQueuedIndex]?.id === cur.id) nextQueuedIndex++;
+    if (nextQueuedIndex < q.length) {
+      startTrackImmediately(q[nextQueuedIndex], nextQueuedIndex);
       return;
     }
 
@@ -1085,13 +1193,15 @@ function AppMain() {
     const extra = await fetchAutoNext(cur);
     if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
     const liveQueue = queueRef.current;
-    if (liveQueue.length > idx + 1) {
-      startTrackImmediately(liveQueue[idx + 1], idx + 1);
+    let liveNextIndex = idx + 1;
+    while (liveNextIndex < liveQueue.length && liveQueue[liveNextIndex]?.id === cur.id) liveNextIndex++;
+    if (liveNextIndex < liveQueue.length) {
+      startTrackImmediately(liveQueue[liveNextIndex], liveNextIndex);
       return;
     }
     if (extra.length && startFromRecommendations(extra)) return;
 
-    if (repeat === "all" && liveQueue.length > 0) {
+    if (repeatRef.current === "all" && liveQueue.length > 0) {
       startTrackImmediately(liveQueue[0], 0);
       return;
     }
@@ -1102,7 +1212,7 @@ function AppMain() {
     audioRef.current?.pause();
     if (embedModeRef.current) embedSend("pauseVideo");
     if (reason === "manual") showToast("No next song is available yet. Try again in a moment.");
-  }, [repeat, sleep.mode, settings.autoPlay, fetchAutoNext, resolveLocal, showToast, setPlaybackUi, startTrackImmediately]);
+  }, [sleep.mode, settings.autoPlay, fetchAutoNext, resolveLocal, showToast, setPlaybackUi, startTrackImmediately]);
 
   const handleNextRef = useRef(() => {});
   const handlePrevRef = useRef(() => {});
@@ -2901,6 +3011,15 @@ npm start`}</pre>
     </>
   );
 
+  useEffect(() => () => {
+    const monitor = visualizerAudioRef.current;
+    if (monitor) {
+      try { monitor.pause(); monitor.removeAttribute("src"); monitor.load(); } catch { /* already stopped */ }
+    }
+    try { visualizerGainRef.current?.disconnect(); mediaSourceRef.current?.disconnect(); } catch { /* graph already closed */ }
+    void audioCtxRef.current?.close().catch(() => {});
+  }, []);
+
   /* ---------- shell ---------- */
   return (
     <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
@@ -2908,12 +3027,14 @@ npm start`}</pre>
         ref={audioRef}
         preload="metadata"
         crossOrigin="anonymous"
-        onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) setPlaybackUi(true); }}
+        loop={false}
+        onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
         onPlaying={onPlaying}
         onPause={(e) => {
           // Keep Android's lock-screen media controls in sync even when Chrome
           // or the operating system pauses the native audio element.
           if (!embedModeRef.current && e.currentTarget.paused) {
+            visualizerAudioRef.current?.pause();
             try {
               if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
             } catch { /* Media Session is optional */ }
@@ -2929,6 +3050,10 @@ npm start`}</pre>
           if (now - lastProgressUiAtRef.current < 300) return;
           lastProgressUiAtRef.current = now;
           setCurTime(e.currentTarget.currentTime);
+          const monitor = visualizerAudioRef.current;
+          if (monitor && !monitor.paused && monitor.readyState >= 1 && Math.abs(monitor.currentTime - e.currentTarget.currentTime) > 0.75) {
+            try { monitor.currentTime = e.currentTarget.currentTime; } catch { /* metadata not ready */ }
+          }
         }}
         onLoadedMetadata={(e) => {
           if (embedModeRef.current) return;
@@ -2939,7 +3064,13 @@ npm start`}</pre>
             if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
           }
         }}
-        onEnded={() => { if (!embedModeRef.current) void advance("auto"); }}
+        onEnded={() => {
+          if (embedModeRef.current) return;
+          const generation = playbackGenerationRef.current;
+          if (lastAutoAdvanceGenerationRef.current === generation) return;
+          lastAutoAdvanceGenerationRef.current = generation;
+          void advance("auto");
+        }}
         onError={() => void onError()}
       />
       {embedSrc && (
