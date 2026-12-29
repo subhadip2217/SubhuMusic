@@ -366,6 +366,48 @@ function AppMain() {
   const [sleep, setSleep] = useState<{ mode: "off" | "minutes" | "track"; endsAt: number | null; minutes: number }>({ mode: "off", endsAt: null, minutes: 0 });
   const [nowTick, setNowTick] = useState(Date.now());
 
+  // Keep the persistent YouTube iframe aligned with the artwork viewport while
+  // the full player scrolls or the mobile viewport changes size.
+  useEffect(() => {
+    if (!playerOpen || !videoMode) {
+      setVideoFrameRect(null);
+      return;
+    }
+    let frame = 0;
+    const updateRect = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const rect = videoFrameRef.current?.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) return;
+        setVideoFrameRect((old) =>
+          old &&
+          Math.abs(old.left - rect.left) < 0.5 &&
+          Math.abs(old.top - rect.top) < 0.5 &&
+          Math.abs(old.width - rect.width) < 0.5 &&
+          Math.abs(old.height - rect.height) < 0.5
+            ? old
+            : { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+        );
+      });
+    };
+    updateRect();
+    window.addEventListener("resize", updateRect);
+    document.addEventListener("scroll", updateRect, true);
+    window.visualViewport?.addEventListener("resize", updateRect);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      window.removeEventListener("resize", updateRect);
+      document.removeEventListener("scroll", updateRect, true);
+      window.visualViewport?.removeEventListener("resize", updateRect);
+    };
+  }, [playerOpen, videoMode, current?.id]);
+
+  useEffect(() => {
+    if (videoMode && (!current || current.source !== "online" || !current.videoId)) {
+      setVideoMode(false);
+    }
+  }, [videoMode, current?.id, current?.source, current?.videoId]);
+
   const [dynamicColor, setDynamicColor] = useState<string | null>(null);
   const playIntentRef = useRef(false);
   const fallbackTriedRef = useRef(false);
@@ -1266,7 +1308,7 @@ function AppMain() {
   // element without a usable source — a bare play() on it would just
   // reject (NotSupportedError) and leave the user stuck with an error toast.
   // Bot-wall failures are often per-request, so a fresh attempt can succeed.
-  function restartOnlinePlayback() {
+  function restartOnlinePlayback(autoplay = true) {
     const cur = currentRef.current, a = audioRef.current;
     if (!cur || !a || cur.source !== "online" || !cur.videoId) return;
     stopEmbed();
@@ -1274,16 +1316,20 @@ function AppMain() {
     embedTriedRef.current = false;
     embedAltsRef.current.clear();
     consecErrorsRef.current = 0;
-    playIntentRef.current = true;
+    playIntentRef.current = autoplay;
     detachAnalyser();
     a.crossOrigin = "anonymous";
     a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
     a.load();
     ensureAnalyser();
-    a.play().catch(() => setPlaybackUi(false));
-    armEmbedWatchdog(cur.videoId);
+    if (autoplay) {
+      a.play().catch(() => setPlaybackUi(false));
+      armEmbedWatchdog(cur.videoId);
+    } else {
+      setPlaybackUi(false);
+    }
   }
-  function startEmbed(videoId: string) {
+  function startEmbed(videoId: string, options: { autoplay?: boolean; videoView?: boolean } = {}) {
     embedTriedRef.current = true;
     embedModeRef.current = true;
     embedStateRef.current = -1;
@@ -1297,7 +1343,30 @@ function AppMain() {
     }
     if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
-    setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+    const autoplay = options.autoplay ?? true;
+    const controls = options.videoView ? 1 : 0;
+    setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=${controls}&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+  }
+  function toggleVideoMode() {
+    const track = currentRef.current;
+    const audio = audioRef.current;
+    if (!track || track.source !== "online" || !track.videoId) {
+      showToast("Video is not available for this track.");
+      return;
+    }
+    if (videoMode) {
+      const wasPlaying = embedModeRef.current ? playIntentRef.current : Boolean(audio && !audio.paused && !audio.ended);
+      setVideoMode(false);
+      setVideoFrameRect(null);
+      restartOnlinePlayback(wasPlaying);
+      showToast("Audio mode");
+      return;
+    }
+    const wasPlaying = embedModeRef.current ? playIntentRef.current : Boolean(audio && !audio.paused && !audio.ended);
+    playIntentRef.current = wasPlaying;
+    setVideoMode(true);
+    startEmbed(track.videoId, { autoplay: wasPlaying, videoView: true });
+    showToast("Video mode");
   }
   // The YouTube widget only delivers events to hosts that asked to listen:
   // without the raw postMessage "listening" handshake, onReady/onStateChange
@@ -2687,8 +2756,14 @@ npm start`}</pre>
             <button className="icon-btn" title="More actions" onClick={() => setActionTrack(t)}><Ic n="more" s={22} /></button>
           </div>
           <div className="full-grid">
-            <div className={`full-art art-${settings.artworkShape.toLowerCase()}`}>
-              {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={96} /></div>} /> : <div className="fallback"><Ic n="note" s={96} /></div>}
+            <div
+              ref={videoFrameRef}
+              className={videoMode ? "full-art video-art" : `full-art art-${settings.artworkShape.toLowerCase()}`}
+              style={videoMode ? { aspectRatio: "16 / 9", borderRadius: 18, clipPath: "none" } : undefined}
+            >
+              {videoMode
+                ? <div aria-label="Video is loading" style={{ width: "100%", height: "100%", background: "#000" }} />
+                : t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={96} /></div>} /> : <div className="fallback"><Ic n="note" s={96} /></div>}
             </div>
             <div>
               <div className={`full-title title-align-${settings.titleAlign.toLowerCase()} title-size-${settings.titleSize.toLowerCase()} title-weight-${settings.titleWeight.toLowerCase()} ${settings.titleScroll ? "title-scroll" : ""}`}>{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
@@ -2714,7 +2789,12 @@ npm start`}</pre>
                   </button>
                 </div>
                 <div className="tool-row">
-                  <button className={`icon-btn ${lyricsOpen ? "on" : ""}`} title="Lyrics" onClick={() => setLyricsOpen((v) => !v)}><Ic n="mic" s={21} /></button>
+                  <button className={`icon-btn ${lyricsOpen ? "on" : ""}`} title={lyricsOpen ? "Hide lyrics" : "Show lyrics"} aria-label={lyricsOpen ? "Hide lyrics" : "Show lyrics"} onClick={() => setLyricsOpen((v) => !v)}><Ic n="lyrics" s={21} /></button>
+                  {t.source === "online" && t.videoId && (
+                    <button className={`icon-btn ${videoMode ? "on" : ""}`} title={videoMode ? "Switch to audio" : "Watch video"} aria-label={videoMode ? "Switch to audio" : "Watch video"} onClick={toggleVideoMode}>
+                      <Ic n={videoMode ? "audio" : "video"} s={21} />
+                    </button>
+                  )}
                   <button className="icon-btn" title="Queue" onClick={() => setQueueOpen(true)}><Ic n="queue" s={21} /></button>
                   <button className={`icon-btn ${sleep.mode !== "off" ? "on" : ""}`} title="Sleep timer" onClick={() => setSleepOpen(true)}>
                     <Ic n="timer" s={21} />
@@ -2770,7 +2850,7 @@ npm start`}</pre>
                   {lyricsLoading && (
                     <div className="lyrics-panel lyrics-loading">
                       <div className="lyrics-empty">
-                        <span className="lyrics-loading-mark"><Ic n="mic" s={24} /></span>
+                        <span className="lyrics-loading-mark"><Ic n="lyrics" s={24} /></span>
                         <b>Finding the right lyrics</b>
                         <span>Checking the song title, artist and timing…</span>
                       </div>
@@ -3026,16 +3106,14 @@ npm start`}</pre>
           ref={embedIframeRef}
           key={embedSrc}
           src={embedSrc}
-          title="YouTube embed player"
+          title={videoMode ? "SubhuMusic video player" : "YouTube audio fallback"}
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
-          // YouTube's player validates the origin param against the
-          // embedding request's Referer. With the site-wide
-          // Referrer-Policy: no-referrer, the iframe sent no Referer and
-          // the player failed with "configuration error 153".
           referrerPolicy="strict-origin-when-cross-origin"
           onLoad={onEmbedLoad}
-          style={{ position: "fixed", left: -210, bottom: 0, width: 200, height: 200, opacity: 0, pointerEvents: "none", border: 0 }}
+          style={playerOpen && videoMode && videoFrameRect
+            ? { position: "fixed", left: videoFrameRect.left, top: videoFrameRect.top, width: videoFrameRect.width, height: videoFrameRect.height, opacity: 1, pointerEvents: "auto", border: 0, borderRadius: 18, zIndex: 65, background: "#000" }
+            : { position: "fixed", left: -210, bottom: 0, width: 200, height: 200, opacity: 0, pointerEvents: "none", border: 0 }}
         />
       )}
 
