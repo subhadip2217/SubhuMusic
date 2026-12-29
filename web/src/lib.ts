@@ -265,43 +265,95 @@ const CLIENT_STREAM_HOSTS: [string, "piped" | "invidious"][] = [
 
 export async function clientResolveStream(videoId: string, onProbe?: (label: string, ok: boolean, detail: string) => void): Promise<string | null> {
   // Discover live instances through our own API (registries are reachable
-  // from Vercel; individual instances often aren't), then race every
-  // instance from the user's device. Invidious gets local=true so its
-  // /videoplayback proxy URLs (same host, CORS-open) come back instead of
-  // IP-locked googlevideo URLs.
+  // from Vercel; individual instances often aren't). Prefer Invidious' local
+  // playback proxy URLs: direct googlevideo URLs frequently play without CORS,
+  // which makes the Web Audio analyser output silence.
   const hosts: [string, "piped" | "invidious"][] = [];
   try {
     const m = await fetch("/api/mirrors", { signal: AbortSignal.timeout(3000) });
     const d: any = await m.json();
-    for (const h of d.piped || []) hosts.push([h, "piped"]);
     for (const h of d.invidious || []) hosts.push([h, "invidious"]);
+    for (const h of d.piped || []) hosts.push([h, "piped"]);
   } catch { /* fall through to static list */ }
-  if (!hosts.length) hosts.push(...CLIENT_STREAM_HOSTS);
-  const attempts = hosts.map(async ([host, kind]) => {
+  if (!hosts.length) {
+    hosts.push(...CLIENT_STREAM_HOSTS.filter(([, kind]) => kind === "invidious"));
+    hosts.push(...CLIENT_STREAM_HOSTS.filter(([, kind]) => kind === "piped"));
+  }
+
+  type Candidate = { url: string; bitrate: number; host: string; kind: "piped" | "invidious"; proxy: boolean };
+  const attempts = hosts.map(async ([host, kind]): Promise<Candidate> => {
     const label = `${kind}:${new URL(host).host}`;
-    const path = kind === "piped" ? `/streams/${videoId}` : `/api/v1/videos/${videoId}?local=true`;
+    const endpoint = kind === "piped" ? `/streams/${videoId}` : `/api/v1/videos/${videoId}?local=true`;
     try {
-      const r = await fetch(`${host}${path}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(6500) });
+      const r = await fetch(`${host}${endpoint}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(6500) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d: any = await r.json();
       const streams: any[] = kind === "piped" ? (d.audioStreams || []) : (d.adaptiveFormats || []);
-      let best: { url: string; br: number } | null = null;
-      for (const s of streams) {
-        const mime = String(s.mimeType || s.type || "");
-        const url = s.url;
-        if (!url || !mime.startsWith("audio")) continue;
-        const br = Number(s.bitrate) || 0;
-        if (!best || br > best.br) best = { url, br };
-      }
+      const usable = streams
+        .filter((s) => s?.url && String(s.mimeType || s.type || "").startsWith("audio"))
+        .map((s) => ({ url: String(s.url), bitrate: Number(s.bitrate) || 0 }))
+        .sort((a, b) => b.bitrate - a.bitrate);
+      const best = usable[0];
       if (!best) throw new Error("no audio stream");
-      onProbe?.(label, true, `bitrate ${(best.br / 1000).toFixed(0)}kbps`);
-      return best.url;
+      const streamHost = new URL(best.url).host;
+      const proxy = streamHost === new URL(host).host;
+      onProbe?.(label, true, `bitrate ${(best.bitrate / 1000).toFixed(0)}kbps${proxy ? " · local proxy" : ""}`);
+      return { ...best, host, kind, proxy };
     } catch (e: any) {
       onProbe?.(label, false, String(e?.message || e));
       throw e;
     }
   });
-  try { return await Promise.any(attempts); } catch { return null; }
+
+  const settled = await Promise.allSettled(attempts);
+  const candidates = settled
+    .filter((r): r is PromiseFulfilledResult<Candidate> => r.status === "fulfilled")
+    .map((r) => r.value)
+    .sort((a, b) => {
+      const score = (c: Candidate) => c.proxy && c.kind === "invidious" ? 0 : c.proxy ? 1 : c.kind === "invidious" ? 2 : 3;
+      return score(a) - score(b) || b.bitrate - a.bitrate;
+    });
+  if (!candidates.length) return null;
+
+  // Probe a tiny byte range with fetch (CORS mode). Only a URL that the page
+  // can read is suitable for a real analyser; an uncheckable direct URL is
+  // retained as a last-resort playback fallback, rather than being preferred.
+  const corsReadable = async (url: string): Promise<boolean> => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 2800);
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        headers: { Range: "bytes=0-1" },
+        signal: controller.signal,
+      });
+      const contentType = response.headers.get("content-type") || "";
+      const validType = !contentType || contentType.startsWith("audio/") || contentType === "application/octet-stream";
+      const ok = (response.status === 200 || response.status === 206) && validType;
+      try { await response.body?.cancel(); } catch { /* response was only a CORS probe */ }
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+
+  const probes = await Promise.all(candidates.slice(0, 8).map(async (candidate) => ({
+    candidate,
+    readable: await corsReadable(candidate.url),
+  })));
+  const readable = probes.find((probe) => probe.readable)?.candidate;
+  if (readable) {
+    onProbe?.(`cors:${new URL(readable.url).host}`, true, "CORS-readable audio · live spectrum available");
+    return readable.url;
+  }
+
+  const fallback = candidates[0];
+  onProbe?.(`cors:${new URL(fallback.url).host}`, false, "no CORS-readable stream found; playback may work without spectrum data");
+  return fallback.url;
 }
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
