@@ -4606,6 +4606,7 @@ npm start`}</pre>
   /* ---------- shell ---------- */
   return (
     <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
+      <h1 className="sr-only">SubhuMusic Web — Free Online Music Player</h1>
       <audio
         ref={audioRef}
         preload="auto"
