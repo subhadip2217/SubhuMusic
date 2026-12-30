@@ -458,8 +458,9 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<AudioNode | null>(null);
-  // "capture" keeps mobile audio on the native element output; "element"
-  // routes the element through Web Audio when captureStream is unavailable.
+  // Mobile audio always stays on the native HTMLMediaElement output. Its
+  // captureStream is used only as a read-only tap for the visualizer. Desktop
+  // can safely route the media element through Web Audio.
   const mediaSourceKindRef = useRef<"capture" | "element" | null>(null);
   // Zero-gain analyser output used only for the mobile captureStream tap.
   const visualizerGainRef = useRef<GainNode | null>(null);
@@ -644,13 +645,12 @@ function AppMain() {
 
       let source = mediaSourceRef.current;
       if (!source) {
-        // Prefer a captureStream tap on mobile so the native media element
-        // remains audible even if Android later suspends Web Audio in the
-        // background. Some mobile Chrome builds do not expose captureStream()
-        // on audio elements (or expose it before its audio track exists), so
-        // fall back to a normal MediaElementAudioSourceNode instead of
-        // permanently disabling the visualiser.
         if (mobile) {
+          // Never route the real Android playback element through Web Audio:
+          // Chrome may suspend that graph when the tab is backgrounded, which
+          // can stop audible playback. captureStream() may initially return an
+          // empty stream while load() is still resolving, so wait for a live
+          // audio track and let loadeddata/canplay/playing retry the tap.
           try {
             const media = audio as HTMLAudioElement & {
               captureStream?: () => MediaStream;
@@ -658,14 +658,24 @@ function AppMain() {
               webkitCaptureStream?: () => MediaStream;
             };
             const capture = media.captureStream || media.mozCaptureStream || media.webkitCaptureStream;
-            const stream = capture?.call(audio);
-            if (stream?.getAudioTracks().length) {
-              source = ctx.createMediaStreamSource(stream);
-              mediaSourceKindRef.current = "capture";
+            if (!capture) {
+              setVisualizerLive(false);
+              return;
             }
-          } catch { /* use the media-element fallback below */ }
-        }
-        if (!source) {
+            const stream = capture.call(audio);
+            const liveAudioTracks = stream.getAudioTracks().filter((track) => track.readyState === "live");
+            if (!liveAudioTracks.length) {
+              setVisualizerLive(false);
+              return;
+            }
+            source = ctx.createMediaStreamSource(stream);
+            mediaSourceKindRef.current = "capture";
+          } catch {
+            // Keep native playback untouched if stream capture is unavailable.
+            setVisualizerLive(false);
+            return;
+          }
+        } else {
           source = ctx.createMediaElementSource(audio);
           mediaSourceKindRef.current = "element";
         }
@@ -1844,6 +1854,9 @@ function AppMain() {
     consecErrorsRef.current = 0;
     const cur = currentRef.current;
     if (cur) recordHistory(resolveLocal(cur));
+    try {
+      if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+    } catch { /* Media Session is optional */ }
     ensureAnalyser();
     audioCtxRef.current?.resume().catch(() => {});
     if (settings.sleepDefault > 0 && !defaultSleepAppliedRef.current) {
@@ -3986,6 +3999,8 @@ npm start`}</pre>
         loop={false}
         onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
         onPlaying={onPlaying}
+        onLoadedData={() => { if (!embedModeRef.current) ensureAnalyser(); }}
+        onCanPlay={() => { if (!embedModeRef.current) ensureAnalyser(); }}
         onPause={(e) => {
           // Keep Android's lock-screen media controls in sync even when Chrome
           // or the operating system pauses the native audio element.
