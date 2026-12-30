@@ -311,6 +311,15 @@ function AppMain() {
   const videoFrameTrackRef = useRef<string | null>(null);
   const [videoFrameRect, setVideoFrameRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const [visualizerPipOpen, setVisualizerPipOpen] = useState(false);
+  // Small floating visualizer for browsers without Document PiP (mobile
+  // Chrome/Safari, Firefox): an in-page draggable card. videoPipActive
+  // means the card's canvas is instead shown in a system PiP window via
+  // canvas.captureStream() → <video>, so the card itself is hidden.
+  const [floatingVizOpen, setFloatingVizOpen] = useState(false);
+  const [videoPipActive, setVideoPipActive] = useState(false);
+  const [floatingVizPos, setFloatingVizPos] = useState<{ x: number; y: number } | null>(null);
+  const floatingCanvasRef = useRef<HTMLCanvasElement>(null);
+  const floatingVideoRef = useRef<HTMLVideoElement>(null);
 
   const [playerOpen, setPlayerOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -693,7 +702,7 @@ function AppMain() {
     if (embedModeRef.current) return;
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
-    if (mobile && (!settings.visualizer || (!playerOpen && !visualizerPipOpen))) {
+    if (mobile && (!settings.visualizer || (!playerOpen && !visualizerPipOpen && !floatingVizOpen))) {
       if (analyserRef.current) detachAnalyser();
       return;
     }
@@ -865,7 +874,7 @@ function AppMain() {
     } catch {
       setVisualizerLive(false);
     }
-  }, [detachAnalyser, ensureAudioContext, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen]);
+  }, [detachAnalyser, ensureAudioContext, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen, floatingVizOpen]);
   ensureAnalyserRef.current = ensureAnalyser;
 
   // Last-resort recovery used by the draw-loop watchdog: resume a frozen
@@ -1243,7 +1252,7 @@ function AppMain() {
       // desktop graph freezes the same way when the tab/OS interrupts it.
       void resumeAudioContext();
       const audio = audioRef.current;
-      if (!document.hidden && (playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
+      if (!document.hidden && (playerOpen || visualizerPipOpen || floatingVizOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
         ensureAnalyser();
       }
       if (!document.hidden && audio && !audio.paused && !audio.ended) {
@@ -1263,18 +1272,18 @@ function AppMain() {
       window.removeEventListener("pageshow", handlePageShow);
       window.removeEventListener("focus", handleFocus);
     };
-  }, [ensureAnalyser, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen]);
+  }, [ensureAnalyser, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen, floatingVizOpen]);
 
   useEffect(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     if (!mobile) return;
     const audio = audioRef.current;
-    if ((playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
+    if ((playerOpen || visualizerPipOpen || floatingVizOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
       ensureAnalyser();
-    } else if ((!playerOpen && !visualizerPipOpen) || !settings.visualizer) {
+    } else if ((!playerOpen && !visualizerPipOpen && !floatingVizOpen) || !settings.visualizer) {
       if (analyserRef.current) detachAnalyser();
     }
-  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
+  }, [playerOpen, visualizerPipOpen, floatingVizOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
 
   // A media element can expose its captured track (mobile) or become
   // CORS-readable (desktop) slightly AFTER the first readiness events, and
@@ -1286,14 +1295,14 @@ function AppMain() {
   // paused at effect time: building the graph while paused is harmless
   // and means it's already correct when play() lands.
   useEffect(() => {
-    if (!settings.visualizer || (!playerOpen && !visualizerPipOpen)) return;
+    if (!settings.visualizer || (!playerOpen && !visualizerPipOpen && !floatingVizOpen)) return;
     const timers = [0, 150, 400, 900, 1800, 3000].map((delay) =>
       window.setTimeout(() => {
         if (!embedModeRef.current) ensureAnalyserRef.current();
       }, delay)
     );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
-  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying]);
+  }, [playerOpen, visualizerPipOpen, floatingVizOpen, settings.visualizer, current?.id, isPlaying]);
 
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
@@ -2868,6 +2877,268 @@ function AppMain() {
     };
   }, [visualizerPipOpen, settings.visualizer, settings.visualizerStyle, settings.visualizerColor, isPlaying, accent, dynamicColor, current?.id]);
 
+  /* ---------- floating visualizer (mobile/no-Document-PiP fallback) ---------- */
+  // Draws into a fixed 640×360 canvas that is BOTH the in-page floating
+  // card and the source for canvas.captureStream() system PiP, so one
+  // loop serves both. Fixed internal resolution (no DOM rect needed)
+  // keeps frames flowing while the card is hidden behind a system PiP.
+  useEffect(() => {
+    if (!floatingVizOpen || !settings.visualizer) return;
+    const BAR_COUNT = 24;
+    const FRAME_INTERVAL = 1000 / (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 18 : 30);
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    const levels = new Float32Array(BAR_COUNT);
+    const peaks = new Float32Array(BAR_COUNT);
+    let frequencyData = new Uint8Array(0);
+    let activeAnalyser: AnalyserNode | null = null;
+    let raf = 0;
+    let lastFrameAt = 0;
+    let silentSince = 0;
+
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const frameAt = performance.now();
+      if (frameAt - lastFrameAt < FRAME_INTERVAL) return;
+      lastFrameAt = frameAt;
+      const canvas = floatingCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      const center = h * 0.51;
+      const maxBarHeight = h * 0.46;
+      const audio = audioRef.current;
+      const audioPlaying = !!audio && !audio.paused && !audio.ended && !embedModeRef.current;
+      const analyser = analyserRef.current;
+      if (analyser && analyser !== activeAnalyser) {
+        activeAnalyser = analyser;
+        frequencyData = new Uint8Array(analyser.frequencyBinCount);
+      }
+      if (analyser && audioPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
+
+      ctx.clearRect(0, 0, w, h);
+      const glow = ctx.createRadialGradient(w * 0.5, center, 2, w * 0.5, center, w * 0.62);
+      glow.addColorStop(0, rgba(accent, 0.16));
+      glow.addColorStop(1, rgba(accent, 0));
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, w, h);
+
+      const vizAccent = settings.visualizerColor === "White" ? "#ffffff" : (settings.visualizerColor === "Cover" && dynamicColor ? dynamicColor : accent);
+      const gradient = ctx.createLinearGradient(0, center - maxBarHeight, 0, center + maxBarHeight);
+      if (settings.visualizerColor === "Spectrum") {
+        gradient.addColorStop(0, "#ff729c");
+        gradient.addColorStop(0.25, "#ffc86b");
+        gradient.addColorStop(0.5, "#69d7ac");
+        gradient.addColorStop(0.75, "#63c9ff");
+        gradient.addColorStop(1, "#b99aff");
+      } else {
+        gradient.addColorStop(0, "#ffffff");
+        gradient.addColorStop(0.2, vizAccent);
+        gradient.addColorStop(0.55, rgba(vizAccent, 0.78));
+        gradient.addColorStop(1, rgba(vizAccent, 0.16));
+      }
+      const totalWidth = Math.min(w - 56, 1080);
+      const left = Math.max(28, (w - totalWidth) / 2);
+      const gap = Math.max(2, totalWidth / BAR_COUNT * 0.24);
+      const barWidth = Math.max(2, (totalWidth - gap * (BAR_COUNT - 1)) / BAR_COUNT);
+      const sampleRate = analyser?.context.sampleRate || 48000;
+      const binHz = sampleRate / (analyser?.fftSize || 2048);
+      const minHz = 35;
+      const maxHz = Math.min(16000, sampleRate * 0.46);
+      let sampledPeak = 0;
+      for (let i = 0; i < BAR_COUNT; i++) {
+        let target = 0.025;
+        if (analyser && audioPlaying && frequencyData.length) {
+          const startHz = minHz * Math.pow(maxHz / minHz, i / BAR_COUNT);
+          const endHz = minHz * Math.pow(maxHz / minHz, (i + 1) / BAR_COUNT);
+          const start = Math.max(1, Math.min(frequencyData.length - 1, Math.floor(startHz / binHz)));
+          const end = Math.max(start + 1, Math.min(frequencyData.length, Math.ceil(endHz / binHz)));
+          let squareSum = 0;
+          let peak = 0;
+          let samples = 0;
+          for (let bin = start; bin < end; bin++) {
+            const value = frequencyData[bin];
+            squareSum += value * value;
+            if (value > peak) peak = value;
+            samples++;
+          }
+          const rms = samples ? Math.sqrt(squareSum / samples) : 0;
+          const raw = Math.max(0, Math.min(1, (peak * 0.28 + rms * 0.72) / 255));
+          if (peak > sampledPeak) sampledPeak = peak;
+          target = Math.pow(raw, 0.78);
+        } else {
+          target = 0.018;
+        }
+        const attack = target > levels[i] ? 0.62 : 0.20;
+        levels[i] += (target - levels[i]) * (reducedMotion ? 1 : attack);
+        peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.028));
+      }
+
+      // Same silent-graph watchdog as the other draw loops.
+      if (analyser && audioPlaying && audio && audio.readyState >= 2) {
+        if (analyser.context.state !== "running") {
+          silentSince = 0;
+          recoverAnalyserRef.current();
+        } else if (sampledPeak > 0) {
+          silentSince = 0;
+        } else {
+          if (!silentSince) silentSince = frameAt;
+          const src = audio.currentSrc || "";
+          const readable = !src || src.startsWith(window.location.origin) || src.startsWith("blob:") || audio.crossOrigin === "anonymous";
+          if (readable && frameAt - silentSince > 3000) {
+            silentSince = frameAt;
+            recoverAnalyserRef.current();
+          }
+        }
+      } else {
+        silentSince = 0;
+      }
+
+      const style = settings.visualizerStyle;
+      ctx.globalAlpha = 0.92;
+      ctx.strokeStyle = gradient;
+      ctx.fillStyle = gradient;
+      if (style === "Wave") {
+        ctx.beginPath();
+        for (let i = 0; i < BAR_COUNT; i++) {
+          const x = left + (i / (BAR_COUNT - 1)) * totalWidth;
+          const y = center - Math.max(3, levels[i] * maxBarHeight);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.shadowColor = vizAccent;
+        ctx.shadowBlur = 12;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      } else if (style === "Ring") {
+        const baseRadius = Math.min(w, h) * 0.22;
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        for (let i = 0; i < BAR_COUNT; i++) {
+          const angle = (i / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
+          const bar = Math.max(3, levels[i] * maxBarHeight * 0.55);
+          ctx.save();
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.roundRect(-Math.max(1.5, barWidth * 0.32), -baseRadius - bar, Math.max(3, barWidth * 0.64), bar, 3);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
+      } else if (style === "Pulse") {
+        const average = levels.reduce((sum, value) => sum + value, 0) / BAR_COUNT;
+        const radius = Math.min(w, h) * (0.14 + average * 0.25);
+        ctx.save();
+        ctx.shadowColor = vizAccent;
+        ctx.shadowBlur = isPlaying ? 28 : 8;
+        ctx.beginPath();
+        ctx.arc(w / 2, h / 2, radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else {
+        ctx.fillStyle = rgba(vizAccent, 0.25);
+        ctx.fillRect(left, center, totalWidth, 1);
+        if (style === "Glow") {
+          ctx.shadowColor = vizAccent;
+          ctx.shadowBlur = 14;
+        }
+        for (let i = 0; i < BAR_COUNT; i++) {
+          const height = Math.max(4, levels[i] * maxBarHeight);
+          const x = left + i * (barWidth + gap);
+          const radius = Math.min(barWidth / 2, 5);
+          ctx.globalAlpha = 0.92;
+          ctx.fillStyle = gradient;
+          ctx.beginPath();
+          ctx.roundRect(x, center - height, barWidth, height, radius);
+          ctx.fill();
+          ctx.globalAlpha = 0.52;
+          ctx.beginPath();
+          ctx.roundRect(x, center + 7, barWidth, Math.max(3, height * 0.66), radius);
+          ctx.fill();
+          if (style === "Bars") {
+            const peakY = center - Math.max(5, peaks[i] * maxBarHeight) - 4;
+            ctx.globalAlpha = 0.72;
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(x, peakY, barWidth, 2);
+          }
+        }
+        ctx.shadowBlur = 0;
+      }
+      ctx.globalAlpha = 1;
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [floatingVizOpen, settings.visualizer, settings.visualizerStyle, settings.visualizerColor, isPlaying, accent, dynamicColor, current?.id]);
+
+  function closeFloatingViz() {
+    setFloatingVizOpen(false);
+    setVideoPipActive(false);
+    try { floatingVideoRef.current?.pause(); } catch { /* already paused */ }
+    if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => { /* already exited */ });
+  }
+
+  // Try to promote the floating canvas to a real system PiP window
+  // (video PiP via captureStream). Works in desktop Chrome/Firefox and
+  // on some mobile Chrome builds; where it isn't allowed we keep the
+  // in-page card and say so instead of failing silently.
+  async function tryFloatingVideoPip() {
+    const canvas = floatingCanvasRef.current;
+    const video = floatingVideoRef.current;
+    const capture = (canvas as (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }) | null)?.captureStream;
+    const requestPiP = (video as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<void> }) | null)?.requestPictureInPicture;
+    if (!canvas || !video || !capture || !requestPiP || document.pictureInPictureEnabled === false) {
+      showToast("System picture-in-picture isn't available in this browser — the floating player stays on screen inside SubhuMusic.");
+      return;
+    }
+    try {
+      if (!video.srcObject) video.srcObject = capture.call(canvas, 30);
+      await video.play();
+      await requestPiP.call(video);
+      setVideoPipActive(true);
+    } catch {
+      setVideoPipActive(false);
+      showToast("Couldn't open a system PiP window here — the floating player will stay on screen inside SubhuMusic.");
+    }
+  }
+
+  useEffect(() => {
+    const video = floatingVideoRef.current;
+    if (!video) return;
+    const onChange = () => setVideoPipActive(document.pictureInPictureElement === video);
+    video.addEventListener("pictureinpicturechange", onChange);
+    return () => video.removeEventListener("pictureinpicturechange", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!settings.visualizer && floatingVizOpen) closeFloatingViz();
+    // closeFloatingViz stable enough for this one-shot reaction
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.visualizer]);
+
+  const startFloatingDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    const card = e.currentTarget.closest(".floating-viz") as HTMLElement | null;
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const offsetY = e.clientY - rect.top;
+    const onMove = (mv: PointerEvent) => {
+      const x = Math.min(Math.max(0, mv.clientX - offsetX), Math.max(0, window.innerWidth - card.offsetWidth));
+      const y = Math.min(Math.max(0, mv.clientY - offsetY), Math.max(0, window.innerHeight - card.offsetHeight));
+      setFloatingVizPos({ x, y });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   /* ---------- queue helpers ---------- */
   const moveInQueue = (from: number, to: number) => {
     if (from === to) return;
@@ -3479,18 +3750,30 @@ npm start`}</pre>
       return;
     }
 
+    // In-page floating card (mobile Chrome/Safari, Firefox): second tap closes it.
+    if (floatingVizOpen) {
+      closeFloatingViz();
+      return;
+    }
+
     const pipApi = (window as Window & {
       documentPictureInPicture?: {
         requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
       };
     }).documentPictureInPicture;
 
-    if (!pipApi) {
-      showToast("Floating visualizer needs a browser with Document Picture-in-Picture support.");
-      return;
-    }
     if (!settings.visualizer) {
       showToast("Turn on Audio visualizer in Settings first.");
+      return;
+    }
+
+    if (!pipApi) {
+      // No Document PiP on this browser (e.g. mobile Chrome) — open the
+      // small in-page floating visualizer instead of giving up. It floats
+      // over the whole web player and can be dragged anywhere; its PiP
+      // button tries a true system PiP window where supported.
+      setFloatingVizOpen(true);
+      showToast("Floating visualizer on — drag it anywhere. Tap PiP on it for a system picture-in-picture window.");
       return;
     }
 
@@ -4006,9 +4289,9 @@ npm start`}</pre>
                         <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
                           {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
                         </span>
-                        <button className={`icon-btn visualizer-pip-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} aria-label={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} onClick={() => void toggleVisualizerPiP()}>
-                          <Ic n={visualizerPipOpen ? "close" : "pip"} s={16} />
-                          <span>{visualizerPipOpen ? "Close PiP" : "Picture in picture"}</span>
+                        <button className={`icon-btn visualizer-pip-btn ${visualizerPipOpen || floatingVizOpen ? "on" : ""}`} title={visualizerPipOpen || floatingVizOpen ? "Close floating visualizer" : "Open floating visualizer"} aria-label={visualizerPipOpen || floatingVizOpen ? "Close floating visualizer" : "Open floating visualizer"} onClick={() => void toggleVisualizerPiP()}>
+                          <Ic n={visualizerPipOpen || floatingVizOpen ? "close" : "pip"} s={16} />
+                          <span>{visualizerPipOpen || floatingVizOpen ? "Close PiP" : "Picture in picture"}</span>
                         </button>
                       </div>
                     </div>
@@ -4299,6 +4582,10 @@ npm start`}</pre>
         }}
         onError={() => void onError()}
       />
+      {/* Hidden video that carries the floating visualizer canvas into a
+          system PiP window (canvas.captureStream → requestPictureInPicture)
+          on browsers without Document PiP, e.g. mobile Chrome. */}
+      <video ref={floatingVideoRef} muted playsInline hidden aria-hidden="true" />
       {embedSrc && (
         <iframe
           ref={embedIframeRef}
@@ -4419,6 +4706,44 @@ npm start`}</pre>
             <button className="icon-btn hide-mobile" title="Open player" onClick={() => setPlayerOpen(true)}><span style={{ display: "grid", transform: "rotate(180deg)" }}><Ic n="chevDown" s={21} /></span></button>
           </div>
         </div>
+      )}
+
+      {floatingVizOpen && settings.visualizer && current && (
+        <section
+          className={`floating-viz${videoPipActive ? " floating-viz-hidden" : ""}`}
+          style={floatingVizPos ? { left: floatingVizPos.x, top: floatingVizPos.y, right: "auto", bottom: "auto" } : undefined}
+          aria-label="Floating audio visualizer"
+        >
+          <div className="floating-viz-head" onPointerDown={startFloatingDrag}>
+            <div className="floating-viz-title">
+              <b>{current.title}</b>
+              <span>{current.artist}</span>
+            </div>
+            <div className="floating-viz-actions">
+              <button className="icon-btn" title="Open system picture-in-picture (floats over other apps)" aria-label="Open system picture-in-picture" onClick={() => void tryFloatingVideoPip()}><Ic n="pip" s={16} /></button>
+              <button className="icon-btn" title="Close floating visualizer" aria-label="Close floating visualizer" onClick={() => closeFloatingViz()}><Ic n="close" s={16} /></button>
+            </div>
+          </div>
+          <canvas ref={floatingCanvasRef} width={640} height={360} aria-hidden="true" />
+          <input
+            className="seek floating-viz-seek"
+            type="range" min={0} max={duration || current.duration || 0} step={0.1}
+            value={Math.min(curTime, duration || current.duration || 0)}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (embedModeRef.current) { embedSend("seekTo", [v, true]); setCurTime(v); }
+              else if (audioRef.current) audioRef.current.currentTime = v;
+            }}
+            aria-label="Seek"
+          />
+          <div className="floating-viz-controls">
+            <button className="icon-btn" title="Previous" aria-label="Previous" onClick={handlePrev}><Ic n="prev" s={20} /></button>
+            <button className="play-main" title={isPlaying ? "Pause" : "Play"} aria-label={isPlaying ? "Pause" : "Play"} onClick={togglePlay}><Ic n={isPlaying ? "pause" : "play"} s={20} /></button>
+            <button className="icon-btn" title="Next" aria-label="Next" onClick={handleNext}><Ic n="next" s={20} /></button>
+            <span className={`floating-viz-live${visualizerLive ? "" : " standby"}`}>{visualizerLive ? "LIVE" : "STANDBY"}</span>
+            <span className="floating-viz-time">{fmtTime(curTime)} / {fmtTime(duration || current.duration || 0)}</span>
+          </div>
+        </section>
       )}
 
       <nav className={`bottom-nav nav-labels-${settings.navLabels.toLowerCase()}`}>
