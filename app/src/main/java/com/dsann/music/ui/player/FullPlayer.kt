@@ -638,6 +638,9 @@ fun FullPlayerScreen(
             onCollapse()
             activity.showArtistPage(artistId, artistName)
         },
+        onPictureInPictureClick = {
+            activity.requestVisualizerPictureInPicture()
+        },
         dragModifier = dragModifier,
         modifier = modifier
     )
@@ -695,6 +698,7 @@ fun FullPlayer(
     visualizerColor: String = "Accent",
     onProviderSelected: (String) -> Unit,
     onArtistClick: (String?, String) -> Unit = { _, _ -> },
+    onPictureInPictureClick: () -> Unit = {},
     dragModifier: Modifier = Modifier,
     modifier: Modifier = Modifier
 ) {
@@ -880,7 +884,17 @@ fun FullPlayer(
                     color = contentSecondary
                 )
 
-                Spacer(modifier = Modifier.size(48.dp))
+                IconButton(
+                    onClick = onPictureInPictureClick,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_picture_in_picture),
+                        contentDescription = "Picture in picture visualizer",
+                        tint = contentColor.copy(alpha = 0.8f),
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
 
             // Parent adds status-bar inset and 12dp vertical padding before this column.

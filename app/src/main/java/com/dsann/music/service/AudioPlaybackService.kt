@@ -104,6 +104,7 @@ class AudioPlaybackService : MediaSessionService() {
         
         const val ACTION_PLAY = "com.dsann.music.ACTION_PLAY"
         const val ACTION_PAUSE = "com.dsann.music.ACTION_PAUSE"
+        const val ACTION_TOGGLE_PLAYBACK = "com.dsann.music.ACTION_TOGGLE_PLAYBACK"
         const val ACTION_PREVIOUS = "com.dsann.music.ACTION_PREVIOUS"
         const val ACTION_NEXT = "com.dsann.music.ACTION_NEXT"
         const val ACTION_TOGGLE_LOOP = "com.dsann.music.ACTION_TOGGLE_LOOP"
@@ -880,6 +881,7 @@ class AudioPlaybackService : MediaSessionService() {
         when (action) {
             ACTION_PLAY -> play()
             ACTION_PAUSE -> pause()
+            ACTION_TOGGLE_PLAYBACK -> if (isPlaying()) pause() else play()
             ACTION_PREVIOUS -> playPrevious()
             ACTION_NEXT -> playNext()
             ACTION_TOGGLE_LOOP -> {

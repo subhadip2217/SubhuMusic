@@ -5,6 +5,9 @@ package com.dsann.music
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -16,6 +19,8 @@ import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.Rational
+import android.widget.Toast
 import android.view.View
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -99,6 +104,9 @@ import com.dsann.music.ui.AudioFormatChoiceDialogHost
 import com.dsann.music.ui.PlayerBottomSheetCompose
 import com.dsann.music.ui.SettingsScreenContent
 import com.dsann.music.ui.SettingsViewModel
+import com.dsann.music.ui.player.CinematicVisualizerSheet
+import com.dsann.music.ui.player.FloatingVisualizerCard
+import com.dsann.music.ui.player.PictureInPictureVisualizerContent
 import com.dsann.music.ui.player.TopAudioVisualizerPill
 import androidx.compose.ui.graphics.Color
 import com.dsann.music.ui.TagEditorScreenEntryPoint
@@ -138,6 +146,15 @@ class MainActivity : AppCompatActivity() {
     lateinit var updateManager: UpdateManager
 
     var isBottomNavVisible by mutableStateOf(true)
+        private set
+
+    // Web-style cinematic visualizer state. Kept on the activity (not in a
+    // composable) so PiP callbacks (onUserLeaveHint / params) can see it.
+    var cinematicVisualizerOpen by mutableStateOf(false)
+
+    var floatingVisualizerOpen by mutableStateOf(false)
+
+    var isInPictureInPictureModeState by mutableStateOf(false)
         private set
 
     fun hideBottomNavWithAnimation() {
@@ -208,6 +225,8 @@ class MainActivity : AppCompatActivity() {
             val playerBackgroundColor by playerViewModel.playerBackgroundColor.collectAsStateWithLifecycle()
             val dynamicAlbumColor = if (currentSong != null) playerBackgroundColor else null
             val isPlaying by playerViewModel.isPlaying.collectAsStateWithLifecycle()
+            val currentPositionMs by playerViewModel.currentPosition.collectAsStateWithLifecycle()
+            val durationMs by playerViewModel.duration.collectAsStateWithLifecycle()
             val visualizerLevels by PlaybackAudioVisualizer.levels.collectAsStateWithLifecycle()
             val topVisualizerSettings: SettingsViewModel =
                 androidx.lifecycle.viewmodel.compose.viewModel(viewModelStoreOwner = this@MainActivity)
@@ -238,6 +257,12 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val isPlayerExpanded by playerViewModel.isPlayerExpanded.collectAsStateWithLifecycle()
+
+                // Keep PiP params (auto-enter + play/pause action icon) in sync
+                // with the visualizer sheet, the full player and playback state.
+                LaunchedEffect(isPlaying, cinematicVisualizerOpen, isPlayerExpanded, currentSong) {
+                    updateVisualizerPipParams()
+                }
 
                 var editingSong by remember { mutableStateOf<SongItem?>(null) }
                 val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -675,6 +700,96 @@ class MainActivity : AppCompatActivity() {
                         )
                         AudioFormatChoiceDialogHost()
 
+                        // Web-style cinematic visualizer, opened by tapping the
+                        // mini top pill. Full-window overlay so the same content
+                        // can shrink into the system PiP window untouched.
+                        if (cinematicVisualizerOpen) {
+                            currentSong?.let { song ->
+                                CinematicVisualizerSheet(
+                                    title = song.title,
+                                    artist = song.artist,
+                                    artworkUri = song.getAlbumArtUri(),
+                                    levels = visualizerLevels,
+                                    isPlaying = isPlaying,
+                                    visualizerStyle = topVisualizerStyle,
+                                    visualizerColor = topVisualizerColor,
+                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    coverColor = Color(playerBackgroundColor),
+                                    currentPositionMs = currentPositionMs,
+                                    durationMs = durationMs,
+                                    onSeekTo = { playerViewModel.seekTo(it) },
+                                    onPlayPauseClick = {
+                                        if (isPlaying) playerViewModel.pauseAudio() else playerViewModel.playAudio()
+                                    },
+                                    onPreviousClick = { playerViewModel.playPreviousSong() },
+                                    onNextClick = { playerViewModel.playNextSong(force = true) },
+                                    onClose = { cinematicVisualizerOpen = false },
+                                    onPictureInPictureClick = { requestVisualizerPictureInPicture() },
+                                    modifier = Modifier.fillMaxSize().zIndex(60f)
+                                )
+                            }
+                        }
+
+                        // In-app floating visualizer: the mobile fallback used
+                        // whenever the device cannot open a system PiP window.
+                        if (floatingVisualizerOpen) {
+                            currentSong?.let { song ->
+                                FloatingVisualizerCard(
+                                    title = song.title,
+                                    artist = song.artist,
+                                    artworkUri = song.getAlbumArtUri(),
+                                    levels = visualizerLevels,
+                                    isPlaying = isPlaying,
+                                    visualizerStyle = topVisualizerStyle,
+                                    visualizerColor = topVisualizerColor,
+                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    coverColor = Color(playerBackgroundColor),
+                                    currentPositionMs = currentPositionMs,
+                                    durationMs = durationMs,
+                                    onSeekTo = { playerViewModel.seekTo(it) },
+                                    onPlayPauseClick = {
+                                        if (isPlaying) playerViewModel.pauseAudio() else playerViewModel.playAudio()
+                                    },
+                                    onPreviousClick = { playerViewModel.playPreviousSong() },
+                                    onNextClick = { playerViewModel.playNextSong(force = true) },
+                                    onClose = { floatingVisualizerOpen = false },
+                                    onPictureInPictureClick = { requestVisualizerPictureInPicture() },
+                                    modifier = Modifier.fillMaxSize().zIndex(55f)
+                                )
+                            }
+                        }
+
+                        // Compact web-style visualizer inside the system PiP window.
+                        if (isInPictureInPictureModeState) {
+                            val pipSong = currentSong
+                            if (pipSong != null) {
+                                PictureInPictureVisualizerContent(
+                                    title = pipSong.title,
+                                    artist = pipSong.artist,
+                                    artworkUri = pipSong.getAlbumArtUri(),
+                                    levels = visualizerLevels,
+                                    isPlaying = isPlaying,
+                                    visualizerStyle = topVisualizerStyle,
+                                    visualizerColor = topVisualizerColor,
+                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    coverColor = Color(playerBackgroundColor),
+                                    onPlayPauseClick = {
+                                        if (isPlaying) playerViewModel.pauseAudio() else playerViewModel.playAudio()
+                                    },
+                                    onPreviousClick = { playerViewModel.playPreviousSong() },
+                                    onNextClick = { playerViewModel.playNextSong(force = true) },
+                                    modifier = Modifier.fillMaxSize().zIndex(70f)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color(0xFF06060B))
+                                        .zIndex(70f)
+                                )
+                            }
+                        }
+
                         AnimatedVisibility(
                             visible = topVisualizerEnabled && currentSong != null &&
                                 (!topVisualizerHideOnSearch || !topVisualizerSearchActive),
@@ -698,7 +813,8 @@ class MainActivity : AppCompatActivity() {
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
-                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null
+                                    backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null,
+                                    onPillClick = { cinematicVisualizerOpen = true }
                                 )
                             }
                         }
@@ -919,6 +1035,129 @@ class MainActivity : AppCompatActivity() {
                 Manifest.permission.WRITE_EXTERNAL_STORAGE,
                 Manifest.permission.RECORD_AUDIO
             )
+        }
+    }
+
+    fun isPictureInPictureSupported(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun visualizerPipServiceIntent(action: String): PendingIntent {
+        val intent = Intent(this, AudioPlaybackService::class.java).apply { this.action = action }
+        val requestCode = when (action) {
+            AudioPlaybackService.ACTION_PREVIOUS -> 4101
+            AudioPlaybackService.ACTION_NEXT -> 4102
+            else -> 4103
+        }
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildVisualizerPipParams(autoEnter: Boolean): PictureInPictureParams {
+        val playing = playerViewModel.isPlaying.value
+        val previousAction = RemoteAction(
+            android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_skip_previous),
+            "Previous",
+            "Previous track",
+            visualizerPipServiceIntent(AudioPlaybackService.ACTION_PREVIOUS)
+        )
+        val playPauseAction = RemoteAction(
+            android.graphics.drawable.Icon.createWithResource(this, if (playing) R.drawable.ic_pause else R.drawable.ic_play),
+            if (playing) "Pause" else "Play",
+            if (playing) "Pause" else "Play",
+            visualizerPipServiceIntent(AudioPlaybackService.ACTION_TOGGLE_PLAYBACK)
+        )
+        val nextAction = RemoteAction(
+            android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_skip_next),
+            "Next",
+            "Next track",
+            visualizerPipServiceIntent(AudioPlaybackService.ACTION_NEXT)
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(listOf(previousAction, playPauseAction, nextAction))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Home auto-enter (Android 12+) while the sheet/player is open.
+            builder.setAutoEnterEnabled(autoEnter)
+        }
+        return builder.build()
+    }
+
+    private fun updateVisualizerPipParams() {
+        if (!isPictureInPictureSupported()) return
+        val autoEnter = cinematicVisualizerOpen || playerViewModel.isPlayerExpanded.value
+        try {
+            setPictureInPictureParams(buildVisualizerPipParams(autoEnter))
+        } catch (_: Exception) {
+            // Device refused the params; the in-app floating visualizer stays available.
+        }
+    }
+
+    /**
+     * Opens the web-style visualizer in a system picture-in-picture window,
+     * like the web player's PiP button. Devices/OEMs that cannot (pre-Android
+     * 8, no PiP feature, or the system refuses the transition) fall back to
+     * the draggable in-app floating visualizer, so mobile always gets a
+     * floating visualizer one way or another.
+     */
+    fun requestVisualizerPictureInPicture() {
+        if (!isPictureInPictureSupported()) {
+            showFloatingVisualizerFallback(
+                "Picture-in-picture isn't supported on this device, so the floating visualizer opened in the app instead."
+            )
+            return
+        }
+        try {
+            val entered = enterPictureInPictureMode(buildVisualizerPipParams(autoEnter = false))
+            if (entered) {
+                floatingVisualizerOpen = false
+            } else {
+                showFloatingVisualizerFallback(
+                    "Couldn't open picture-in-picture here — the floating visualizer will stay on screen inside SubhuMusic."
+                )
+            }
+        } catch (_: Exception) {
+            showFloatingVisualizerFallback(
+                "Couldn't open picture-in-picture here — the floating visualizer will stay on screen inside SubhuMusic."
+            )
+        }
+    }
+
+    private fun showFloatingVisualizerFallback(message: String) {
+        cinematicVisualizerOpen = false
+        floatingVisualizerOpen = true
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPictureInPictureModeState = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            updateVisualizerPipParams()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 12+ enters PiP itself via setAutoEnterEnabled(true) while
+        // the visualizer sheet/full player is open; older mobiles enter here.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            isPictureInPictureSupported() &&
+            (cinematicVisualizerOpen || playerViewModel.isPlayerExpanded.value) &&
+            playerViewModel.currentSong.value != null
+        ) {
+            try {
+                enterPictureInPictureMode(buildVisualizerPipParams(autoEnter = false))
+            } catch (_: Exception) {
+                // Normal backgrounding still applies; playback continues in the notification.
+            }
         }
     }
 
