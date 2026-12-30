@@ -486,6 +486,11 @@ function AppMain() {
   const visualizerRecoverAtRef = useRef(0);
   // Single pending retry for "capture stream has no live track yet".
   const captureRetryTimerRef = useRef<number | null>(null);
+  // Next-track preload (instant skip/transition): id of the track already
+  // seeded into the throwaway preload element, and that element itself.
+  const preloadedNextIdRef = useRef<string | null>(null);
+  const nextPreloadAudioRef = useRef<HTMLAudioElement | null>(null);
+  const warmedNextIdRef = useRef<string | null>(null);
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
   const directCorsAttemptRef = useRef(false);
@@ -945,6 +950,8 @@ function AppMain() {
     if (selected) {
       // Keep the refs in sync before media events can fire; onPlaying/onError
       // read these refs and must see the newly selected track immediately.
+      preloadedNextIdRef.current = null;
+      warmedNextIdRef.current = null;
       queueRef.current = finalList;
       qIndexRef.current = finalIdx;
       currentRef.current = selected;
@@ -1018,6 +1025,8 @@ function AppMain() {
     // starts it immediately, matching the IFrame Player API's documented
     // queueing behavior.
     if (embedModeRef.current && selected.source === "online" && selected.videoId && embedIframeRef.current?.contentWindow) {
+      preloadedNextIdRef.current = null;
+      warmedNextIdRef.current = null;
       currentRef.current = selected;
       qIndexRef.current = index;
       setPlaybackUi(true);
@@ -1044,6 +1053,8 @@ function AppMain() {
       return;
     }
 
+    preloadedNextIdRef.current = null;
+    warmedNextIdRef.current = null;
     currentRef.current = selected;
     qIndexRef.current = index;
     setPlaybackUi(true);
@@ -1928,6 +1939,73 @@ function AppMain() {
 
   togglePlayRef.current = togglePlay;
 
+  // Seed the NEXT track (queue-next, or the first autoplay recommendation)
+  // into a throwaway <audio> element while the current song plays — the
+  // same trick YT Music uses for instant skips/transitions. This warms
+  // the server-side stream resolve (and the serverless container) and
+  // buffers the first bytes, so at skip/end the real element only pays
+  // for a cache-warm first-byte fetch instead of a cold resolve.
+  // Plain function (fresh closure per render) called from onTimeUpdate.
+  const findNextPlaybackTrack = (): Track | undefined => {
+    const cur = currentRef.current;
+    if (!cur) return undefined;
+    const q = queueRef.current;
+    const idx = qIndexRef.current;
+    let nextIdx = idx + 1;
+    while (nextIdx < q.length && q[nextIdx]?.id === cur.id) nextIdx++;
+    if (nextIdx < q.length) return q[nextIdx];
+    if (settings.autoPlay && cur.source === "online" && cur.videoId) {
+      const recs = autoNextItemsRef.current.get(cur.videoId) || [];
+      return recs.find((t) => t.id !== cur.id && !q.some((x) => x.id === t.id));
+    }
+    return undefined;
+  };
+
+  // Warm only the server-side resolve for the next track with a 1-byte
+  // range fetch (negligible bandwidth, safe to fire at track start):
+  // covers skips that happen before the full preload below has run.
+  const warmNextResolve = () => {
+    if (embedModeRef.current) return;
+    const cur = currentRef.current;
+    const next = findNextPlaybackTrack();
+    if (!cur || !next || next.id === cur.id || next.source === "local" || !next.videoId) return;
+    if (warmedNextIdRef.current === next.id) return;
+    warmedNextIdRef.current = next.id;
+    const url = `/api/audio?videoId=${encodeURIComponent(next.videoId)}&quality=${qualityRef.current}`;
+    void fetch(url, { headers: { Range: "bytes=0-0" } })
+      .then((r) => { void r.body?.cancel().catch(() => {}); })
+      .catch(() => { /* best-effort warm-up only */ });
+  };
+
+  const preloadNextTrack = () => {
+    if (embedModeRef.current) return;
+    const cur = currentRef.current;
+    if (!cur) return;
+    const next = findNextPlaybackTrack();
+    if (!next || next.id === cur.id || next.source === "local") return;
+    if (preloadedNextIdRef.current === next.id) return;
+    const resolved = resolveLocal(next);
+    const url = resolved.videoId
+      ? `/api/audio?videoId=${encodeURIComponent(resolved.videoId)}&quality=${qualityRef.current}`
+      : null;
+    if (!url) return;
+    preloadedNextIdRef.current = next.id;
+    try {
+      let el = nextPreloadAudioRef.current;
+      if (!el) {
+        el = new Audio();
+        el.preload = "auto";
+        nextPreloadAudioRef.current = el;
+      }
+      if (el.dataset.url !== url) {
+        el.crossOrigin = "anonymous";
+        el.dataset.url = url;
+        el.src = url;
+        el.load();
+      }
+    } catch { /* preload is best-effort only */ }
+  };
+
   const toggleShuffle = useCallback(() => {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
     if (!cur || q.length < 2) { setShuffle((s) => !s); return; }
@@ -2057,6 +2135,7 @@ function AppMain() {
     } catch { /* Media Session is optional */ }
     ensureAnalyser();
     void resumeAudioContext();
+    warmNextResolve();
     if (settings.sleepDefault > 0 && !defaultSleepAppliedRef.current) {
       defaultSleepAppliedRef.current = true;
       setSleep((s) => (s.mode === "off" ? { mode: "minutes", minutes: settings.sleepDefault, endsAt: Date.now() + settings.sleepDefault * 60000 } : s));
@@ -4517,6 +4596,7 @@ npm start`}</pre>
 
   useEffect(() => () => {
     if (captureRetryTimerRef.current != null) window.clearTimeout(captureRetryTimerRef.current);
+    try { nextPreloadAudioRef.current?.pause(); nextPreloadAudioRef.current?.removeAttribute("src"); } catch { /* already released */ }
     mobileCaptureStreamCleanupRef.current?.();
     mobileCaptureStreamCleanupRef.current = null;
     try { visualizerGainRef.current?.disconnect(); mediaSourceRef.current?.disconnect(); } catch { /* graph already closed */ }
@@ -4528,7 +4608,7 @@ npm start`}</pre>
     <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
       <audio
         ref={audioRef}
-        preload="metadata"
+        preload="auto"
         crossOrigin="anonymous"
         loop={false}
         onEmptied={resetMobileCapture}
@@ -4551,6 +4631,16 @@ npm start`}</pre>
         }}
         onTimeUpdate={(e) => {
           if (embedModeRef.current) return;
+          // Seed the next track early — once the current song has a safe
+          // buffer cushion (>=20s buffered ahead), or always in its last
+          // 45s — so manual skips and auto-transitions start instantly
+          // instead of paying a cold stream-resolve at the switch.
+          {
+            const a = e.currentTarget;
+            const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
+            const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
+            if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
+          }
           const now = performance.now();
           if (now - lastProgressUiAtRef.current < 300) return;
           lastProgressUiAtRef.current = now;
