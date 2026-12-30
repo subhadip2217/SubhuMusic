@@ -464,6 +464,13 @@ function AppMain() {
   const mediaSourceKindRef = useRef<"capture" | "element" | null>(null);
   // Zero-gain analyser output used only for the mobile captureStream tap.
   const visualizerGainRef = useRef<GainNode | null>(null);
+  // Mobile capture streams can replace their audio track after a media element
+  // changes source. Keep the stream and reconnect the analyser to the newest
+  // live track instead of retaining a stale track until a page reload.
+  const mobileCaptureStreamRef = useRef<MediaStream | null>(null);
+  const mobileCaptureTrackIdRef = useRef<string | null>(null);
+  const mobileCaptureStreamCleanupRef = useRef<(() => void) | null>(null);
+  const ensureAnalyserRef = useRef<() => void>(() => {});
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
   const directCorsAttemptRef = useRef(false);
@@ -616,6 +623,21 @@ function AppMain() {
     setVisualizerLive(false);
   }, []);
 
+  const resetMobileCapture = useCallback(() => {
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (!mobile) return;
+    mobileCaptureStreamCleanupRef.current?.();
+    mobileCaptureStreamCleanupRef.current = null;
+    mobileCaptureStreamRef.current = null;
+    mobileCaptureTrackIdRef.current = null;
+    if (mediaSourceKindRef.current === "capture") {
+      try { mediaSourceRef.current?.disconnect(); } catch { /* old capture track may already be ended */ }
+      mediaSourceRef.current = null;
+      mediaSourceKindRef.current = null;
+    }
+    setVisualizerLive(false);
+  }, []);
+
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -644,13 +666,15 @@ function AppMain() {
       }
 
       let source = mediaSourceRef.current;
-      if (!source) {
-        if (mobile) {
-          // Never route the real Android playback element through Web Audio:
-          // Chrome may suspend that graph when the tab is backgrounded, which
-          // can stop audible playback. captureStream() may initially return an
-          // empty stream while load() is still resolving, so wait for a live
-          // audio track and let loadeddata/canplay/playing retry the tap.
+      let sourceChanged = false;
+      if (mobile) {
+        // Keep one captured stream for this media resource. Android Chrome may
+        // replace its audio track after load()/source changes; reconnect the
+        // MediaStreamAudioSourceNode whenever the live track ID changes.
+        let stream = mobileCaptureStreamRef.current;
+        if (!stream || !stream.active) {
+          mobileCaptureStreamCleanupRef.current?.();
+          mobileCaptureStreamCleanupRef.current = null;
           try {
             const media = audio as HTMLAudioElement & {
               captureStream?: () => MediaStream;
@@ -662,37 +686,68 @@ function AppMain() {
               setVisualizerLive(false);
               return;
             }
-            const stream = capture.call(audio);
-            const liveAudioTracks = stream.getAudioTracks().filter((track) => track.readyState === "live");
-            if (!liveAudioTracks.length) {
-              setVisualizerLive(false);
-              return;
-            }
-            source = ctx.createMediaStreamSource(stream);
-            mediaSourceKindRef.current = "capture";
+            stream = capture.call(audio);
+            mobileCaptureStreamRef.current = stream;
+            const scheduleReconnect = () => {
+              if (mobileCaptureStreamRef.current !== stream) return;
+              window.setTimeout(() => {
+                if (mobileCaptureStreamRef.current === stream) ensureAnalyserRef.current();
+              }, 0);
+            };
+            stream.addEventListener("addtrack", scheduleReconnect);
+            stream.addEventListener("removetrack", scheduleReconnect);
+            stream.addEventListener("inactive", scheduleReconnect);
+            mobileCaptureStreamCleanupRef.current = () => {
+              stream?.removeEventListener("addtrack", scheduleReconnect);
+              stream?.removeEventListener("removetrack", scheduleReconnect);
+              stream?.removeEventListener("inactive", scheduleReconnect);
+            };
           } catch {
-            // Keep native playback untouched if stream capture is unavailable.
+            // Keep native mobile playback untouched if stream capture is unavailable.
             setVisualizerLive(false);
             return;
           }
-        } else {
-          source = ctx.createMediaElementSource(audio);
-          mediaSourceKindRef.current = "element";
         }
+
+        const liveTracks = stream.getAudioTracks().filter((track) => track.readyState === "live");
+        const liveTrack = liveTracks[liveTracks.length - 1];
+        if (!liveTrack) {
+          setVisualizerLive(false);
+          return;
+        }
+
+        const needsReconnect =
+          !source ||
+          mediaSourceKindRef.current !== "capture" ||
+          mobileCaptureTrackIdRef.current !== liveTrack.id;
+        if (needsReconnect) {
+          try { source?.disconnect(); } catch { /* replaced or ended source */ }
+          source = ctx.createMediaStreamSource(stream);
+          mediaSourceRef.current = source;
+          mediaSourceKindRef.current = "capture";
+          mobileCaptureTrackIdRef.current = liveTrack.id;
+          sourceChanged = true;
+        }
+      } else if (!source) {
+        source = ctx.createMediaElementSource(audio);
         mediaSourceRef.current = source;
+        mediaSourceKindRef.current = "element";
+        sourceChanged = true;
       }
 
-      if (!analyserRef.current) {
-        const analyser = ctx.createAnalyser();
+      let analyser = analyserRef.current;
+      if (!analyser) {
+        analyser = ctx.createAnalyser();
         analyser.fftSize = 4096;
         analyser.smoothingTimeConstant = 0.48;
         analyser.minDecibels = -92;
         analyser.maxDecibels = -20;
-        source.disconnect();
-        source.connect(analyser);
+        analyserRef.current = analyser;
+        sourceChanged = true;
+
         if (mediaSourceKindRef.current === "capture") {
-          // Captured audio feeds the analyser silently; the original element
-          // continues playing directly through the native audio pipeline.
+          // The captured stream is analysed silently; the real audio element
+          // remains on Android's native output path for reliable background play.
           let silentGain = visualizerGainRef.current;
           if (!silentGain) {
             silentGain = ctx.createGain();
@@ -702,23 +757,24 @@ function AppMain() {
           }
           analyser.connect(silentGain);
         } else {
-          // The fallback element source must stay connected to the destination
-          // or the media element itself becomes silent.
+          // Desktop's media-element source remains connected to the speakers.
           analyser.connect(ctx.destination);
         }
-        analyserRef.current = analyser;
       }
+
+      if (sourceChanged && source && analyser) source.connect(analyser);
 
       const activeContext = ctx;
       const resume = activeContext.state === "suspended" ? activeContext.resume() : Promise.resolve();
       void resume.then(
-        () => setVisualizerLive(activeContext.state === "running"),
+        () => setVisualizerLive(activeContext.state === "running" && analyserRef.current === analyser),
         () => setVisualizerLive(false)
       );
     } catch {
       setVisualizerLive(false);
     }
   }, [detachAnalyser, playerOpen, settings.visualizer, visualizerPipOpen]);
+  ensureAnalyserRef.current = ensureAnalyser;
 
   // Prime AudioContext inside the user's original play gesture. Mobile audio
   // remains native; the analyser connects only to the captured media stream.
@@ -1105,6 +1161,28 @@ function AppMain() {
       if (analyserRef.current) detachAnalyser();
     }
   }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
+
+  // Android can expose the captured audio track slightly after the media
+  // element fires its first readiness event. Retry briefly when the visualizer
+  // becomes visible or a new track begins; this avoids asking users to refresh.
+  useEffect(() => {
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (!mobile || !settings.visualizer || (!playerOpen && !visualizerPipOpen)) return;
+    const audio = audioRef.current;
+    if (!audio || audio.paused || audio.ended) return;
+    const timers = [0, 120, 350, 800, 1500].map((delay) =>
+      window.setTimeout(() => {
+        if (
+          audioRef.current === audio &&
+          !audio.paused &&
+          !audio.ended &&
+          settings.visualizer &&
+          (playerOpen || visualizerPipOpen)
+        ) ensureAnalyser();
+      }, delay)
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser]);
 
   const fetchAutoNext = useCallback((from: Track): Promise<Track[]> => {
     if (!settings.autoPlay || from.source !== "online" || !from.videoId) return Promise.resolve([]);
@@ -3985,6 +4063,8 @@ npm start`}</pre>
   );
 
   useEffect(() => () => {
+    mobileCaptureStreamCleanupRef.current?.();
+    mobileCaptureStreamCleanupRef.current = null;
     try { visualizerGainRef.current?.disconnect(); mediaSourceRef.current?.disconnect(); } catch { /* graph already closed */ }
     void audioCtxRef.current?.close().catch(() => {});
   }, []);
@@ -3997,6 +4077,7 @@ npm start`}</pre>
         preload="metadata"
         crossOrigin="anonymous"
         loop={false}
+        onEmptied={resetMobileCapture}
         onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
         onPlaying={onPlaying}
         onLoadedData={() => { if (!embedModeRef.current) ensureAnalyser(); }}
