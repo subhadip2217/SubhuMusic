@@ -762,7 +762,13 @@ function AppMain() {
         }
       }
 
-      if (sourceChanged && source && analyser) source.connect(analyser);
+      if (sourceChanged && source && analyser) {
+        // Drop any previous direct speaker connection before routing desktop
+        // audio through the analyser; this also makes analyser reactivation
+        // safe after the visualizer has been toggled off and back on.
+        try { source.disconnect(); } catch { /* fresh source has no prior edge */ }
+        source.connect(analyser);
+      }
 
       const activeContext = ctx;
       const resume = activeContext.state === "suspended" ? activeContext.resume() : Promise.resolve();
