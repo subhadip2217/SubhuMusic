@@ -2232,12 +2232,9 @@ function AppMain() {
 
   togglePlayRef.current = togglePlay;
 
-  // Seed the NEXT track (queue-next, or the first autoplay recommendation)
-  // into a throwaway <audio> element while the current song plays — the
-  // same trick YT Music uses for instant skips/transitions. This warms
-  // the server-side stream resolve (and the serverless container) and
-  // buffers the first bytes, so at skip/end the real element only pays
-  // for a cache-warm first-byte fetch instead of a cold resolve.
+  // Seed the NEXT track into an inactive, already-mounted audio deck while
+  // the current song plays. At the transition, promote that exact element
+  // so both its in-flight resolver request and buffered bytes are preserved.
   // Plain function (fresh closure per render) called from onTimeUpdate.
   const findNextPlaybackTrack = (): Track | undefined => {
     const cur = currentRef.current;
@@ -2254,40 +2251,9 @@ function AppMain() {
     return undefined;
   };
 
-  // Pre-buffer the opening media data for at most two likely choices. This
-  // runs while browsing, before the click, and respects mobile data-saver
-  // preferences. The main audio element still owns playback and the analyser.
-  const primeTrackAudio = (track: Track): boolean => {
-    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
-    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
-    const key = qualityRef.current + ":" + track.videoId;
-    const cache = playbackPreloadAudioRef.current;
-    if (cache.has(key)) return true;
-    const preloader = new Audio();
-    preloader.preload = "auto";
-    preloader.crossOrigin = "anonymous";
-    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
-    cache.set(key, preloader);
-    preloader.addEventListener("error", () => {
-      if (cache.get(key) !== preloader) return;
-      cache.delete(key);
-      preloader.removeAttribute("src");
-    }, { once: true });
-    preloader.load();
-    // Never let browsing create an unbounded queue of hidden media downloads.
-    while (cache.size > 2) {
-      const oldest = cache.entries().next();
-      if (oldest.done) break;
-      const [oldestKey, oldestAudio] = oldest.value;
-      oldestAudio.pause();
-      oldestAudio.removeAttribute("src");
-      oldestAudio.load();
-      cache.delete(oldestKey);
-    }
-    return true;
-  };
-
+  // Pre-buffer the actual inactive audio decks while the user browses.
+  // When one of those songs is selected, warmTrackStream's element is
+  // promoted directly; no second src/load request is made.
   // A tiny Range request is the low-data fallback when audio preloading is
   // disabled by the browser or the user's mobile data-saver preference.
   const warmTrackStream = (track: Track) => {
