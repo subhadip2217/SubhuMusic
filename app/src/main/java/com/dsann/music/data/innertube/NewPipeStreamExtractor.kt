@@ -258,7 +258,7 @@ object NewPipeStreamExtractor {
             val providerUrlExpiry = info.audioStreams
                 .mapNotNull { stream ->
                     stream.content.takeIf { it.startsWith("https://", ignoreCase = true) }
-                        ?.let(StreamUrlCachePolicy::expiryFor)
+                        ?.let { streamUrl -> StreamUrlCachePolicy.expiryFor(streamUrl) }
                 }
                 .minOrNull()
             val cacheExpiry = minOf(
