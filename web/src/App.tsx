@@ -1024,6 +1024,97 @@ function AppMain() {
     }
   }, [ensureAudioContext, resumeAudioContext]);
 
+  // Promote a prepared audio element instead of copying its URL into a
+  // different element. This preserves the request and its buffered bytes
+  // from the moment the user browses/touches a song row.
+  const selectAudioDeckForTrack = useCallback((track: Track): { audio: HTMLAudioElement; preloaded: boolean } | null => {
+    const cache = playbackPreloadAudioRef.current;
+    const key = track.source === "online" && track.videoId ? qualityRef.current + ":" + track.videoId : null;
+    let audio = key ? cache.get(key) || null : null;
+    let preloaded = false;
+    if (audio && key) {
+      preloaded = audio.dataset.smPreloadKey === key && !!(audio.currentSrc || audio.src) && !audio.error;
+      cache.delete(key);
+      delete audio.dataset.smPreloadKey;
+      if (!preloaded) audio = null;
+    }
+
+    const previous = audioRef.current;
+    if (!audio) {
+      const reserved = new Set(cache.values());
+      const decks = [primaryAudioRef.current, secondaryAudioRef.current, tertiaryAudioRef.current];
+      audio = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== previous && !reserved.has(deck)) || null;
+      // All inactive decks may already be preparing other songs. Reclaim the
+      // oldest one rather than making this tap wait for a fresh resolver.
+      if (!audio && cache.size) {
+        const oldest = cache.entries().next().value as [string, HTMLAudioElement] | undefined;
+        if (oldest) { cache.delete(oldest[0]); audio = oldest[1]; }
+      }
+      if (!audio) audio = previous;
+    }
+    if (!audio) return null;
+
+    for (const [cachedKey, cachedAudio] of cache.entries()) {
+      if (cachedAudio === audio) cache.delete(cachedKey);
+    }
+    if (previous && previous !== audio) {
+      previous.pause();
+      // Mobile captureStream belongs to the old element and must be rebuilt
+      // against the promoted deck. Desktop element sources are rewired by
+      // ensureAnalyser using the per-deck MediaElementAudioSourceNode cache.
+      resetMobileCapture();
+    }
+    audioRef.current = audio;
+    audio.volume = volumeRef.current;
+    audio.muted = mutedRef.current;
+    audio.playbackRate = speedRef.current;
+    audio.crossOrigin = "anonymous";
+    if (preloaded) {
+      audio.preload = "auto";
+      audio.dataset.smActiveTrackId = track.id;
+    } else {
+      audio.pause();
+      delete audio.dataset.smPreloadKey;
+      audio.removeAttribute("src");
+      audio.load();
+      audio.dataset.smActiveTrackId = track.id;
+    }
+    return { audio, preloaded };
+  }, [resetMobileCapture]);
+
+  const primeTrackAudio = useCallback((track: Track): boolean => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
+    const key = qualityRef.current + ":" + track.videoId;
+    const cache = playbackPreloadAudioRef.current;
+    if (cache.has(key)) return true;
+    const active = audioRef.current;
+    const reserved = new Set(cache.values());
+    const decks = [primaryAudioRef.current, secondaryAudioRef.current, tertiaryAudioRef.current];
+    let preloader = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== active && !reserved.has(deck)) || null;
+    if (!preloader && cache.size) {
+      const oldest = cache.entries().next().value as [string, HTMLAudioElement] | undefined;
+      if (oldest) { cache.delete(oldest[0]); preloader = oldest[1]; }
+    }
+    if (!preloader) return false;
+    preloader.pause();
+    preloader.removeAttribute("src");
+    preloader.load();
+    preloader.preload = "auto";
+    preloader.crossOrigin = "anonymous";
+    preloader.volume = volumeRef.current;
+    preloader.muted = mutedRef.current;
+    preloader.playbackRate = speedRef.current;
+    preloader.dataset.smPreloadKey = key;
+    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
+    cache.set(key, preloader);
+    preloader.load();
+    return true;
+  }, []);
+
+  // On browsers where media preload is explicitly disabled, keep the small
+  // Range warm-up as a best-effort fallback.
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
     if (!tracks.length) return;
