@@ -91,12 +91,10 @@ fun TopAudioVisualizerPill(
     isPlaying: Boolean,
     style: String,
     colorPreset: String,
-    currentPositionMs: Int,
-    durationMs: Int,
-    onSeek: (Int) -> Unit,
-    onPrevious: () -> Unit,
-    onPlayPause: () -> Unit,
-    onNext: () -> Unit,
+    currentLyric: String?,
+    nextLyric: String?,
+    isLyricsLoading: Boolean,
+    showLyrics: Boolean,
     sizeScale: Float = 1f,
     animateColors: Boolean = true,
     animationSpeed: Float = 1f,
@@ -111,7 +109,7 @@ fun TopAudioVisualizerPill(
     val safeScale = sizeScale.coerceIn(0.75f, 1.35f)
     val safeSpeed = animationSpeed.coerceIn(0.5f, 2f)
     val capsuleBackground by animateColorAsState(
-        targetValue = backgroundTint?.copy(alpha = 0.94f) ?: Color(0xF20B0E18),
+        targetValue = backgroundTint?.copy(alpha = 0.42f) ?: Color(0xA6101824),
         animationSpec = tween(durationMillis = 700),
         label = "TopVisualizerArtworkBackground"
     )
@@ -129,16 +127,15 @@ fun TopAudioVisualizerPill(
     )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val cardWidth = minOf(340.dp, (maxWidth - 24.dp).coerceAtLeast(0.dp))
+        val cardWidth = minOf(344.dp * safeScale, (maxWidth - 24.dp).coerceAtLeast(0.dp))
         val density = LocalDensity.current
         val maxDragX = with(density) {
             (maxWidth - cardWidth - 24.dp).toPx().coerceAtLeast(0f)
         }
-        // The card sits above the app's bottom controls. Keep its drag range inside
-        // the visible activity even on short phones and in landscape orientation.
-        val bottomCardPadding = if (maxHeight < 560.dp) 76.dp else 150.dp
+        val bottomCardPadding = if (maxHeight < 560.dp) 82.dp else 124.dp
+        val cardHeight = 286.dp * safeScale
         val maxDragY = with(density) {
-            (maxHeight - 312.dp - bottomCardPadding - 8.dp).toPx().coerceAtLeast(0f)
+            (maxHeight - cardHeight - bottomCardPadding - 12.dp).toPx().coerceAtLeast(0f)
         }
 
         Box(
@@ -148,18 +145,18 @@ fun TopAudioVisualizerPill(
                 .padding(top = 8.dp)
                 .widthIn(min = 184.dp * safeScale, max = 232.dp * safeScale)
                 .height(48.dp * safeScale)
-                .shadow(18.dp * safeScale, CircleShape)
+                .shadow(16.dp * safeScale, CircleShape)
                 .clip(CircleShape)
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            capsuleBackground.copy(alpha = 0.92f),
-                            capsuleBackground.copy(alpha = 0.78f),
-                            capsuleBackground.copy(alpha = 0.92f)
+                            capsuleBackground.copy(alpha = 0.80f),
+                            capsuleBackground.copy(alpha = 0.56f),
+                            capsuleBackground.copy(alpha = 0.78f)
                         )
                     )
                 )
-                .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
                 .clickable(
                     role = Role.Button,
                     onClickLabel = if (expanded) "Close floating visualizer" else "Open floating visualizer"
@@ -179,7 +176,7 @@ fun TopAudioVisualizerPill(
                     modifier = Modifier
                         .size(30.dp * safeScale)
                         .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C)))),
+                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C))),
                     contentAlignment = Alignment.Center
                 ) {
                     if (artworkUri != null) {
@@ -208,28 +205,31 @@ fun TopAudioVisualizerPill(
         }
 
         if (expanded) {
-            Surface(
+            val cardShape = RoundedCornerShape(26.dp)
+            val glassTint = backgroundTint?.copy(alpha = 0.26f) ?: Color(0xFF19313B).copy(alpha = 0.38f)
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 12.dp, bottom = bottomCardPadding)
                     .offset { IntOffset(dragOffsetX.roundToInt(), dragOffsetY.roundToInt()) }
                     .width(cardWidth)
-                    .shadow(22.dp, RoundedCornerShape(22.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(22.dp)),
-                shape = RoundedCornerShape(22.dp),
-                color = Color(0xF20B0D17),
-                tonalElevation = 8.dp,
-                shadowElevation = 22.dp
+                    .shadow(28.dp, cardShape)
+                    .clip(cardShape)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                glassTint.copy(alpha = 0.76f),
+                                Color(0xA51A2030),
+                                Color(0x82101623)
+                            )
+                        )
+                    )
+                    .border(1.dp, Color.White.copy(alpha = 0.24f), cardShape)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            Brush.linearGradient(
-                                listOf(Color(0xF21B1B2B), Color(0xF20A0B12))
-                            )
-                        )
-                        .padding(horizontal = 13.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(
@@ -249,7 +249,7 @@ fun TopAudioVisualizerPill(
                         ) {
                             Text(
                                 "NOW PLAYING  •  DRAG TO MOVE",
-                                color = accent,
+                                color = accent.copy(alpha = 0.95f),
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 1.15.sp,
@@ -258,14 +258,14 @@ fun TopAudioVisualizerPill(
                             Text(
                                 title,
                                 color = Color.White,
-                                fontSize = 14.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 artist,
-                                color = Color.White.copy(alpha = 0.62f),
+                                color = Color.White.copy(alpha = 0.72f),
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -273,12 +273,12 @@ fun TopAudioVisualizerPill(
                         }
                         IconButton(
                             onClick = { expanded = false },
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = "Close floating visualizer",
-                                tint = Color.White.copy(alpha = 0.78f)
+                                tint = Color.White.copy(alpha = 0.86f)
                             )
                         }
                     }
@@ -287,17 +287,18 @@ fun TopAudioVisualizerPill(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(142.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .height(174.dp)
+                            .clip(RoundedCornerShape(20.dp))
                             .background(
                                 Brush.radialGradient(
                                     colors = listOf(
-                                        accent.copy(alpha = 0.17f),
-                                        Color(0xFF10121D),
-                                        Color(0xFF080A10)
+                                        accent.copy(alpha = 0.16f),
+                                        Color(0x40121D2D),
+                                        Color(0x22080B13)
                                     )
                                 )
-                            )
+                            ),
+                        contentAlignment = Alignment.Center
                     ) {
                         FloatingSpectrumCanvas(
                             levels = levels,
@@ -309,103 +310,103 @@ fun TopAudioVisualizerPill(
                             animateColors = animateColors,
                             modifier = Modifier.fillMaxSize()
                         )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color(0x12080B13),
+                                            Color(0x1A080B13),
+                                            Color(0x52080B13)
+                                        )
+                                    )
+                                )
+                        )
+                        if (showLyrics) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .align(Alignment.Center)
+                                    .padding(horizontal = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                when {
+                                    !currentLyric.isNullOrBlank() -> {
+                                        Text(
+                                            text = currentLyric,
+                                            color = Color.White,
+                                            fontSize = 17.sp,
+                                            lineHeight = 23.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (!nextLyric.isNullOrBlank()) {
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                text = nextLyric,
+                                                color = Color.White.copy(alpha = 0.62f),
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    isLyricsLoading -> Text(
+                                        "Finding synced lyrics…",
+                                        color = Color.White.copy(alpha = 0.78f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    else -> Text(
+                                        "Lyrics aren't available for this track",
+                                        color = Color.White.copy(alpha = 0.70f),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
                     }
 
-                    Spacer(Modifier.height(5.dp))
-                    val safeDuration = durationMs.coerceAtLeast(0)
-                    val progress = if (safeDuration > 0) {
-                        (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-                    } else {
-                        0f
-                    }
-                    Slider(
-                        value = progress,
-                        onValueChange = { fraction ->
-                            if (safeDuration > 0) onSeek((fraction * safeDuration).roundToInt())
-                        },
-                        enabled = safeDuration > 0,
-                        modifier = Modifier.fillMaxWidth().height(30.dp),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = accent,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.18f)
-                        )
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            formatVisualizerTime(currentPositionMs),
-                            color = Color.White.copy(alpha = 0.70f),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            formatVisualizerTime(durationMs),
-                            color = Color.White.copy(alpha = 0.48f),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(9.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        IconButton(onClick = onPrevious, modifier = Modifier.size(42.dp)) {
-                            Icon(
-                                imageVector = Icons.Filled.SkipPrevious,
-                                contentDescription = "Previous track",
-                                tint = Color.White.copy(alpha = 0.88f),
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(9.dp))
-                        Surface(
-                            modifier = Modifier.size(48.dp).clickable(onClick = onPlayPause),
-                            shape = CircleShape,
-                            color = Color.White
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = Color(0xFF10131D),
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(9.dp))
-                        IconButton(onClick = onNext, modifier = Modifier.size(42.dp)) {
-                            Icon(
-                                imageVector = Icons.Filled.SkipNext,
-                                contentDescription = "Next track",
-                                tint = Color.White.copy(alpha = 0.88f),
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Box(
                                 Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(if (isPlaying) Color(0xFF70DFA9) else Color.White.copy(alpha = 0.40f))
+                                    .background(if (isPlaying) Color(0xFF70DFA9) else Color.White.copy(alpha = 0.42f))
                             )
                             Text(
-                                if (isPlaying) "LIVE" else "STANDBY",
-                                color = if (isPlaying) Color(0xFF70DFA9) else Color.White.copy(alpha = 0.48f),
+                                if (isPlaying) "LIVE SPECTRUM" else "SPECTRUM STANDBY",
+                                color = Color.White.copy(alpha = 0.72f),
                                 fontSize = 9.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.1.sp
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.05.sp
                             )
                         }
+                        Text(
+                            if (showLyrics) "SYNCED LYRICS" else "VISUALIZER",
+                            color = accent.copy(alpha = 0.95f),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 1.05.sp
+                        )
                     }
                 }
             }
