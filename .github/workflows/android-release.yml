@@ -4,6 +4,7 @@ run-name: Publish SubhuMusic ${{ inputs.release_tag || 'v1.8.33' }}
 
 on:
   # Publish SubhuMusic Android v1.8.33 when this release workflow is updated on master.
+  # Keep the release source in sync with the buffering-watchdog heartbeat safeguard.
   push:
     branches: [master]
     paths:
