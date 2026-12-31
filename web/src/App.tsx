@@ -73,6 +73,19 @@ function Ic({ n, s = 22 }: { n: string; s?: number }) {
   );
 }
 
+function setPipVolumeIcon(button: HTMLButtonElement, silent: boolean) {
+  button.innerHTML = silent
+    ? '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="m17 9 5 6m0-6-5 6"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M18.5 6.5a9 9 0 0 1 0 11"/></svg>';
+}
+
+function pipBackgroundStyle(mode: Settings["playerBackground"], thumbnail: string | undefined, accent: string) {
+  if (mode === "Black") return "#000000";
+  if (mode === "Artwork" && thumbnail) return "linear-gradient(180deg, rgba(8,8,14,.78), rgba(0,0,0,.94)), url(" + JSON.stringify(thumbnail) + ")";
+  if (mode === "Gradient") return "radial-gradient(900px 520px at 50% -8%, " + rgba(accent, 0.28) + ", transparent 62%), linear-gradient(180deg, #171523, #050508 76%)";
+  return "radial-gradient(900px 520px at 50% -8%, " + rgba(accent, 0.20) + ", transparent 62%), linear-gradient(180deg, #171523, #050508 76%)";
+}
+
 type View = "explore" | "library" | "local" | "settings" | "search" | "detail";
 
 interface DetailState {
@@ -513,6 +526,7 @@ function AppMain() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const visualizerPipWindowRef = useRef<Window | null>(null);
   const visualizerPipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const visualizerPipToggleRef = useRef<HTMLButtonElement | null>(null);
   const visualizerPipTitleRef = useRef<HTMLElement | null>(null);
   const visualizerPipArtistRef = useRef<HTMLElement | null>(null);
   const visualizerPipStatusRef = useRef<HTMLElement | null>(null);
@@ -755,9 +769,17 @@ function AppMain() {
     // The YouTube iframe fallback owns the audio output; nothing in this
     // page can sample it, and building a graph here would only fight it.
     if (embedModeRef.current) return;
+    // Skip analyser creation and sampling when the visualizer is disabled.
+    // Keep an existing desktop media-source output route alive so turning the
+    // spectrum off never mutes the actual song.
+    if (!settings.visualizer) {
+      resetMobileCapture();
+      if (analyserRef.current) detachAnalyser();
+      return;
+    }
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
-    if (mobile && (!settings.visualizer || (!playerOpen && !visualizerPipOpen))) {
+    if (mobile && (!playerOpen && !visualizerPipOpen)) {
       if (analyserRef.current) detachAnalyser();
       return;
     }
@@ -1009,6 +1031,7 @@ function AppMain() {
   // Prime AudioContext inside the user's original play gesture. Mobile audio
   // remains native; the analyser connects only to the captured media stream.
   const primeAudioAnalyser = useCallback(() => {
+    if (!settings.visualizer) return;
     try {
       const ctx = ensureAudioContext();
       if (!ctx) return;
@@ -1024,7 +1047,7 @@ function AppMain() {
     } catch {
       setVisualizerLive(false);
     }
-  }, [ensureAudioContext, resumeAudioContext]);
+  }, [ensureAudioContext, resumeAudioContext, settings.visualizer]);
 
   // Promote a prepared audio element instead of copying its URL into a
   // different element. This preserves the request and its buffered bytes
@@ -1454,11 +1477,11 @@ function AppMain() {
   // dynamic album colour
   useEffect(() => {
     setDynamicColor(null);
-    if ((!settings.dynamicAlbum && settings.visualizerColor !== "Cover") || !current?.thumbnail || current.thumbnail.startsWith("blob:")) return;
+    if ((!settings.dynamicAlbum && !(settings.visualizer && settings.visualizerColor === "Cover")) || !current?.thumbnail || current.thumbnail.startsWith("blob:")) return;
     let alive = true;
     extractDominantColor(current.thumbnail).then((c) => { if (alive && c) setDynamicColor(c); });
     return () => { alive = false; };
-  }, [current?.id, current?.thumbnail, settings.dynamicAlbum, settings.visualizerColor]);
+  }, [current?.id, current?.thumbnail, settings.dynamicAlbum, settings.visualizer, settings.visualizerColor]);
 
   // Media Session (lock screen / OS controls — like Android foreground service)
   useEffect(() => {
@@ -1482,9 +1505,9 @@ function AppMain() {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     const resumePlaybackContext = () => {
       if (!playIntentRef.current) return;
-      // Any non-running state (suspended OR interrupted), on every platform:
-      // desktop graph freezes the same way when the tab/OS interrupts it.
-      void resumeAudioContext();
+      // Resume Web Audio only when the visualizer needs it, or when an existing
+      // desktop media source still routes audible output through that context.
+      if (settings.visualizer || mediaSourceKindRef.current === "element") void resumeAudioContext();
       const audio = audioRef.current;
       // If the OS/browser paused the element itself (call, alarm, another
       // app taking audio focus) while playback intent is still on, resume
@@ -1529,9 +1552,9 @@ function AppMain() {
     const handleGesture = () => {
       if (!playIntentRef.current || embedModeRef.current) return;
       const ctx = audioCtxRef.current;
-      if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
-        void resumeAudioContext(ctx).then((running) => { if (running) ensureAnalyserRef.current(); });
-      } else if (!analyserRef.current && (playerOpen || visualizerPipOpen) && settings.visualizer) {
+      if (ctx && ctx.state !== "running" && ctx.state !== "closed" && (settings.visualizer || mediaSourceKindRef.current === "element")) {
+        void resumeAudioContext(ctx).then((running) => { if (running && settings.visualizer) ensureAnalyserRef.current(); });
+      } else if (settings.visualizer && !analyserRef.current && (playerOpen || visualizerPipOpen)) {
         ensureAnalyserRef.current();
       }
     };
@@ -1551,6 +1574,11 @@ function AppMain() {
 
   useEffect(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (!settings.visualizer) {
+      resetMobileCapture();
+      if (analyserRef.current) detachAnalyser();
+      return;
+    }
     if (!mobile) return;
     const audio = audioRef.current;
     // Build the graph whenever the visualizer becomes visible, even if
@@ -1563,7 +1591,7 @@ function AppMain() {
     } else if ((!playerOpen && !visualizerPipOpen) || !settings.visualizer) {
       if (analyserRef.current) detachAnalyser();
     }
-  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser]);
+  }, [playerOpen, visualizerPipOpen, settings.visualizer, current?.id, isPlaying, ensureAnalyser, detachAnalyser, resetMobileCapture]);
 
   // A media element can expose its captured track (mobile) or become
   // CORS-readable (desktop) slightly AFTER the first readiness events, and
@@ -3894,7 +3922,7 @@ function AppMain() {
           {selectSetting("Lyrics text size", "Change synced and plain lyric line sizes.", settings.lyricsTextSize, ["Small", "Standard", "Large"], (v) => setSettings((s) => ({ ...s, lyricsTextSize: v as Settings["lyricsTextSize"] })))}
           {selectSetting("Lyrics alignment", "Keep original alignment or align lyrics left or centre.", settings.lyricsAlignment, ["Original", "Left", "Center"], (v) => setSettings((s) => ({ ...s, lyricsAlignment: v as Settings["lyricsAlignment"] })))}
           {selectSetting("Lyrics font", "Choose rounded, sans-serif, serif or monospaced lettering.", settings.lyricsFont, ["Rounded", "Sans", "Serif", "Mono"], (v) => setSettings((s) => ({ ...s, lyricsFont: v as Settings["lyricsFont"] })))}
-          {toggleSetting("Audio visualizer", "Show the live visualizer in the full player.", settings.visualizer, () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })))}
+          {toggleSetting("Audio visualizer", "Turn off to skip spectrum analysis and animation for lighter playback.", settings.visualizer, () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })))}
           {selectSetting("Visualizer animation", "Choose bars, wave, ring, pulse or glow.", settings.visualizerStyle, ["Bars", "Wave", "Ring", "Pulse", "Glow"], (v) => setSettings((s) => ({ ...s, visualizerStyle: v as Settings["visualizerStyle"] })))}
           {selectSetting("Visualizer colour", "Use the accent, white, artwork colour or spectrum.", settings.visualizerColor, ["Accent", "White", "Cover", "Spectrum"], (v) => setSettings((s) => ({ ...s, visualizerColor: v as Settings["visualizerColor"] })))}
         </div>
@@ -4003,13 +4031,9 @@ npm start`}</pre>
       showToast("Floating visualizer needs a browser with Document Picture-in-Picture support.");
       return;
     }
-    if (!settings.visualizer) {
-      showToast("Turn on Audio visualizer in Settings first.");
-      return;
-    }
-
     try {
-      // requestWindow must run directly inside this click for browser activation.
+      // PiP remains useful as an artwork-backed mini player when the spectrum
+      // is disabled; its in-window EQ toggle can re-enable the animation.
       const pipWindow = await pipApi.requestWindow({ width: 440, height: 390 });
       const doc = pipWindow.document;
       doc.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
@@ -4024,9 +4048,8 @@ npm start`}</pre>
         * { box-sizing: border-box; }
         html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
         body {
-          color: #f4f3fb; background:
-            radial-gradient(ellipse at 50% -15%, ${rgba(accent, 0.30)}, transparent 65%),
-            linear-gradient(145deg, #14141f, #06060b 78%);
+          color: #f4f3fb; background: ${pipBackgroundStyle(settings.playerBackground, current?.thumbnail, accent)};
+          background-size: cover; background-position: center;
           font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif;
           padding: 12px 14px 10px;
         }
@@ -4036,12 +4059,14 @@ npm start`}</pre>
         }
         .sm-pip-header { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
         .sm-pip-brand { color: ${accent}; font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sm-pip-header-actions { display: flex; align-items: center; gap: 6px; flex: none; }
         .sm-pip-compact-toggle {
           appearance: none; flex: none; width: 28px; height: 25px; display: inline-grid; place-items: center;
           border: 1px solid rgba(255,255,255,.16); border-radius: 8px; color: #f7f6fc;
           background: rgba(255,255,255,.08); font: 800 14px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer;
         }
         .sm-pip-compact-toggle:hover { background: rgba(255,255,255,.17); }
+        .sm-pip-viz-toggle[data-on="true"] { color: ${accent}; border-color: ${rgba(accent, 0.65)}; background: ${rgba(accent, 0.16)}; }
         .sm-pip-title { position: relative; z-index: 2; color: #fff; font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
         .sm-pip-artist { position: relative; z-index: 2; color: rgba(255,255,255,.58); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
         .sm-pip-stage { position: relative; flex: 1 1 auto; min-height: 100px; margin: 2px -4px 0; overflow: hidden; border-radius: 14px; background: rgba(0,0,0,.18); }
@@ -4070,10 +4095,17 @@ npm start`}</pre>
         .sm-pip-control-primary { color: #090912; background: ${accent}; border-color: transparent; }
         .sm-pip-control-primary:hover { background: ${accent}; filter: brightness(1.08); }
         .sm-pip-control-icon { font-size: 14px; line-height: 1; }
-        .sm-pip-sound { position: relative; z-index: 3; flex: none; display: flex; align-items: center; gap: 9px; min-width: 0; padding: 2px 3px 1px; }
-        .sm-pip-mute { appearance: none; flex: none; width: 34px; height: 30px; border: 1px solid rgba(255,255,255,.14); border-radius: 9px; color: #f7f6fc; background: rgba(255,255,255,.08); font: 700 15px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; }
-        .sm-pip-volume { appearance: none; flex: 1 1 auto; min-width: 55px; width: 100%; height: 5px; border-radius: 999px; outline: none; cursor: pointer; accent-color: ${accent}; }
-        .sm-pip-volume-label { flex: none; width: 34px; text-align: right; color: rgba(255,255,255,.64); font-size: 10px; font-variant-numeric: tabular-nums; }
+        .sm-pip-sound { position: relative; z-index: 3; flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; max-width: 232px; min-width: 0; margin: 0 auto; padding: 2px 3px 1px; }
+        .sm-pip-mute { appearance: none; flex: none; display: grid; place-items: center; width: 34px; height: 34px; border: 1px solid rgba(255,255,255,.16); border-radius: 50%; color: #f7f6fc; background: rgba(255,255,255,.09); cursor: pointer; transition: background .15s ease, border-color .15s ease, transform .15s ease; }
+        .sm-pip-mute:hover { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.28); transform: translateY(-1px); }
+        .sm-pip-mute svg { display: block; width: 18px; height: 18px; }
+        .sm-pip-volume { appearance: none; -webkit-appearance: none; flex: 0 1 112px; min-width: 64px; max-width: 120px; width: 112px; height: 18px; margin: 0; padding: 0; outline: none; cursor: pointer; background: transparent; }
+        .sm-pip-volume::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(to right, ${accent} 0 var(--fill, 0%), rgba(255,255,255,.22) var(--fill, 0%) 100%); }
+        .sm-pip-volume::-moz-range-track { height: 4px; border-radius: 999px; background: rgba(255,255,255,.22); }
+        .sm-pip-volume::-moz-range-progress { height: 4px; border-radius: 999px; background: ${accent}; }
+        .sm-pip-volume::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -4px; border: 2px solid #fff; border-radius: 50%; background: ${accent}; box-shadow: 0 1px 7px rgba(0,0,0,.45); }
+        .sm-pip-volume::-moz-range-thumb { width: 10px; height: 10px; border: 2px solid #fff; border-radius: 50%; background: ${accent}; box-shadow: 0 1px 7px rgba(0,0,0,.45); }
+        .sm-pip-volume-label { flex: none; width: 30px; text-align: right; color: rgba(255,255,255,.64); font-size: 10px; font-variant-numeric: tabular-nums; }
         .sm-pip-foot { position: relative; z-index: 2; flex: none; color: rgba(255,255,255,.48); font-size: 9px; font-weight: 800; letter-spacing: .14em; display: flex; justify-content: space-between; }
         .sm-pip-status { color: #78e6b3; letter-spacing: .08em; }
         #sm-visualizer-pip.sm-pip-compact { gap: 4px; }
@@ -4092,8 +4124,9 @@ npm start`}</pre>
         .sm-pip-compact .sm-pip-controls { gap: 7px; padding: 0; }
         .sm-pip-compact .sm-pip-control { width: 38px; min-width: 38px; height: 30px; padding: 0; }
         .sm-pip-compact .sm-pip-control-label { display: none; }
-        .sm-pip-compact .sm-pip-sound { gap: 7px; padding: 0 2px; }
-        .sm-pip-compact .sm-pip-mute { width: 31px; height: 28px; }
+        .sm-pip-compact .sm-pip-sound { gap: 8px; padding: 0 2px; }
+        .sm-pip-compact .sm-pip-mute { width: 30px; height: 30px; }
+        .sm-pip-compact .sm-pip-volume { flex-basis: 96px; min-width: 56px; max-width: 100px; width: 96px; }
         .sm-pip-compact .sm-pip-volume-label { display: none; }
         @media (max-height: 250px) {
           body { padding: 5px 8px; }
@@ -4109,15 +4142,16 @@ npm start`}</pre>
           .sm-pip-controls { gap: 6px; padding: 0; }
           .sm-pip-control { width: 38px; min-width: 38px; height: 28px; padding: 0; }
           .sm-pip-control-label { display: none; }
-          .sm-pip-sound { gap: 6px; padding: 0 2px; }
-          .sm-pip-mute { width: 30px; height: 27px; }
+          .sm-pip-sound { gap: 7px; padding: 0 2px; }
+          .sm-pip-mute { width: 29px; height: 29px; }
+          .sm-pip-volume { flex-basis: 86px; min-width: 50px; max-width: 90px; width: 86px; }
           .sm-pip-volume-label { display: none; }
         }
         @media (max-width: 330px) {
           body { padding-left: 7px; padding-right: 7px; }
           .sm-pip-controls { gap: 6px; }
           .sm-pip-control { min-width: 76px; padding: 0 9px; }
-          .sm-pip-volume { min-width: 35px; }
+          .sm-pip-volume { flex-basis: 76px; min-width: 44px; max-width: 80px; width: 76px; }
         }
       `;
       doc.head.appendChild(style);
@@ -4130,6 +4164,17 @@ npm start`}</pre>
       const brand = doc.createElement("div");
       brand.className = "sm-pip-brand";
       brand.textContent = "SUBHUMUSIC · FLOATING PLAYER";
+      const headerActions = doc.createElement("div");
+      headerActions.className = "sm-pip-header-actions";
+      const visualizerToggle = doc.createElement("button");
+      visualizerToggle.type = "button";
+      visualizerToggle.className = "sm-pip-compact-toggle sm-pip-viz-toggle";
+      visualizerToggle.dataset.on = settings.visualizer ? "true" : "false";
+      visualizerToggle.textContent = "EQ";
+      visualizerToggle.title = settings.visualizer ? "Turn visualizer off" : "Turn visualizer on";
+      visualizerToggle.setAttribute("aria-label", visualizerToggle.title);
+      visualizerToggle.setAttribute("aria-pressed", String(settings.visualizer));
+      visualizerToggle.addEventListener("click", () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })));
       const compactButton = doc.createElement("button");
       compactButton.type = "button";
       compactButton.className = "sm-pip-compact-toggle";
@@ -4142,7 +4187,8 @@ npm start`}</pre>
         compactButton.title = compact ? "Expand PiP layout" : "Switch to compact PiP layout";
         compactButton.setAttribute("aria-label", compactButton.title);
       });
-      header.append(brand, compactButton);
+      headerActions.append(visualizerToggle, compactButton);
+      header.append(brand, headerActions);
 
       const title = doc.createElement("div");
       title.className = "sm-pip-title";
@@ -4246,7 +4292,7 @@ npm start`}</pre>
       const muteButton = doc.createElement("button");
       muteButton.type = "button";
       muteButton.className = "sm-pip-mute";
-      muteButton.textContent = muted || volume <= 0 ? "🔇" : "🔊";
+      setPipVolumeIcon(muteButton, muted || volume <= 0);
       muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
       muteButton.setAttribute("aria-label", muteButton.title);
       muteButton.addEventListener("click", () => {
@@ -4256,6 +4302,7 @@ npm start`}</pre>
         const audio = audioRef.current;
         if (audio) audio.muted = nextMuted;
         if (embedModeRef.current) embedSend(nextMuted ? "mute" : "unMute");
+        setPipVolumeIcon(muteButton, nextMuted || volumeRef.current <= 0);
       });
 
       const volumeSlider = doc.createElement("input");
@@ -4265,6 +4312,7 @@ npm start`}</pre>
       volumeSlider.max = "1";
       volumeSlider.step = "0.01";
       volumeSlider.value = String(muted ? 0 : volume);
+      volumeSlider.style.setProperty("--fill", `${(muted ? 0 : volume) * 100}%`);
       volumeSlider.title = "Playback volume";
       volumeSlider.setAttribute("aria-label", "Playback volume");
       volumeSlider.addEventListener("input", () => {
@@ -4299,6 +4347,7 @@ npm start`}</pre>
 
       visualizerPipWindowRef.current = pipWindow;
       visualizerPipCanvasRef.current = canvas;
+      visualizerPipToggleRef.current = visualizerToggle;
       visualizerPipTitleRef.current = title;
       visualizerPipArtistRef.current = artist;
       visualizerPipStatusRef.current = status;
@@ -4317,6 +4366,7 @@ npm start`}</pre>
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
           visualizerPipCanvasRef.current = null;
+          visualizerPipToggleRef.current = null;
           visualizerPipTitleRef.current = null;
           visualizerPipArtistRef.current = null;
           visualizerPipStatusRef.current = null;
@@ -4348,11 +4398,29 @@ npm start`}</pre>
     if (!slider || !muteButton || !label) return;
     const effectiveVolume = muted ? 0 : volume;
     slider.value = String(effectiveVolume);
+    slider.style.setProperty("--fill", `${effectiveVolume * 100}%`);
     label.textContent = `${Math.round(effectiveVolume * 100)}%`;
-    muteButton.textContent = muted || volume <= 0 ? "🔇" : "🔊";
+    setPipVolumeIcon(muteButton, muted || volume <= 0);
     muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
     muteButton.setAttribute("aria-label", muteButton.title);
   }, [visualizerPipOpen, volume, muted]);
+
+  useEffect(() => {
+    const pipWindow = visualizerPipWindowRef.current;
+    if (!pipWindow || pipWindow.closed) return;
+    const canvas = visualizerPipCanvasRef.current;
+    const toggle = visualizerPipToggleRef.current;
+    if (canvas) canvas.style.display = settings.visualizer ? "block" : "none";
+    if (toggle) {
+      toggle.dataset.on = settings.visualizer ? "true" : "false";
+      toggle.title = settings.visualizer ? "Turn visualizer off" : "Turn visualizer on";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-pressed", String(settings.visualizer));
+    }
+    if (!settings.visualizer && visualizerPipStatusRef.current) {
+      visualizerPipStatusRef.current.textContent = "VISUALIZER OFF · LIGHT PLAYBACK";
+    }
+  }, [visualizerPipOpen, settings.visualizer]);
 
   useEffect(() => {
     const slider = visualizerPipSeekRef.current;
@@ -4386,8 +4454,13 @@ npm start`}</pre>
     if (visualizerPipTitleRef.current) visualizerPipTitleRef.current.textContent = current?.title || "Nothing playing";
     if (visualizerPipArtistRef.current) visualizerPipArtistRef.current.textContent = current?.artist || "";
     const pipWindow = visualizerPipWindowRef.current;
-    if (pipWindow && !pipWindow.closed) pipWindow.document.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
-  }, [current?.id, current?.title, current?.artist]);
+    if (pipWindow && !pipWindow.closed) {
+      pipWindow.document.title = current ? `${current.title} — SubhuMusic` : "SubhuMusic Visualizer";
+      pipWindow.document.body.style.background = pipBackgroundStyle(settings.playerBackground, current?.thumbnail, accent);
+      pipWindow.document.body.style.backgroundSize = "cover";
+      pipWindow.document.body.style.backgroundPosition = "center";
+    }
+  }, [current?.id, current?.title, current?.artist, current?.thumbnail, settings.playerBackground, accent]);
 
   useEffect(() => {
     const previous = visualizerPipPreviousLyricRef.current;
@@ -4491,6 +4564,8 @@ npm start`}</pre>
                 </div>
                 <div className="tool-row">
                   <button className={`icon-btn ${lyricsOpen ? "on" : ""}`} title={lyricsOpen ? "Hide lyrics" : "Show lyrics"} aria-label={lyricsOpen ? "Hide lyrics" : "Show lyrics"} onClick={() => setLyricsOpen((v) => !v)}><Ic n="lyrics" s={21} /></button>
+                  <button className={`icon-btn ${settings.visualizer ? "on" : ""}`} title={settings.visualizer ? "Turn visualizer off for lighter playback" : "Turn visualizer on"} aria-label={settings.visualizer ? "Turn visualizer off" : "Turn visualizer on"} aria-pressed={settings.visualizer} onClick={() => setSettings((s) => ({ ...s, visualizer: !s.visualizer }))}><Ic n="bars" s={21} /></button>
+                  <button className={`icon-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating player" : "Open picture-in-picture player"} aria-label={visualizerPipOpen ? "Close floating player" : "Open picture-in-picture player"} onClick={() => void toggleVisualizerPiP()}><Ic n={visualizerPipOpen ? "close" : "pip"} s={21} /></button>
                   {t.source === "online" && t.videoId && (
                     <button className={`icon-btn ${videoMode ? "on" : ""}`} title={videoMode ? "Switch to audio" : "Watch video"} aria-label={videoMode ? "Switch to audio" : "Watch video"} onClick={toggleVideoMode}>
                       <Ic n={videoMode ? "audio" : "video"} s={21} />
@@ -4520,10 +4595,7 @@ npm start`}</pre>
                         <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
                           {visualizerLive ? (isPlaying ? (visualizerSignal ? "LIVE AUDIO" : "WAITING FOR AUDIO") : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
                         </span>
-                        <button className={`icon-btn visualizer-pip-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} aria-label={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} onClick={() => void toggleVisualizerPiP()}>
-                          <Ic n={visualizerPipOpen ? "close" : "pip"} s={16} />
-                          <span>{visualizerPipOpen ? "Close PiP" : "Picture in picture"}</span>
-                        </button>
+                        <span className="visualizer-hint">Real-time audio spectrum</span>
                       </div>
                     </div>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
