@@ -485,7 +485,9 @@ function AppMain() {
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
   const nextPreloadAudioRef = useRef<HTMLAudioElement | null>(null);
-  const warmedNextIdRef = useRef<string | null>(null);
+  // Track/quality pairs warmed on pointer intent or as the queue advances.
+  // A short TTL avoids stale session entries while keeping repeat clicks fast.
+  const warmedStreamAtRef = useRef<Map<string, number>>(new Map());
   const autoNextCacheRef = useRef<Map<string, Promise<Track[]>>>(new Map());
   const autoNextItemsRef = useRef<Map<string, Track[]>>(new Map());
   const directCorsAttemptRef = useRef(false);
@@ -995,7 +997,6 @@ function AppMain() {
       // Keep the refs in sync before media events can fire; onPlaying/onError
       // read these refs and must see the newly selected track immediately.
       preloadedNextIdRef.current = null;
-      warmedNextIdRef.current = null;
       queueRef.current = finalList;
       qIndexRef.current = finalIdx;
       currentRef.current = selected;
@@ -1071,7 +1072,6 @@ function AppMain() {
     // queueing behavior.
     if (embedModeRef.current && selected.source === "online" && selected.videoId && embedIframeRef.current?.contentWindow) {
       preloadedNextIdRef.current = null;
-      warmedNextIdRef.current = null;
       currentRef.current = selected;
       qIndexRef.current = index;
       setPlaybackUi(true);
@@ -1099,7 +1099,6 @@ function AppMain() {
     }
 
     preloadedNextIdRef.current = null;
-    warmedNextIdRef.current = null;
     currentRef.current = selected;
     qIndexRef.current = index;
     setPlaybackUi(true);
@@ -2050,20 +2049,40 @@ function AppMain() {
     return undefined;
   };
 
-  // Warm only the server-side resolve for the next track with a 1-byte
-  // range fetch (negligible bandwidth, safe to fire at track start):
-  // covers skips that happen before the full preload below has run.
+  // A one-byte warm-up resolves YouTube's stream before a user commits to
+  // a song. The actual player still uses its one persistent audio element,
+  // so the analyser graph is never swapped or bypassed.
+  const warmTrackStream = (track: Track) => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
+    const key = `${qualityRef.current}:${track.videoId}`;
+    const now = Date.now();
+    const warmedAt = warmedStreamAtRef.current.get(key);
+    if (warmedAt && now - warmedAt < 10 * 60 * 1000) return;
+    warmedStreamAtRef.current.set(key, now);
+    const url = `/api/audio?videoId=${encodeURIComponent(track.videoId)}&quality=${qualityRef.current}`;
+    void fetch(url, { headers: { Range: "bytes=0-0" } })
+      .then((response) => {
+        if (!response.ok) {
+          if (warmedStreamAtRef.current.get(key) === now) warmedStreamAtRef.current.delete(key);
+          return;
+        }
+        void response.body?.cancel().catch(() => {});
+      })
+      .catch(() => {
+        if (warmedStreamAtRef.current.get(key) === now) warmedStreamAtRef.current.delete(key);
+      });
+    if (warmedStreamAtRef.current.size > 32) {
+      const oldest = warmedStreamAtRef.current.keys().next().value;
+      if (oldest) warmedStreamAtRef.current.delete(oldest);
+    }
+  };
+
+  // Warm the upcoming track as soon as playback starts, not only after the
+  // current song has accumulated a large buffer cushion.
   const warmNextResolve = () => {
     if (embedModeRef.current) return;
-    const cur = currentRef.current;
     const next = findNextPlaybackTrack();
-    if (!cur || !next || next.id === cur.id || next.source === "local" || !next.videoId) return;
-    if (warmedNextIdRef.current === next.id) return;
-    warmedNextIdRef.current = next.id;
-    const url = `/api/audio?videoId=${encodeURIComponent(next.videoId)}&quality=${qualityRef.current}`;
-    void fetch(url, { headers: { Range: "bytes=0-0" } })
-      .then((r) => { void r.body?.cancel().catch(() => {}); })
-      .catch(() => { /* best-effort warm-up only */ });
+    if (next) warmTrackStream(next);
   };
 
   const preloadNextTrack = () => {
@@ -2079,6 +2098,9 @@ function AppMain() {
       : null;
     if (!url) return;
     preloadedNextIdRef.current = next.id;
+    // Resolve the server stream in parallel with the media-element preload.
+    // The server now coalesces both requests into one resolver operation.
+    warmTrackStream(resolved);
     try {
       let el = nextPreloadAudioRef.current;
       if (!el) {
@@ -2094,6 +2116,17 @@ function AppMain() {
       }
     } catch { /* preload is best-effort only */ }
   };
+
+  // Prime the next queue item immediately after a song is selected. This
+  // covers the opening seconds of a track and newly-appended Autoplay picks;
+  // waiting until onTimeUpdate's buffer threshold made early skips feel slow.
+  useEffect(() => {
+    if (!current || !playIntentRef.current) return;
+    const next = findNextPlaybackTrack();
+    if (!next) return;
+    warmTrackStream(next);
+    preloadNextTrack();
+  }, [current?.id, current?.videoId, qIndex, queue.length, settings.autoPlay, settings.quality]);
 
   const toggleShuffle = useCallback(() => {
     const q = queueRef.current, idx = qIndexRef.current, cur = q[idx];
@@ -3160,7 +3193,12 @@ function AppMain() {
           </span>
         ) : null}
         <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
-        <button className="row-meta" onClick={() => playTracks(list, typeof index === "number" ? index : Math.max(0, list.findIndex((x) => x.id === t.id)))} style={{ textAlign: "left" }}>
+        <button className="row-meta"
+          onPointerEnter={() => warmTrackStream(t)}
+          onPointerDown={() => warmTrackStream(t)}
+          onFocus={() => warmTrackStream(t)}
+          onClick={() => playTracks(list, typeof index === "number" ? index : Math.max(0, list.findIndex((x) => x.id === t.id)))}
+          style={{ textAlign: "left" }}>
           <div className="row-title">{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
           <div className="row-sub">{t.artist}{t.album ? ` • ${t.album}` : ""}</div>
         </button>
@@ -3189,7 +3227,11 @@ function AppMain() {
   );
 
   const renderSongCard = ({ t, context, key }: { t: Track; context: Track[]; key?: string | number }) => (
-    <button key={key} className="card" onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
+    <button key={key} className="card"
+      onPointerEnter={() => warmTrackStream(t)}
+      onPointerDown={() => warmTrackStream(t)}
+      onFocus={() => warmTrackStream(t)}
+      onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
       <div className="card-art">
         {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
         <span className="card-play"><Ic n="play" s={20} /></span>
