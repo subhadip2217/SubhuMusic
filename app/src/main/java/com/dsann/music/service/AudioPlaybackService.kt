@@ -569,7 +569,10 @@ class AudioPlaybackService : MediaSessionService() {
             telemetryManager.onPlaybackStateChanged(isPlaying)
             playbackNeedsPriority = isPlaying || player.playWhenReady &&
                 player.playbackState == Player.STATE_BUFFERING
-            if (isPlaying) {
+            val bufferingForPlayback = player.playWhenReady &&
+                player.playbackState == Player.STATE_BUFFERING
+            if (isPlaying || bufferingForPlayback) {
+                // Keep the heartbeat alive during buffering; it drives stalled-stream recovery.
                 handler.removeCallbacks(progressUpdateRunnable)
                 handler.post(progressUpdateRunnable)
             } else {
