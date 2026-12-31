@@ -276,7 +276,19 @@ function EmbedDiag() {
 }
 
 function AppMain() {
-  const audioRef = useRef<HTMLAudioElement>(null);
+  // audioRef always points to the deck that is currently audible. The other
+  // mounted decks are filled ahead of time and promoted on a song tap, so
+  // playback does not throw away the already-buffered media request.
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const secondaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const tertiaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const attachPrimaryAudio = useCallback((element: HTMLAudioElement | null) => {
+    const previousPrimary = primaryAudioRef.current;
+    primaryAudioRef.current = element;
+    if (element && (!audioRef.current || audioRef.current === previousPrimary)) audioRef.current = element;
+    if (!element && audioRef.current === previousPrimary) audioRef.current = null;
+  }, []);
   const playbackGenerationRef = useRef(0);
   const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
   const gestureStartedTrackRef = useRef<string | null>(null);
@@ -461,6 +473,8 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<AudioNode | null>(null);
+  const mediaSourceElementRef = useRef<HTMLAudioElement | null>(null);
+  const mediaElementSourcesRef = useRef<WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>>(new WeakMap());
   // Mobile audio always stays on the native HTMLMediaElement output. Its
   // captureStream is used only as a read-only tap for the visualizer. Desktop
   // can safely route the media element through Web Audio.
@@ -484,9 +498,9 @@ function AppMain() {
   // Next-track preload (instant skip/transition): id of the track already
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
-  // Keep a tiny browser-side media buffer for likely first-play choices.
-  // The same-origin audio URL is reused by the main player, so the browser
-  // can serve its already-fetched opening data from its media/HTTP cache.
+  // Keep likely first-play choices in the two inactive, mounted audio decks.
+  // Selecting a prepared song promotes that exact element instead of issuing
+  // a second request and discarding its existing media buffer.
   const playbackPreloadAudioRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   // Track/quality pairs warmed on pointer intent or as the queue advances.
   // A short TTL avoids stale session entries while keeping repeat clicks fast.
@@ -656,6 +670,8 @@ function AppMain() {
       mediaSourceRef.current = null;
       mediaSourceKindRef.current = null;
       visualizerGainRef.current = null;
+      mediaSourceElementRef.current = null;
+      mediaElementSourcesRef.current = new WeakMap();
       mobileCaptureStreamRef.current = null;
       mobileCaptureTrackIdRef.current = null;
     }
@@ -725,6 +741,7 @@ function AppMain() {
       try { mediaSourceRef.current?.disconnect(); } catch { /* old capture track may already be ended */ }
       mediaSourceRef.current = null;
       mediaSourceKindRef.current = null;
+      mediaSourceElementRef.current = null;
     }
     visualizerSignalRef.current = false;
     lastVisualizerSignalAtRef.current = 0;
@@ -885,25 +902,35 @@ function AppMain() {
             liveTrack.removeEventListener("ended", recoverCaptureTrack);
           };
         }
-      } else if (!source || mediaSourceKindRef.current !== "element") {
+      } else {
         if (mediaSourceKindRef.current === "capture") {
           try { source?.disconnect(); } catch { /* replaced capture source */ }
           source = null;
           mediaSourceRef.current = null;
           mediaSourceKindRef.current = null;
+          mediaSourceElementRef.current = null;
         }
-        if (!source) {
-          // Browsers allow exactly one MediaElementAudioSourceNode per
-          // element; if it somehow already exists without our ref, this
-          // throws and we degrade to no visualizer instead of breaking audio.
+        // A prepared deck becomes the active media element on a song tap.
+        // Keep one MediaElementAudioSourceNode per deck (the browser forbids
+        // creating a second node for the same element) and reconnect only the
+        // newly active deck to the existing analyser.
+        if (mediaSourceElementRef.current !== audio) {
+          try { source?.disconnect(); } catch { /* previous deck is inactive */ }
+          source = null;
+          mediaSourceRef.current = null;
+          mediaSourceKindRef.current = null;
+        }
+        if (!source || mediaSourceKindRef.current !== "element") {
           try {
-            source = ctx.createMediaElementSource(audio);
+            source = mediaElementSourcesRef.current.get(audio) || ctx.createMediaElementSource(audio);
+            mediaElementSourcesRef.current.set(audio, source as MediaElementAudioSourceNode);
           } catch {
             setVisualizerLive(false);
             return;
           }
           mediaSourceRef.current = source;
           mediaSourceKindRef.current = "element";
+          mediaSourceElementRef.current = audio;
         }
       }
 
@@ -999,6 +1026,95 @@ function AppMain() {
     }
   }, [ensureAudioContext, resumeAudioContext]);
 
+  // Promote a prepared audio element instead of copying its URL into a
+  // different element. This preserves the request and its buffered bytes
+  // from the moment the user browses/touches a song row.
+  const selectAudioDeckForTrack = useCallback((track: Track): { audio: HTMLAudioElement; preloaded: boolean } | null => {
+    const cache = playbackPreloadAudioRef.current;
+    const key = track.source === "online" && track.videoId ? qualityRef.current + ":" + track.videoId : null;
+    let audio = key ? cache.get(key) || null : null;
+    let preloaded = false;
+    if (audio && key) {
+      preloaded = audio.dataset.smPreloadKey === key && !!(audio.currentSrc || audio.src) && !audio.error;
+      cache.delete(key);
+      delete audio.dataset.smPreloadKey;
+      if (!preloaded) audio = null;
+    }
+
+    const previous = audioRef.current;
+    if (!audio) {
+      const reserved = new Set(cache.values());
+      const decks = [primaryAudioRef.current, secondaryAudioRef.current, tertiaryAudioRef.current];
+      audio = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== previous && !reserved.has(deck)) || null;
+      // All inactive decks may already be preparing other songs. Reclaim the
+      // oldest one rather than making this tap wait for a fresh resolver.
+      if (!audio && cache.size) {
+        const oldest = cache.entries().next().value as [string, HTMLAudioElement] | undefined;
+        if (oldest) { cache.delete(oldest[0]); audio = oldest[1]; }
+      }
+      if (!audio) audio = previous;
+    }
+    if (!audio) return null;
+
+    for (const [cachedKey, cachedAudio] of cache.entries()) {
+      if (cachedAudio === audio) cache.delete(cachedKey);
+    }
+    if (previous && previous !== audio) {
+      previous.pause();
+      // Mobile captureStream belongs to the old element and must be rebuilt
+      // against the promoted deck. Desktop element sources are rewired by
+      // ensureAnalyser using the per-deck MediaElementAudioSourceNode cache.
+      resetMobileCapture();
+    }
+    audioRef.current = audio;
+    audio.volume = volumeRef.current;
+    audio.muted = mutedRef.current;
+    audio.playbackRate = speedRef.current;
+    audio.crossOrigin = "anonymous";
+    if (preloaded) {
+      audio.preload = "auto";
+      audio.dataset.smActiveTrackId = track.id;
+    } else {
+      audio.pause();
+      delete audio.dataset.smPreloadKey;
+      audio.dataset.smActiveTrackId = track.id;
+    }
+    return { audio, preloaded };
+  }, [resetMobileCapture]);
+
+  const primeTrackAudio = useCallback((track: Track): boolean => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
+    const key = qualityRef.current + ":" + track.videoId;
+    const cache = playbackPreloadAudioRef.current;
+    if (cache.has(key)) return true;
+    const active = audioRef.current;
+    const reserved = new Set(cache.values());
+    const decks = [primaryAudioRef.current, secondaryAudioRef.current, tertiaryAudioRef.current];
+    let preloader = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== active && !reserved.has(deck)) || null;
+    if (!preloader && cache.size) {
+      const oldest = cache.entries().next().value as [string, HTMLAudioElement] | undefined;
+      if (oldest) { cache.delete(oldest[0]); preloader = oldest[1]; }
+    }
+    if (!preloader) return false;
+    preloader.pause();
+    preloader.removeAttribute("src");
+    preloader.load();
+    preloader.preload = "auto";
+    preloader.crossOrigin = "anonymous";
+    preloader.volume = volumeRef.current;
+    preloader.muted = mutedRef.current;
+    preloader.playbackRate = speedRef.current;
+    preloader.dataset.smPreloadKey = key;
+    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
+    cache.set(key, preloader);
+    preloader.load();
+    return true;
+  }, []);
+
+  // On browsers where media preload is explicitly disabled, keep the small
+  // Range warm-up as a best-effort fallback.
   /* ---------- playback core ---------- */
   const playTracks = useCallback((tracks: Track[], startIdx = 0, opts?: { shuffleStart?: boolean; openPlayer?: boolean }) => {
     if (!tracks.length) return;
@@ -1031,7 +1147,8 @@ function AppMain() {
       queueRef.current = finalList;
       qIndexRef.current = finalIdx;
       currentRef.current = selected;
-      const audio = audioRef.current;
+      const deck = selectAudioDeckForTrack(selected);
+      const audio = deck?.audio || audioRef.current;
       if (audio) {
         stopEmbed();
         clearEmbedWatchdog();
@@ -1059,10 +1176,12 @@ function AppMain() {
             : null;
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
-          // event. Deferring it to the current-track effect loses transient
-          // browser user activation, especially on mobile Safari/Chrome.
-          audio.src = sourceUrl;
-          audio.load();
+          // event. If this song was pre-buffered, keep its existing media
+          // element and byte buffer; otherwise load it into the selected deck.
+          if (!deck?.preloaded) {
+            audio.src = sourceUrl;
+            audio.load();
+          }
           ensureAnalyser();
           gestureStartedTrackRef.current = selected.id;
           const playRequest = audio.play();
@@ -1093,7 +1212,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   // Start a queue transition in the event that caused it (Next/Previous,
   // queue selection, or the audio/YouTube ended event). Deferring this to the
@@ -1101,7 +1220,6 @@ function AppMain() {
   const startTrackImmediately = useCallback((track: Track, index: number) => {
     const selected = resolveLocal(track);
     const previousId = currentRef.current?.id;
-    const audio = audioRef.current;
 
     // Keep a live YouTube fallback player alive across track changes. Recreating
     // a cross-origin iframe for every song asks the browser to autoplay a new
@@ -1142,6 +1260,8 @@ function AppMain() {
     qIndexRef.current = index;
     setPlaybackUi(true);
     setQIndex(index);
+    const deck = selectAudioDeckForTrack(selected);
+    const audio = deck?.audio || audioRef.current;
     primeAudioAnalyser();
 
     stopEmbed();
@@ -1185,8 +1305,10 @@ function AppMain() {
       return;
     }
 
-    audio.src = sourceUrl;
-    audio.load();
+    if (!deck?.preloaded) {
+      audio.src = sourceUrl;
+      audio.load();
+    }
     ensureAnalyser();
     // Only set the marker when React will see a track change. Re-selecting
     // the current item does not run the track effect, so it needs no marker.
@@ -1200,7 +1322,7 @@ function AppMain() {
     });
     retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
@@ -1209,14 +1331,18 @@ function AppMain() {
 
   // load src whenever current track changes
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio || !current) return;
+    if (!current) return;
     if (embedModeRef.current && embedTransitionTrackRef.current === current.id) {
       // startTrackImmediately already issued loadVideoById to the active iframe.
       // Do not run stopEmbed() or replace the audio source for this transition.
       embedTransitionTrackRef.current = null;
       return;
     }
+    const resolved = resolveLocal(current);
+    const startedByGesture = gestureStartedTrackRef.current === current.id;
+    const deck = startedByGesture ? null : selectAudioDeckForTrack(resolved);
+    const audio = deck?.audio || audioRef.current;
+    if (!audio) return;
     setVisualizerLive(false);
     const generation = ++playbackGenerationRef.current;
     let cancelled = false;
@@ -1242,10 +1368,9 @@ function AppMain() {
     lastProgressUiAtRef.current = 0;
     setDuration(current.duration);
     audio.crossOrigin = "anonymous";
-    const resolved = resolveLocal(current);
     resetMobileCapture();
     audio.playbackRate = speed;
-    if (gestureStartedTrackRef.current === current.id) {
+    if (startedByGesture) {
       // Source and play() were already started inside the song-selection
       // or queue-transition handler. Consume the marker so revisiting this
       // track later always loads it again.
@@ -1253,6 +1378,18 @@ function AppMain() {
       if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       ensureAnalyser();
       retryAudioPlayback(current.id);
+      return cleanup;
+    }
+    if (deck?.preloaded) {
+      // The prebuffered element is already fetching/holding media bytes.
+      // Promote it without changing src or calling load(), then play from
+      // the existing buffer when queue state changes outside a direct tap.
+      ensureAnalyser();
+      if (playIntentRef.current) {
+        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        retryAudioPlayback(current.id);
+      }
+      if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       return cleanup;
     }
     if (resolved.source === "local") {
@@ -1312,7 +1449,7 @@ function AppMain() {
     })();
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture]);
+  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture, selectAudioDeckForTrack]);
 
   // dynamic album colour
   useEffect(() => {
@@ -2097,12 +2234,9 @@ function AppMain() {
 
   togglePlayRef.current = togglePlay;
 
-  // Seed the NEXT track (queue-next, or the first autoplay recommendation)
-  // into a throwaway <audio> element while the current song plays — the
-  // same trick YT Music uses for instant skips/transitions. This warms
-  // the server-side stream resolve (and the serverless container) and
-  // buffers the first bytes, so at skip/end the real element only pays
-  // for a cache-warm first-byte fetch instead of a cold resolve.
+  // Seed the NEXT track into an inactive, already-mounted audio deck while
+  // the current song plays. At the transition, promote that exact element
+  // so both its in-flight resolver request and buffered bytes are preserved.
   // Plain function (fresh closure per render) called from onTimeUpdate.
   const findNextPlaybackTrack = (): Track | undefined => {
     const cur = currentRef.current;
@@ -2119,40 +2253,9 @@ function AppMain() {
     return undefined;
   };
 
-  // Pre-buffer the opening media data for at most two likely choices. This
-  // runs while browsing, before the click, and respects mobile data-saver
-  // preferences. The main audio element still owns playback and the analyser.
-  const primeTrackAudio = (track: Track): boolean => {
-    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
-    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
-    const key = qualityRef.current + ":" + track.videoId;
-    const cache = playbackPreloadAudioRef.current;
-    if (cache.has(key)) return true;
-    const preloader = new Audio();
-    preloader.preload = "auto";
-    preloader.crossOrigin = "anonymous";
-    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
-    cache.set(key, preloader);
-    preloader.addEventListener("error", () => {
-      if (cache.get(key) !== preloader) return;
-      cache.delete(key);
-      preloader.removeAttribute("src");
-    }, { once: true });
-    preloader.load();
-    // Never let browsing create an unbounded queue of hidden media downloads.
-    while (cache.size > 2) {
-      const oldest = cache.entries().next();
-      if (oldest.done) break;
-      const [oldestKey, oldestAudio] = oldest.value;
-      oldestAudio.pause();
-      oldestAudio.removeAttribute("src");
-      oldestAudio.load();
-      cache.delete(oldestKey);
-    }
-    return true;
-  };
-
+  // Pre-buffer the actual inactive audio decks while the user browses.
+  // When one of those songs is selected, warmTrackStream's element is
+  // promoted directly; no second src/load request is made.
   // A tiny Range request is the low-data fallback when audio preloading is
   // disabled by the browser or the user's mobile data-saver preference.
   const warmTrackStream = (track: Track) => {
@@ -2329,8 +2432,8 @@ function AppMain() {
   }, [togglePlay, handleNext, handlePrev, toggleShuffle, cycleRepeat, toggleFav, resolveLocal, showToast]);
 
   /* audio events */
-  const onPlaying = () => {
-    if (embedModeRef.current) return;
+  const onPlaying = (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
+    if ((event && event.currentTarget !== audioRef.current) || embedModeRef.current) return;
     if (audioPlaybackRetryRef.current != null) {
       window.clearInterval(audioPlaybackRetryRef.current);
       audioPlaybackRetryRef.current = null;
@@ -2353,9 +2456,18 @@ function AppMain() {
       setSleep((s) => (s.mode === "off" ? { mode: "minutes", minutes: settings.sleepDefault, endsAt: Date.now() + settings.sleepDefault * 60000 } : s));
     }
   };
-  const onError = async () => {
-    const cur = currentRef.current; const a = audioRef.current;
-    if (!cur || !a) return;
+  const onError = async (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
+    const eventAudio = event?.currentTarget;
+    if (eventAudio && eventAudio !== audioRef.current) {
+      const preloadKey = eventAudio.dataset.smPreloadKey;
+      if (preloadKey && playbackPreloadAudioRef.current.get(preloadKey) === eventAudio) {
+        playbackPreloadAudioRef.current.delete(preloadKey);
+      }
+      delete eventAudio.dataset.smPreloadKey;
+      return;
+    }
+    const cur = currentRef.current; const a = eventAudio || audioRef.current;
+    if (!cur || !a || a !== audioRef.current) return;
     const generation = playbackGenerationRef.current;
     const stillCurrent = () => generation === playbackGenerationRef.current && currentRef.current?.id === cur.id;
     // Once the embed owns playback, element errors (aborted fetches etc.)
@@ -4650,83 +4762,77 @@ npm start`}</pre>
     void audioCtxRef.current?.close().catch(() => {});
   }, []);
 
+  const audioDeckProps: import("react").AudioHTMLAttributes<HTMLAudioElement> = {
+    preload: "auto",
+    crossOrigin: "anonymous",
+    loop: false,
+    onEmptied: (e) => {
+      if (e.currentTarget !== audioRef.current) return;
+      // Emptied fires asynchronously after every src/load() change —
+      // exactly when the active capture graph needs rebuilding.
+      resetMobileCapture();
+      if (!embedModeRef.current) ensureAnalyserRef.current();
+    },
+    onPlay: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current || e.currentTarget.paused) return;
+      setPlaybackUi(true);
+      ensureAnalyser();
+    },
+    onPlaying,
+    onLoadedData: (e) => { if (e.currentTarget === audioRef.current && !embedModeRef.current) ensureAnalyser(); },
+    onCanPlay: (e) => { if (e.currentTarget === audioRef.current && !embedModeRef.current) ensureAnalyser(); },
+    onPause: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current || !e.currentTarget.paused) return;
+      try {
+        if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+      } catch { /* Media Session is optional */ }
+      // A delayed pause event during a deck handoff must not cancel the new
+      // track's playback intent.
+      if (!playIntentRef.current) setPlaybackUi(false);
+    },
+    onTimeUpdate: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const a = e.currentTarget;
+      const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
+      const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
+      if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
+      const now = performance.now();
+      if (now - lastProgressUiAtRef.current < 300) return;
+      lastProgressUiAtRef.current = now;
+      setCurTime(a.currentTime);
+      if (videoModeRef.current && !embedModeRef.current) {
+        const syncNow = performance.now();
+        if (Math.abs(embedTimeRef.current - a.currentTime) > 1.25 && syncNow - lastVideoSyncAtRef.current > 1200) {
+          lastVideoSyncAtRef.current = syncNow;
+          embedSend("seekTo", [a.currentTime, true]);
+        }
+      }
+    },
+    onLoadedMetadata: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const d = e.currentTarget.duration;
+      if (isFinite(d) && d > 0) {
+        setDuration(d);
+        const cur = currentRef.current;
+        if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
+      }
+    },
+    onEnded: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const generation = playbackGenerationRef.current;
+      if (lastAutoAdvanceGenerationRef.current === generation) return;
+      lastAutoAdvanceGenerationRef.current = generation;
+      void advance("auto");
+    },
+    onError: (e) => { void onError(e); },
+  };
   /* ---------- shell ---------- */
   return (
     <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
       <h1 className="sr-only">SubhuMusic Web — Free Online Music Player</h1>
-      <audio
-        ref={audioRef}
-        preload="auto"
-        crossOrigin="anonymous"
-        loop={false}
-        onEmptied={() => {
-          // Emptied fires asynchronously after every src/load() change —
-          // exactly when the capture graph needs rebuilding. Resetting
-          // alone cancelled the pending capture-retry timer with nothing
-          // rescheduling it, leaving the visualizer flat until refresh.
-          resetMobileCapture();
-          if (!embedModeRef.current) ensureAnalyserRef.current();
-        }}
-        onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
-        onPlaying={onPlaying}
-        onLoadedData={() => { if (!embedModeRef.current) ensureAnalyser(); }}
-        onCanPlay={() => { if (!embedModeRef.current) ensureAnalyser(); }}
-        onPause={(e) => {
-          // Keep Android's lock-screen media controls in sync even when Chrome
-          // or the operating system pauses the native audio element.
-          if (!embedModeRef.current && e.currentTarget.paused) {
-            try {
-              if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
-            } catch { /* Media Session is optional */ }
-            // User/OS pause actions clear playIntentRef before calling pause().
-            // A delayed pause event during a track handoff must not cancel the
-            // new track's playback intent.
-            if (!playIntentRef.current) setPlaybackUi(false);
-          }
-        }}
-        onTimeUpdate={(e) => {
-          if (embedModeRef.current) return;
-          // Seed the next track early — once the current song has a safe
-          // buffer cushion (>=20s buffered ahead), or always in its last
-          // 45s — so manual skips and auto-transitions start instantly
-          // instead of paying a cold stream-resolve at the switch.
-          {
-            const a = e.currentTarget;
-            const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
-            const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
-            if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
-          }
-          const now = performance.now();
-          if (now - lastProgressUiAtRef.current < 300) return;
-          lastProgressUiAtRef.current = now;
-          const audio = e.currentTarget;
-          setCurTime(audio.currentTime);
-          if (videoModeRef.current && !embedModeRef.current) {
-            const now = performance.now();
-            if (Math.abs(embedTimeRef.current - audio.currentTime) > 1.25 && now - lastVideoSyncAtRef.current > 1200) {
-              lastVideoSyncAtRef.current = now;
-              embedSend("seekTo", [audio.currentTime, true]);
-            }
-          }
-        }}
-        onLoadedMetadata={(e) => {
-          if (embedModeRef.current) return;
-          const d = e.currentTarget.duration;
-          if (isFinite(d) && d > 0) {
-            setDuration(d);
-            const cur = currentRef.current;
-            if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
-          }
-        }}
-        onEnded={() => {
-          if (embedModeRef.current) return;
-          const generation = playbackGenerationRef.current;
-          if (lastAutoAdvanceGenerationRef.current === generation) return;
-          lastAutoAdvanceGenerationRef.current = generation;
-          void advance("auto");
-        }}
-        onError={() => void onError()}
-      />
+      <audio ref={attachPrimaryAudio} {...audioDeckProps} />
+      <audio ref={secondaryAudioRef} {...audioDeckProps} />
+      <audio ref={tertiaryAudioRef} {...audioDeckProps} />
       {embedSrc && (
         <iframe
           ref={embedIframeRef}
