@@ -484,7 +484,10 @@ function AppMain() {
   // Next-track preload (instant skip/transition): id of the track already
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
-  const nextPreloadAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Keep a tiny browser-side media buffer for likely first-play choices.
+  // The same-origin audio URL is reused by the main player, so the browser
+  // can serve its already-fetched opening data from its media/HTTP cache.
+  const playbackPreloadAudioRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   // Track/quality pairs warmed on pointer intent or as the queue advances.
   // A short TTL avoids stale session entries while keeping repeat clicks fast.
   const warmedStreamAtRef = useRef<Map<string, number>>(new Map());
@@ -2116,12 +2119,46 @@ function AppMain() {
     return undefined;
   };
 
-  // A one-byte warm-up resolves YouTube's stream before a user commits to
-  // a song. The actual player still uses its one persistent audio element,
-  // so the analyser graph is never swapped or bypassed.
+  // Pre-buffer the opening media data for at most two likely choices. This
+  // runs while browsing, before the click, and respects mobile data-saver
+  // preferences. The main audio element still owns playback and the analyser.
+  const primeTrackAudio = (track: Track): boolean => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
+    const key = qualityRef.current + ":" + track.videoId;
+    const cache = playbackPreloadAudioRef.current;
+    if (cache.has(key)) return true;
+    const preloader = new Audio();
+    preloader.preload = "auto";
+    preloader.crossOrigin = "anonymous";
+    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
+    cache.set(key, preloader);
+    preloader.addEventListener("error", () => {
+      if (cache.get(key) !== preloader) return;
+      cache.delete(key);
+      preloader.removeAttribute("src");
+    }, { once: true });
+    preloader.load();
+    // Never let browsing create an unbounded queue of hidden media downloads.
+    while (cache.size > 2) {
+      const oldest = cache.entries().next();
+      if (oldest.done) break;
+      const [oldestKey, oldestAudio] = oldest.value;
+      oldestAudio.pause();
+      oldestAudio.removeAttribute("src");
+      oldestAudio.load();
+      cache.delete(oldestKey);
+    }
+    return true;
+  };
+
+  // A tiny Range request is the low-data fallback when audio preloading is
+  // disabled by the browser or the user's mobile data-saver preference.
   const warmTrackStream = (track: Track) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
-    const key = `${qualityRef.current}:${track.videoId}`;
+    if (primeTrackAudio(track)) return;
+    const key = qualityRef.current + ":" + track.videoId;
     const now = Date.now();
     const warmedAt = warmedStreamAtRef.current.get(key);
     if (warmedAt && now - warmedAt < 10 * 60 * 1000) return;
@@ -2165,23 +2202,9 @@ function AppMain() {
       : null;
     if (!url) return;
     preloadedNextIdRef.current = next.id;
-    // Resolve the server stream in parallel with the media-element preload.
-    // The server now coalesces both requests into one resolver operation.
+    // warmTrackStream also starts a bounded browser-side media preload, so
+    // the next track follows the exact same fast path as first-play choices.
     warmTrackStream(resolved);
-    try {
-      let el = nextPreloadAudioRef.current;
-      if (!el) {
-        el = new Audio();
-        el.preload = "auto";
-        nextPreloadAudioRef.current = el;
-      }
-      if (el.dataset.url !== url) {
-        el.crossOrigin = "anonymous";
-        el.dataset.url = url;
-        el.src = url;
-        el.load();
-      }
-    } catch { /* preload is best-effort only */ }
   };
 
   // Prime the next queue item immediately after a song is selected. This
@@ -3264,7 +3287,7 @@ function AppMain() {
   // happen almost back-to-back. It keeps the real player/audio analyser intact.
   useEffect(() => {
     if (view !== "explore") return;
-    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 2)];
+    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 1)];
     const seen = new Set<string>();
     for (const track of candidates) {
       if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
@@ -4613,7 +4636,14 @@ npm start`}</pre>
 
   useEffect(() => () => {
     if (captureRetryTimerRef.current != null) window.clearTimeout(captureRetryTimerRef.current);
-    try { nextPreloadAudioRef.current?.pause(); nextPreloadAudioRef.current?.removeAttribute("src"); } catch { /* already released */ }
+    try {
+      for (const preloader of playbackPreloadAudioRef.current.values()) {
+        preloader.pause();
+        preloader.removeAttribute("src");
+        preloader.load();
+      }
+      playbackPreloadAudioRef.current.clear();
+    } catch { /* already released */ }
     mobileCaptureStreamCleanupRef.current?.();
     mobileCaptureStreamCleanupRef.current = null;
     try { visualizerGainRef.current?.disconnect(); mediaSourceRef.current?.disconnect(); } catch { /* graph already closed */ }
