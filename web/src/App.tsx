@@ -1320,7 +1320,7 @@ function AppMain() {
     });
     retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
