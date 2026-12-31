@@ -97,7 +97,6 @@ fun TopAudioVisualizerPill(
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
-    onClose: () -> Unit = {},
     sizeScale: Float = 1f,
     animateColors: Boolean = true,
     animationSpeed: Float = 1f,
@@ -137,8 +136,9 @@ fun TopAudioVisualizerPill(
         }
         // The card sits above the app's bottom controls. Keep its drag range inside
         // the visible activity even on short phones and in landscape orientation.
+        val bottomCardPadding = if (maxHeight < 560.dp) 76.dp else 150.dp
         val maxDragY = with(density) {
-            (maxHeight - 312.dp - 124.dp).toPx().coerceAtLeast(0f)
+            (maxHeight - 312.dp - bottomCardPadding - 8.dp).toPx().coerceAtLeast(0f)
         }
 
         Box(
@@ -211,7 +211,7 @@ fun TopAudioVisualizerPill(
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 112.dp)
+                    .padding(end = 12.dp, bottom = bottomCardPadding)
                     .offset { IntOffset(dragOffsetX.roundToInt(), dragOffsetY.roundToInt()) }
                     .width(cardWidth)
                     .shadow(22.dp, RoundedCornerShape(22.dp))
@@ -445,7 +445,7 @@ private fun CompactSpectrumCanvas(
             val path = Path()
             repeat(count) { index ->
                 val x = if (count == 1) size.width / 2f else size.width * index / (count - 1f)
-                val level = if (isPlaying) levels[index].coerceIn(0f, 1f) else 0.025f
+                val level = if (isPlaying) levels.getOrNull(index)?.coerceIn(0f, 1f) ?: 0.025f else 0.025f
                 val y = centerY - (0.04f + level * 0.43f) * size.height
                 if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
@@ -460,7 +460,7 @@ private fun CompactSpectrumCanvas(
         val gap = size.width * 0.025f
         val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(1f)
         repeat(count) { index ->
-            val level = if (isPlaying) levels[index].coerceIn(0f, 1f) else 0.035f
+            val level = if (isPlaying) levels.getOrNull(index)?.coerceIn(0f, 1f) ?: 0.035f else 0.035f
             val barHeight = (size.height * (0.10f + level * 0.86f)).coerceIn(2.dp.toPx(), size.height)
             val x = index * (barWidth + gap)
             val y = centerY - barHeight / 2f
