@@ -31,16 +31,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -77,7 +70,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Compact in-app visualizer trigger and draggable expanded card.
+ * Compact in-app spectrum trigger and draggable glass visualizer/lyrics card.
  *
  * This deliberately stays inside the activity's Compose content. It does not use
  * Android's system Picture-in-Picture APIs, overlay permission, or a background window.
