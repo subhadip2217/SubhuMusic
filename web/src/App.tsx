@@ -515,10 +515,13 @@ function AppMain() {
   const defaultSleepAppliedRef = useRef(false);
   const lastProgressUiAtRef = useRef(0);
   const setPlaybackUi = useCallback((playing: boolean) => {
-    if (!playing && audioPlaybackRetryRef.current != null) {
-      window.clearInterval(audioPlaybackRetryRef.current);
-      audioPlaybackRetryRef.current = null;
-    }
+    // NOTE: do not kill the retry interval here. A single play() rejection
+    // used to call setPlaybackUi(false), which cleared playIntentRef and
+    // stopped retryAudioPlayback for good — the song then stayed paused
+    // until the user tapped Play many times, and the analyser (which is
+    // only built while play intent is on) stayed flat until a refresh.
+    // The retry loop already self-clears on its next tick when intent is
+    // off, so a deliberate pause still stops it within 500ms.
     playIntentRef.current = playing;
     try {
       if ("mediaSession" in navigator) {
@@ -542,18 +545,28 @@ function AppMain() {
         audioPlaybackRetryRef.current = null;
         return;
       }
+      // While the server is still resolving/streaming the first bytes
+      // (cold Vercel start can take many seconds), calling play() every
+      // 500ms just churns AbortError rejections and can abort the load
+      // in some browsers. Wait for data instead — canplay/playing events
+      // and onPlaying start the song; this loop only needs to act once
+      // the element has something to play or has failed. These waits run
+      // BEFORE the attempt counter so a slow-but-healthy load doesn't
+      // burn the retry budget while it's still in flight.
+      const NETWORK_LOADING = 2; // HTMLMediaElement.NETWORK_LOADING
+      if (audio.networkState === NETWORK_LOADING && audio.readyState < 2 && !audio.error) return;
+      if (audio.error) return; // onError fallback owns source replacement
       if (attempts++ >= 40) {
         if (audioPlaybackRetryRef.current != null) window.clearInterval(audioPlaybackRetryRef.current);
         audioPlaybackRetryRef.current = null;
         setIsPlaying(false);
         return;
       }
-      void audio.play().catch((error: any) => {
-        if (error?.name !== "AbortError" && currentRef.current?.id === trackId && playIntentRef.current) {
-          // Keep the requested playback intent alive so the watchdog can
-          // switch to the YouTube player without another Play tap.
-          setIsPlaying(false);
-        }
+      void audio.play().catch(() => {
+        // Keep intent + UI alive across rejections (AbortError from a
+        // racing load(), NotAllowedError before activation, etc.).
+        // Flipping the icon to Play here made users tap repeatedly and
+        // each tap aborted the previous attempt. The loop retries.
       });
     };
     audioPlaybackRetryRef.current = window.setInterval(retry, 500);
@@ -630,7 +643,19 @@ function AppMain() {
   // is surfaced immediately instead of leaving a frozen, silent graph.
   const ensureAudioContext = useCallback((): AudioContext | null => {
     let ctx = audioCtxRef.current;
-    if (ctx) return ctx.state === "closed" ? null : ctx;
+    if (ctx && ctx.state !== "closed") return ctx;
+    if (ctx) {
+      // A closed context's nodes are all dead. Previously this returned
+      // null forever, so the visualizer could never come back without a
+      // page refresh. Drop the dead graph and create a fresh context.
+      audioCtxRef.current = null;
+      analyserRef.current = null;
+      mediaSourceRef.current = null;
+      mediaSourceKindRef.current = null;
+      visualizerGainRef.current = null;
+      mobileCaptureStreamRef.current = null;
+      mobileCaptureTrackIdRef.current = null;
+    }
     const Ctx = window.AudioContext || (window as any).webkitAudioContext;
     if (!Ctx) return null;
     ctx = new Ctx({ latencyHint: "playback" }) as AudioContext;
@@ -936,12 +961,15 @@ function AppMain() {
     const now = performance.now();
     if (now - visualizerRecoverAtRef.current < 6000) return;
     visualizerRecoverAtRef.current = now;
+    if (embedModeRef.current) return;
     const ctx = audioCtxRef.current;
     if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
       void resumeAudioContext(ctx);
-      return;
+      // Fall through and rebuild too: a suspended context alone doesn't
+      // explain a silent graph (dropped edge / stale capture track), and
+      // resume-only recovery left the visualizer flat until reload when
+      // resume() needed a user gesture the watchdog doesn't have.
     }
-    if (embedModeRef.current) return;
     detachAnalyser();
     resetMobileCapture();
     ensureAnalyserRef.current();
@@ -1035,14 +1063,22 @@ function AppMain() {
           ensureAnalyser();
           gestureStartedTrackRef.current = selected.id;
           const playRequest = audio.play();
+          // Start the retry loop + embed watchdog synchronously here, not
+          // only in the current-track effect: the effect runs after a
+          // render and its cleanup can clear the watchdog, leaving a
+          // failed first play() with nothing retrying it. One tap must
+          // be enough — the loop keeps calling play() until the song
+          // actually starts (or the watchdog/onError fallback takes over).
+          retryAudioPlayback(selected.id);
+          if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
           void playRequest.catch((error: DOMException) => {
             if (currentRef.current?.id !== selected.id || error?.name === "AbortError") return;
+            // Keep play intent alive: clearing it here killed the retry
+            // loop above, so the first play stayed paused until the user
+            // tapped Play many times. Media errors continue through the
+            // normal resolver/mirror fallback via onError.
             if (error?.name === "NotAllowedError") {
-              setPlaybackUi(false);
               showToast("Your browser blocked autoplay. Tap Play once to allow audio on this site.");
-            } else {
-              setPlaybackUi(false);
-              // Media errors continue through the normal resolver/mirror fallback.
             }
           });
         } else {
@@ -1054,7 +1090,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi]);
+  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   // Start a queue transition in the event that caused it (Next/Previous,
   // queue selection, or the audio/YouTube ended event). Deferring this to the
@@ -1377,7 +1413,12 @@ function AppMain() {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     if (!mobile) return;
     const audio = audioRef.current;
-    if ((playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
+    // Build the graph whenever the visualizer becomes visible, even if
+    // the element is still buffering (paused=true while play() is
+    // pending on a slow first load). Gating on !paused meant opening
+    // the player during a slow start never built the graph, and the
+    // spectrum stayed flat until the next track or a refresh.
+    if ((playerOpen || visualizerPipOpen) && settings.visualizer && audio) {
       ensureAnalyser();
     } else if ((!playerOpen && !visualizerPipOpen) || !settings.visualizer) {
       if (analyserRef.current) detachAnalyser();
@@ -1395,7 +1436,10 @@ function AppMain() {
   // and means it's already correct when play() lands.
   useEffect(() => {
     if (!settings.visualizer || (!playerOpen && !visualizerPipOpen)) return;
-    const timers = [0, 150, 400, 900, 1800, 3000].map((delay) =>
+    // Extended ladder: a cold first load can take >3s before the
+    // capture track / CORS-readable source exists, so keep retrying
+    // well past the old 3s cutoff instead of giving up until refresh.
+    const timers = [0, 150, 400, 900, 1800, 3000, 5000, 8000].map((delay) =>
       window.setTimeout(() => {
         if (!embedModeRef.current) ensureAnalyserRef.current();
       }, delay)
@@ -1629,10 +1673,15 @@ function AppMain() {
     retry();
     embedPlaybackRetryRef.current = window.setInterval(retry, 700);
   }
-  // If the server proxy hasn't produced sound within a few seconds (the
-  // bot-wall gauntlet usually ends in a 502), jump straight to the embed
-  // instead of letting the user sit in silence through repeated attempts.
-  function armEmbedWatchdog(videoId: string, ms = 8000) {
+  // If the server proxy hasn't produced sound for a long while (the
+  // bot-wall gauntlet usually ends in a 502), jump to the embed instead
+  // of letting the user sit in silence through repeated attempts.
+  // The timeout must be generous: a cold Vercel function + InnerTube
+  // resolve routinely takes 8-15s on the very first play, and jumping
+  // to the embed at 8s aborted that healthy load, switched the track
+  // to iframe playback (which can never feed the spectrum analyser),
+  // and left the visualizer flat until a refresh.
+  function armEmbedWatchdog(videoId: string, ms = 20000) {
     clearEmbedWatchdog();
     embedWatchdogRef.current = window.setTimeout(() => {
       embedWatchdogRef.current = null;
@@ -1641,7 +1690,16 @@ function AppMain() {
       // embed (which aborts the audio element) while it's in flight.
       if (mirrorRacingRef.current) { armEmbedWatchdog(videoId, 4000); return; }
       const a = audioRef.current;
-      if (a && (a.paused || a.readyState < 3)) startEmbed(videoId);
+      if (!a) return;
+      // Still actively loading from the server: wait longer instead of
+      // aborting a slow-but-healthy first-byte fetch. Only give up when
+      // the element is idle/failed with nothing in flight.
+      const NETWORK_LOADING = 2; // HTMLMediaElement.NETWORK_LOADING
+      if (a.networkState === NETWORK_LOADING && a.readyState < 3 && !a.error) {
+        armEmbedWatchdog(videoId, 8000);
+        return;
+      }
+      if (a.paused || a.readyState < 3) startEmbed(videoId);
     }, ms);
   }
   function stopEmbed() {
@@ -1674,7 +1732,10 @@ function AppMain() {
     a.load();
     ensureAnalyser();
     if (autoplay) {
-      a.play().catch(() => setPlaybackUi(false));
+      // Keep intent alive across rejection; the retry loop keeps trying
+      // until the song starts instead of needing more Play taps.
+      a.play().catch(() => { /* retry loop + watchdog own recovery */ });
+      retryAudioPlayback(cur.id);
       armEmbedWatchdog(cur.videoId);
     } else {
       setPlaybackUi(false);
@@ -2018,12 +2079,18 @@ function AppMain() {
       ensureAnalyser();
       void resumeAudioContext();
       setPlaybackUi(true);
-      a.play().catch(() => { setPlaybackUi(false); showToast("Couldn't start playback — check your connection."); });
+      // One tap must be enough: keep intent alive across rejection and
+      // let the retry loop + embed watchdog drive recovery, instead of
+      // clearing intent here (which forced many Play taps on first play
+      // and left the analyser unbuilt/flat until a refresh).
+      a.play().catch(() => { /* retry loop owns recovery */ });
+      retryAudioPlayback(cur.id);
+      if (cur.source === "online" && cur.videoId) armEmbedWatchdog(cur.videoId);
     } else {
       setPlaybackUi(false);
       a.pause();
     }
-  }, [ensureAnalyser, showToast, isPlaying]);
+  }, [ensureAnalyser, showToast, isPlaying, retryAudioPlayback]);
 
   togglePlayRef.current = togglePlay;
 
@@ -2280,6 +2347,7 @@ function AppMain() {
       a.src = directAudioUrlRef.current;
       a.load();
       if (playIntentRef.current) a.play().catch(() => {});
+      if (cur.id) retryAudioPlayback(cur.id);
       armEmbedWatchdog(cur.videoId || "");
       return;
     }
@@ -2327,6 +2395,7 @@ function AppMain() {
       a.load();
       ensureAnalyser();
       if (playIntentRef.current) a.play().catch(() => {});
+      retryAudioPlayback(cur.id);
       armEmbedWatchdog(cur.videoId);
       return;
     }
@@ -4548,7 +4617,14 @@ npm start`}</pre>
         preload="auto"
         crossOrigin="anonymous"
         loop={false}
-        onEmptied={resetMobileCapture}
+        onEmptied={() => {
+          // Emptied fires asynchronously after every src/load() change —
+          // exactly when the capture graph needs rebuilding. Resetting
+          // alone cancelled the pending capture-retry timer with nothing
+          // rescheduling it, leaving the visualizer flat until refresh.
+          resetMobileCapture();
+          if (!embedModeRef.current) ensureAnalyserRef.current();
+        }}
         onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
         onPlaying={onPlaying}
         onLoadedData={() => { if (!embedModeRef.current) ensureAnalyser(); }}
