@@ -309,6 +309,10 @@ export function pageHeader(node) {
 
 // ---------- stream resolution (same clients as Android app) ----------
 const streamCache = new Map();
+// Share an in-flight resolve between the real player and speculative preloads.
+// This prevents a hover/next-track warm-up from racing a second full set of
+// InnerTube requests when the user clicks before the warm-up has completed.
+const streamResolveInflight = new Map();
 
 async function tryPlayer(ctx, ua, clientName, videoId) {
   const data = await innertube("player", {
@@ -637,29 +641,45 @@ export async function resolveStream(videoId, quality = "auto") {
   const key = videoId + ":" + quality;
   const hit = streamCache.get(key);
   if (hit && hit.expiresAt > Date.now() + 60000) return hit;
-  // The older ANDROID/IOS/IOS_PRODUCER clients return direct URLs from
-  // trusted IPs; IOS_PRODUCER and ANDROID_VR are far less likely to hit
-  // YouTube's datacenter "not a bot" check (Vercel egress). Newer clients
-  // are SABR-only (no URLs). Attempts run concurrently so a blocked or
-  // slow client never stalls playback behind sequential timeouts.
-  const attempts = [
-    () => tryPlayer(androidCtx(), UA_ANDROID, "ANDROID", videoId),
-    () => tryPlayer(androidVrCtx(), UA_ANDROID_VR, "ANDROID_VR", videoId),
-    () => tryPlayer(iosCtx(), UA_IOS, "IOS", videoId),
-    () => tryPlayer(iosProducerCtx(), UA_IOS_PRODUCER, "IOS_PRODUCER", videoId),
-    () => tryPlayer(webEmbeddedCtx(videoId), UA_DESKTOP, "WEB_EMBEDDED_PLAYER", videoId),
-    () => tryPlayer(tvEmbeddedCtx(), UA_DESKTOP, "TVHTML5_SIMPLY_EMBEDDED_PLAYER", videoId),
-  ];
-  let lastErr;
+
+  // A speculative Range: bytes=0-0 request and the actual <audio> request
+  // can arrive together. Join the same promise so a click never launches a
+  // second six-client resolver race while the preload is already resolving.
+  const pending = streamResolveInflight.get(key);
+  if (pending) return pending;
+
+  const request = (async () => {
+    // The older ANDROID/IOS/IOS_PRODUCER clients return direct URLs from
+    // trusted IPs; IOS_PRODUCER and ANDROID_VR are far less likely to hit
+    // YouTube's datacenter "not a bot" check (Vercel egress). Newer clients
+    // are SABR-only (no URLs). Attempts run concurrently so a blocked or
+    // slow client never stalls playback behind sequential timeouts.
+    const attempts = [
+      () => tryPlayer(androidCtx(), UA_ANDROID, "ANDROID", videoId),
+      () => tryPlayer(androidVrCtx(), UA_ANDROID_VR, "ANDROID_VR", videoId),
+      () => tryPlayer(iosCtx(), UA_IOS, "IOS", videoId),
+      () => tryPlayer(iosProducerCtx(), UA_IOS_PRODUCER, "IOS_PRODUCER", videoId),
+      () => tryPlayer(webEmbeddedCtx(videoId), UA_DESKTOP, "WEB_EMBEDDED_PLAYER", videoId),
+      () => tryPlayer(tvEmbeddedCtx(), UA_DESKTOP, "TVHTML5_SIMPLY_EMBEDDED_PLAYER", videoId),
+    ];
+    let lastErr;
+    try {
+      const { formats, expiresIn, ua } = await Promise.any(attempts.map((run) =>
+        run().catch((e) => { lastErr = e; throw e; })
+      ));
+      const f = pickAudio(formats, quality) || pickAudio(formats, "auto");
+      const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: ua || UA_ANDROID };
+      streamCache.set(key, out);
+      return out;
+    } catch {
+      throw lastErr || new Error("stream unavailable on all clients");
+    }
+  })();
+
+  streamResolveInflight.set(key, request);
   try {
-    const { formats, expiresIn, ua } = await Promise.any(attempts.map((run) =>
-      run().catch((e) => { lastErr = e; throw e; })
-    ));
-    const f = pickAudio(formats, quality) || pickAudio(formats, "auto");
-    const out = { url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || null, expiresAt: Date.now() + expiresIn * 1000, ua: ua || UA_ANDROID };
-    streamCache.set(key, out);
-    return out;
-  } catch {
-    throw lastErr || new Error("stream unavailable on all clients");
+    return await request;
+  } finally {
+    if (streamResolveInflight.get(key) === request) streamResolveInflight.delete(key);
   }
 }
