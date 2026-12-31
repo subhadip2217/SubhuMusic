@@ -1599,16 +1599,20 @@ class AudioPlaybackService : MediaSessionService() {
                     return@launch
                 }
 
-                val writer = CacheWriter(
+                lateinit var writer: CacheWriter
+                writer = CacheWriter(
                     createCacheDataSourceFactory(applicationContext).createDataSourceForDownloading(),
                     DataSpec.Builder().setUri(uri).setKey(cacheKey).build(),
                     null,
                     CacheWriter.ProgressListener { _, _, _ ->
-                        // The background reader is optional; cancel it as soon as playback needs
-                        // bandwidth so the primary Media3 source can refill without competition.
-                        if (playbackNeedsPriority && playbackBufferAheadMs < CACHE_MIN_BUFFER_AHEAD_MS) {
+                        // Cancel only this writer: a new song may already own the active writer slot.
+                        if (playbackNeedsPriority &&
+                            playbackBufferAheadMs < CACHE_MIN_BUFFER_AHEAD_MS &&
+                            fullTrackCacheKey == cacheKey &&
+                            activeFullTrackCacheWriter === writer
+                        ) {
                             cachePausedForPlaybackKey = cacheKey
-                            activeFullTrackCacheWriter?.cancel()
+                            writer.cancel()
                         }
                     }
                 )
@@ -1678,7 +1682,7 @@ class AudioPlaybackService : MediaSessionService() {
                 // A next-track warmup is best-effort. Never let it compete with an active
                 // track that has less than the safe playback buffer ahead.
                 val canWarmNextTrack = withContext(Dispatchers.Main) {
-                    !player.isPlaying ||
+                    !player.playWhenReady ||
                         (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L) >=
                         CACHE_START_BUFFER_AHEAD_MS
                 }
