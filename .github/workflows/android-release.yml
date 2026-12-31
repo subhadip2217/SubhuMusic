@@ -96,7 +96,7 @@ jobs:
         run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Run Android unit tests
-        run: ./gradlew --no-daemon --stacktrace :app:testReleaseUnitTest
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
 
       - name: Build optimized ARM64-v8a release APK
         env:
