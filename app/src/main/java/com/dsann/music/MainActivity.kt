@@ -208,6 +208,8 @@ class MainActivity : AppCompatActivity() {
             val playerBackgroundColor by playerViewModel.playerBackgroundColor.collectAsStateWithLifecycle()
             val dynamicAlbumColor = if (currentSong != null) playerBackgroundColor else null
             val isPlaying by playerViewModel.isPlaying.collectAsStateWithLifecycle()
+            val currentPosition by playerViewModel.currentPosition.collectAsStateWithLifecycle()
+            val duration by playerViewModel.duration.collectAsStateWithLifecycle()
             val visualizerLevels by PlaybackAudioVisualizer.levels.collectAsStateWithLifecycle()
             val topVisualizerSettings: SettingsViewModel =
                 androidx.lifecycle.viewmodel.compose.viewModel(viewModelStoreOwner = this@MainActivity)
@@ -681,9 +683,7 @@ class MainActivity : AppCompatActivity() {
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .statusBarsPadding()
-                                .padding(top = 8.dp)
+                                .fillMaxSize()
                                 .zIndex(30f)
                         ) {
                             currentSong?.let { song ->
@@ -695,6 +695,14 @@ class MainActivity : AppCompatActivity() {
                                     isPlaying = isPlaying,
                                     style = topVisualizerStyle,
                                     colorPreset = topVisualizerColor,
+                                    currentPositionMs = currentPosition,
+                                    durationMs = duration,
+                                    onSeek = playerViewModel::seekTo,
+                                    onPrevious = { playerViewModel.playPreviousSong() },
+                                    onPlayPause = {
+                                        if (isPlaying) playerViewModel.pauseAudio() else playerViewModel.playAudio()
+                                    },
+                                    onNext = { playerViewModel.playNextSong() },
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
