@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -69,7 +70,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.statusBarsPadding
 import coil.compose.AsyncImage
 import java.util.Locale
 import kotlin.math.max
@@ -179,7 +179,7 @@ fun TopAudioVisualizerPill(
                     modifier = Modifier
                         .size(30.dp * safeScale)
                         .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C))),
+                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C)))),
                     contentAlignment = Alignment.Center
                 ) {
                     if (artworkUri != null) {
