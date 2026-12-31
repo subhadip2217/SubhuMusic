@@ -306,7 +306,7 @@ function AppMain() {
   const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
   const gestureStartedTrackRef = useRef<string | null>(null);
   const advanceRequestRef = useRef(0);
-  const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS) }));
+  const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS), visualizer: true }));
   const [systemTheme, setSystemTheme] = useState<"Light" | "Dark">(() => window.matchMedia?.("(prefers-color-scheme: light)").matches ? "Light" : "Dark");
   const themeMode = settings.themeMode === "System" ? systemTheme : settings.themeMode;
   const [view, setView] = useState<View>("explore");
@@ -457,6 +457,7 @@ function AppMain() {
 
   const [dynamicColor, setDynamicColor] = useState<string | null>(null);
   const playIntentRef = useRef(false);
+  const resumePlaybackInFlightRef = useRef(false);
   const fallbackTriedRef = useRef(false);
   const embedModeRef = useRef(false);
   const embedStateRef = useRef(-1);
@@ -526,7 +527,6 @@ function AppMain() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const visualizerPipWindowRef = useRef<Window | null>(null);
   const visualizerPipCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const visualizerPipToggleRef = useRef<HTMLButtonElement | null>(null);
   const visualizerPipTitleRef = useRef<HTMLElement | null>(null);
   const visualizerPipArtistRef = useRef<HTMLElement | null>(null);
   const visualizerPipStatusRef = useRef<HTMLElement | null>(null);
@@ -613,7 +613,7 @@ function AppMain() {
   }, []);
 
   /* ---------- persisted state ---------- */
-  useEffect(() => { save("sm_settings", settings); setCustomResolver(settings.resolverUrl); }, [settings]);
+  useEffect(() => { save("sm_settings", { ...settings, visualizer: true }); setCustomResolver(settings.resolverUrl); }, [settings]);
   useEffect(() => { save("sm_favs", favs.map(sanitizeTrack)); }, [favs]);
   useEffect(() => { save("sm_playlists", playlists.map((p) => ({ ...p, tracks: p.tracks.map(sanitizeTrack) }))); }, [playlists]);
   useEffect(() => { save("sm_history", history.slice(0, 200).map((h) => ({ ...h, track: sanitizeTrack(h.track) }))); }, [history]);
@@ -1149,7 +1149,7 @@ function AppMain() {
       if (at >= 0 && at === qIndexRef.current) {
         playbackGenerationRef.current += 1;
         if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); playIntentRef.current = true; }
-        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; a.play().catch(() => setIsPlaying(false)); } }
+        else { const a = audioRef.current; if (a) { a.currentTime = 0; playIntentRef.current = true; void a.play().catch(() => { if (currentRef.current) retryAudioPlayback(currentRef.current.id); }); } }
         if (opts?.openPlayer) setPlayerOpen(true);
         return;
       }
@@ -1341,7 +1341,7 @@ function AppMain() {
       if (currentRef.current?.id !== selected.id || error?.name === "AbortError") return;
       // Do not cancel autoplay intent when this first attempt fails. Keep
       // retrying and let the embed watchdog recover this same next track.
-      setIsPlaying(false);
+      // Keep playback intent active; retryAudioPlayback owns transient failures.
     });
     retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
@@ -1409,7 +1409,7 @@ function AppMain() {
       // the existing buffer when queue state changes outside a direct tap.
       ensureAnalyser();
       if (playIntentRef.current) {
-        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
         retryAudioPlayback(current.id);
       }
       if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
@@ -1421,7 +1421,7 @@ function AppMain() {
       audio.load();
       ensureAnalyser();
       if (playIntentRef.current) {
-        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
         retryAudioPlayback(current.id);
       }
       return cleanup;
@@ -1453,7 +1453,7 @@ function AppMain() {
           audio.load();
           ensureAnalyser();
           if (playIntentRef.current) {
-            audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+            void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
             retryAudioPlayback(current.id);
           }
           armEmbedWatchdog(videoId);
@@ -1465,7 +1465,7 @@ function AppMain() {
       audio.load();
       ensureAnalyser();
       if (playIntentRef.current) {
-        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
         retryAudioPlayback(current.id);
       }
       armEmbedWatchdog(videoId);
@@ -1490,7 +1490,7 @@ function AppMain() {
       title: current.title, artist: current.artist, album: current.album || "SubhuMusic",
       artwork: current.thumbnail ? [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }] : [],
     });
-    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { primeAudioAnalyser(); setPlaybackUi(true); audioRef.current?.play().catch(() => setPlaybackUi(false)); } });
+    navigator.mediaSession.setActionHandler("play", () => { if (embedModeRef.current) { setPlaybackUi(true); embedSend("unMute"); embedSend("playVideo"); } else { primeAudioAnalyser(); setPlaybackUi(true); const audio = audioRef.current; const track = currentRef.current; if (audio) void audio.play().catch(() => { if (track) retryAudioPlayback(track.id); }); } });
     navigator.mediaSession.setActionHandler("pause", () => { if (embedModeRef.current) { setPlaybackUi(false); embedSend("pauseVideo"); } else { setPlaybackUi(false); audioRef.current?.pause(); } });
     navigator.mediaSession.setActionHandler("nexttrack", () => handleNextRef.current());
     navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevRef.current());
@@ -1504,19 +1504,24 @@ function AppMain() {
   useEffect(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     const resumePlaybackContext = () => {
-      if (!playIntentRef.current) return;
+      if (!playIntentRef.current || document.hidden) return;
       // Resume Web Audio only when the visualizer needs it, or when an existing
       // desktop media source still routes audible output through that context.
       if (settings.visualizer || mediaSourceKindRef.current === "element") void resumeAudioContext();
       const audio = audioRef.current;
-      // If the OS/browser paused the element itself (call, alarm, another
-      // app taking audio focus) while playback intent is still on, resume
-      // it when we return to the foreground instead of staying stopped
-      // until the user presses play again. Deliberate pauses clear
-      // playIntentRef first (see setPlaybackUi), so this never overrides
-      // a user pause.
-      if (!embedModeRef.current && audio && audio.paused && !audio.ended && (audio.currentSrc || audio.src)) {
-        void audio.play().catch(() => { /* retried on next gesture/visibility */ });
+      // visibilitychange, pageshow and focus can fire together. Keep one
+      // resume request in flight; overlapping play() calls can race and
+      // make the main player flash between Pause and Play during recovery.
+      // A deliberate pause clears playIntentRef first and is never resumed.
+      const activeTrack = currentRef.current;
+      if (!embedModeRef.current && audio && audio.paused && !audio.ended &&
+          (audio.currentSrc || audio.src) && activeTrack && !resumePlaybackInFlightRef.current) {
+        resumePlaybackInFlightRef.current = true;
+        void audio.play().catch(() => {
+          if (playIntentRef.current && currentRef.current?.id === activeTrack.id && !audio.error) {
+            retryAudioPlayback(activeTrack.id);
+          }
+        }).finally(() => { resumePlaybackInFlightRef.current = false; });
       }
       if (!document.hidden && (playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
         ensureAnalyser();
@@ -1696,7 +1701,7 @@ function AppMain() {
       if (embedModeRef.current) { embedSend("seekTo", [0, true]); embedSend("playVideo"); setCurTime(0); }
       else {
         const a = audioRef.current;
-        if (a) { a.loop = false; a.currentTime = 0; a.play().catch(() => setPlaybackUi(false)); }
+        if (a) { a.loop = false; a.currentTime = 0; void a.play().catch(() => { if (currentRef.current) retryAudioPlayback(currentRef.current.id); }); }
       }
       return;
     }
@@ -1942,7 +1947,7 @@ function AppMain() {
       if (a) {
         a.playbackRate = speedRef.current;
         if (autoplay && a.paused) {
-          void a.play().catch(() => setPlaybackUi(false));
+          void a.play().catch(() => { /* retryAudioPlayback keeps the active intent */ });
           if (currentRef.current) retryAudioPlayback(currentRef.current.id);
         } else if (!autoplay && !a.paused) {
           a.pause();
@@ -3922,7 +3927,6 @@ function AppMain() {
           {selectSetting("Lyrics text size", "Change synced and plain lyric line sizes.", settings.lyricsTextSize, ["Small", "Standard", "Large"], (v) => setSettings((s) => ({ ...s, lyricsTextSize: v as Settings["lyricsTextSize"] })))}
           {selectSetting("Lyrics alignment", "Keep original alignment or align lyrics left or centre.", settings.lyricsAlignment, ["Original", "Left", "Center"], (v) => setSettings((s) => ({ ...s, lyricsAlignment: v as Settings["lyricsAlignment"] })))}
           {selectSetting("Lyrics font", "Choose rounded, sans-serif, serif or monospaced lettering.", settings.lyricsFont, ["Rounded", "Sans", "Serif", "Mono"], (v) => setSettings((s) => ({ ...s, lyricsFont: v as Settings["lyricsFont"] })))}
-          {toggleSetting("Audio visualizer", "Turn off to skip spectrum analysis and animation for lighter playback.", settings.visualizer, () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })))}
           {selectSetting("Visualizer animation", "Choose bars, wave, ring, pulse or glow.", settings.visualizerStyle, ["Bars", "Wave", "Ring", "Pulse", "Glow"], (v) => setSettings((s) => ({ ...s, visualizerStyle: v as Settings["visualizerStyle"] })))}
           {selectSetting("Visualizer colour", "Use the accent, white, artwork colour or spectrum.", settings.visualizerColor, ["Accent", "White", "Cover", "Spectrum"], (v) => setSettings((s) => ({ ...s, visualizerColor: v as Settings["visualizerColor"] })))}
         </div>
@@ -4166,15 +4170,6 @@ npm start`}</pre>
       brand.textContent = "SUBHUMUSIC · FLOATING PLAYER";
       const headerActions = doc.createElement("div");
       headerActions.className = "sm-pip-header-actions";
-      const visualizerToggle = doc.createElement("button");
-      visualizerToggle.type = "button";
-      visualizerToggle.className = "sm-pip-compact-toggle sm-pip-viz-toggle";
-      visualizerToggle.dataset.on = settings.visualizer ? "true" : "false";
-      visualizerToggle.textContent = "EQ";
-      visualizerToggle.title = settings.visualizer ? "Turn visualizer off" : "Turn visualizer on";
-      visualizerToggle.setAttribute("aria-label", visualizerToggle.title);
-      visualizerToggle.setAttribute("aria-pressed", String(settings.visualizer));
-      visualizerToggle.addEventListener("click", () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })));
       const compactButton = doc.createElement("button");
       compactButton.type = "button";
       compactButton.className = "sm-pip-compact-toggle";
@@ -4187,7 +4182,7 @@ npm start`}</pre>
         compactButton.title = compact ? "Expand PiP layout" : "Switch to compact PiP layout";
         compactButton.setAttribute("aria-label", compactButton.title);
       });
-      headerActions.append(visualizerToggle, compactButton);
+      headerActions.append(compactButton);
       header.append(brand, headerActions);
 
       const title = doc.createElement("div");
@@ -4347,7 +4342,6 @@ npm start`}</pre>
 
       visualizerPipWindowRef.current = pipWindow;
       visualizerPipCanvasRef.current = canvas;
-      visualizerPipToggleRef.current = visualizerToggle;
       visualizerPipTitleRef.current = title;
       visualizerPipArtistRef.current = artist;
       visualizerPipStatusRef.current = status;
@@ -4366,7 +4360,6 @@ npm start`}</pre>
         if (visualizerPipWindowRef.current === pipWindow) {
           visualizerPipWindowRef.current = null;
           visualizerPipCanvasRef.current = null;
-          visualizerPipToggleRef.current = null;
           visualizerPipTitleRef.current = null;
           visualizerPipArtistRef.current = null;
           visualizerPipStatusRef.current = null;
@@ -4404,23 +4397,6 @@ npm start`}</pre>
     muteButton.title = muted || volume <= 0 ? "Unmute" : "Mute";
     muteButton.setAttribute("aria-label", muteButton.title);
   }, [visualizerPipOpen, volume, muted]);
-
-  useEffect(() => {
-    const pipWindow = visualizerPipWindowRef.current;
-    if (!pipWindow || pipWindow.closed) return;
-    const canvas = visualizerPipCanvasRef.current;
-    const toggle = visualizerPipToggleRef.current;
-    if (canvas) canvas.style.display = settings.visualizer ? "block" : "none";
-    if (toggle) {
-      toggle.dataset.on = settings.visualizer ? "true" : "false";
-      toggle.title = settings.visualizer ? "Turn visualizer off" : "Turn visualizer on";
-      toggle.setAttribute("aria-label", toggle.title);
-      toggle.setAttribute("aria-pressed", String(settings.visualizer));
-    }
-    if (!settings.visualizer && visualizerPipStatusRef.current) {
-      visualizerPipStatusRef.current.textContent = "VISUALIZER OFF · LIGHT PLAYBACK";
-    }
-  }, [visualizerPipOpen, settings.visualizer]);
 
   useEffect(() => {
     const slider = visualizerPipSeekRef.current;
@@ -4564,7 +4540,6 @@ npm start`}</pre>
                 </div>
                 <div className="tool-row">
                   <button className={`icon-btn ${lyricsOpen ? "on" : ""}`} title={lyricsOpen ? "Hide lyrics" : "Show lyrics"} aria-label={lyricsOpen ? "Hide lyrics" : "Show lyrics"} onClick={() => setLyricsOpen((v) => !v)}><Ic n="lyrics" s={21} /></button>
-                  <button className={`icon-btn ${settings.visualizer ? "on" : ""}`} title={settings.visualizer ? "Turn visualizer off for lighter playback" : "Turn visualizer on"} aria-label={settings.visualizer ? "Turn visualizer off" : "Turn visualizer on"} aria-pressed={settings.visualizer} onClick={() => setSettings((s) => ({ ...s, visualizer: !s.visualizer }))}><Ic n="bars" s={21} /></button>
                   <button className={`icon-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating player" : "Open picture-in-picture player"} aria-label={visualizerPipOpen ? "Close floating player" : "Open picture-in-picture player"} onClick={() => void toggleVisualizerPiP()}><Ic n={visualizerPipOpen ? "close" : "pip"} s={21} /></button>
                   {t.source === "online" && t.videoId && (
                     <button className={`icon-btn ${videoMode ? "on" : ""}`} title={videoMode ? "Switch to audio" : "Watch video"} aria-label={videoMode ? "Switch to audio" : "Watch video"} onClick={toggleVideoMode}>
@@ -4587,8 +4562,7 @@ npm start`}</pre>
                     style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as React.CSSProperties}
                     onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } if (embedModeRef.current) { embedSend("unMute"); embedSend("setVolume", [Math.round(v * 100)]); } }} />
                 </div>
-                {settings.visualizer && (
-                  <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
+                <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
                     <div className="visualizer-head">
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
                       <div className="visualizer-head-actions">
@@ -4601,7 +4575,6 @@ npm start`}</pre>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
                     <div className="visualizer-foot"><span>LOW</span><span>MID</span><span>HIGH</span></div>
                   </section>
-                )}
               </div>
 
               {lyricsOpen && (
