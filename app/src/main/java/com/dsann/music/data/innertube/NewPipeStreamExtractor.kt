@@ -46,8 +46,12 @@ object NewPipeStreamExtractor {
 
     // === Multi-Level Caching ===
     // Tier 1: Fastest. Just the URL.
-    private val streamUrlCache = LruCache<String, String>(500)
-    typealias CachedStreamInfo = StreamInfo
+    private data class CachedStreamUrl(val url: String, val expiresAtMs: Long)
+    private data class CachedStreamInfo(val info: StreamInfo, val expiresAtMs: Long)
+
+    private val streamUrlCache = LruCache<String, CachedStreamUrl>(500)
+    // Extracted StreamInfo contains signed CDN URLs too, so its lifetime must be short.
+    private const val STREAM_INFO_MAX_TTL_MS = 3 * 60 * 1_000L
     // Tier 2: Slowest to fetch, but fast to re-parse.
     private val streamInfoCache = LruCache<String, CachedStreamInfo>(200)
     // Tier 3: Parsed UI data.
@@ -239,15 +243,33 @@ object NewPipeStreamExtractor {
                 }
             }
         }
+        val now = System.currentTimeMillis()
         val cachedInfo = synchronized(cacheLock) { streamInfoCache.get(videoId) }
-        if (cachedInfo != null) return cachedInfo
+        if (cachedInfo != null && StreamUrlCachePolicy.isFresh(cachedInfo.expiresAtMs, now)) {
+            return cachedInfo.info
+        }
+        if (cachedInfo != null) synchronized(cacheLock) { streamInfoCache.remove(videoId) }
 
         return try {
             val url = "https://www.youtube.com/watch?v=$videoId"
             val infoStart = System.currentTimeMillis()
             val info = StreamInfo.getInfo(ServiceList.YouTube, url)
             Log.d(TAG, "StreamInfo.getInfo took ${System.currentTimeMillis() - infoStart}ms for $videoId")
-            synchronized(cacheLock) { streamInfoCache.put(videoId, info) }
+            val providerUrlExpiry = info.audioStreams
+                .mapNotNull { stream ->
+                    stream.content.takeIf { it.startsWith("https://", ignoreCase = true) }
+                        ?.let(StreamUrlCachePolicy::expiryFor)
+                }
+                .minOrNull()
+            val cacheExpiry = minOf(
+                System.currentTimeMillis() + STREAM_INFO_MAX_TTL_MS,
+                providerUrlExpiry ?: Long.MAX_VALUE
+            )
+            synchronized(cacheLock) {
+                if (StreamUrlCachePolicy.isFresh(cacheExpiry)) {
+                    streamInfoCache.put(videoId, CachedStreamInfo(info, cacheExpiry))
+                }
+            }
             info
         } catch (e: Exception) {
             Log.e(TAG, "Stream extraction failed for $videoId: ${e.message}")
@@ -350,13 +372,14 @@ object NewPipeStreamExtractor {
         // Interactive resolution must inspect the current format list instead of silently using
         // a URL selected earlier by prefetch or another resolver.
         val canUseCachedUrl = !allowFormatChoice || requestedFormat == "auto"
-        val cachedUrl = if (canUseCachedUrl) {
+        val cachedEntry = if (canUseCachedUrl) {
             synchronized(cacheLock) { streamUrlCache.get(videoId) }
         } else null
-        if (cachedUrl != null) {
-            Log.d(TAG, "Cache HIT (URL) for $videoId")
-            return@coroutineScope cachedUrl
+        if (cachedEntry != null && StreamUrlCachePolicy.isFresh(cachedEntry.expiresAtMs)) {
+            Log.d(TAG, "Cache HIT (fresh URL) for $videoId")
+            return@coroutineScope cachedEntry.url
         }
+        if (cachedEntry != null) synchronized(cacheLock) { streamUrlCache.remove(videoId) }
 
         // Deduplication
         val deferred = synchronized(inFlightRequests) {
@@ -392,7 +415,12 @@ object NewPipeStreamExtractor {
                     }
 
                     if (bestUrl != null) {
-                        synchronized(cacheLock) { streamUrlCache.put(videoId, bestUrl) }
+                        val expiry = StreamUrlCachePolicy.expiryFor(bestUrl)
+                        if (StreamUrlCachePolicy.isFresh(expiry)) {
+                            synchronized(cacheLock) {
+                                streamUrlCache.put(videoId, CachedStreamUrl(bestUrl, expiry))
+                            }
+                        }
                     }
                     Log.d(TAG, "Stream extraction took ${System.currentTimeMillis() - start}ms for $videoId")
                     bestUrl
@@ -776,7 +804,12 @@ object NewPipeStreamExtractor {
                         synchronized(cacheLock) {
                             playerResultCache.put(videoId, result)
                             // Only this strict, preference-matching path can seed playback URLs.
-                            bestStream?.let { streamUrlCache.put(videoId, it.content) }
+                            bestStream?.let { stream ->
+                                val expiry = StreamUrlCachePolicy.expiryFor(stream.content)
+                                if (StreamUrlCachePolicy.isFresh(expiry)) {
+                                    streamUrlCache.put(videoId, CachedStreamUrl(stream.content, expiry))
+                                }
+                            }
                         }
                     }
                     result
