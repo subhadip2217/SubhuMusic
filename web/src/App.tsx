@@ -1329,14 +1329,18 @@ function AppMain() {
 
   // load src whenever current track changes
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio || !current) return;
+    if (!current) return;
     if (embedModeRef.current && embedTransitionTrackRef.current === current.id) {
       // startTrackImmediately already issued loadVideoById to the active iframe.
       // Do not run stopEmbed() or replace the audio source for this transition.
       embedTransitionTrackRef.current = null;
       return;
     }
+    const resolved = resolveLocal(current);
+    const startedByGesture = gestureStartedTrackRef.current === current.id;
+    const deck = startedByGesture ? null : selectAudioDeckForTrack(resolved);
+    const audio = deck?.audio || audioRef.current;
+    if (!audio) return;
     setVisualizerLive(false);
     const generation = ++playbackGenerationRef.current;
     let cancelled = false;
@@ -1362,10 +1366,9 @@ function AppMain() {
     lastProgressUiAtRef.current = 0;
     setDuration(current.duration);
     audio.crossOrigin = "anonymous";
-    const resolved = resolveLocal(current);
     resetMobileCapture();
     audio.playbackRate = speed;
-    if (gestureStartedTrackRef.current === current.id) {
+    if (startedByGesture) {
       // Source and play() were already started inside the song-selection
       // or queue-transition handler. Consume the marker so revisiting this
       // track later always loads it again.
@@ -1373,6 +1376,18 @@ function AppMain() {
       if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       ensureAnalyser();
       retryAudioPlayback(current.id);
+      return cleanup;
+    }
+    if (deck?.preloaded) {
+      // The prebuffered element is already fetching/holding media bytes.
+      // Promote it without changing src or calling load(), then play from
+      // the existing buffer when queue state changes outside a direct tap.
+      ensureAnalyser();
+      if (playIntentRef.current) {
+        audio.play().catch(() => { if (requestIsCurrent()) setIsPlaying(false); });
+        retryAudioPlayback(current.id);
+      }
+      if (resolved.source === "online" && resolved.videoId) armEmbedWatchdog(resolved.videoId);
       return cleanup;
     }
     if (resolved.source === "local") {
@@ -1432,7 +1447,7 @@ function AppMain() {
     })();
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture]);
+  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture, selectAudioDeckForTrack]);
 
   // dynamic album colour
   useEffect(() => {
