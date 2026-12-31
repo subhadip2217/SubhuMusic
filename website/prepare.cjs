@@ -92,4 +92,80 @@ navigationSource = navigationSource.replace(mobileAnchor, mobileLink);
 fs.writeFileSync(navigationFile, navigationSource);
 console.log("Added the SubhuMusic Web Player link to desktop and mobile navigation.");
 
+
+// Publish one consistent, first-party brand identity for Google and other crawlers.
+const layoutFile = path.join(root, "src/app/layout.tsx");
+let layoutSource = fs.readFileSync(layoutFile, "utf8");
+if (!layoutSource.includes("SubhuMusic brand entity schema")) {
+  const bodyOpening = /<body\\b[^>]*>/;
+  if (!bodyOpening.test(layoutSource)) {
+    throw new Error("Could not find the root body element for SubhuMusic brand schema.");
+  }
+  const brandSchema = `
+      {/* SubhuMusic brand entity schema */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify({
+            "@context": "https://schema.org",
+            "@graph": [
+              {
+                "@type": "Brand",
+                "@id": "https://subhumusic.vercel.app/#brand",
+                "name": "SubhuMusic",
+                "url": "https://subhumusic.vercel.app/",
+                "sameAs": [
+                  "https://subhumusic-web.vercel.app/",
+                  "https://github.com/subhadip2217/SubhuMusic"
+                ]
+              },
+              {
+                "@type": "WebSite",
+                "@id": "https://subhumusic.vercel.app/#website",
+                "url": "https://subhumusic.vercel.app/",
+                "name": "SubhuMusic",
+                "alternateName": [
+                  "SubhuMusic Android Music Player",
+                  "SubhuMusic Web Player"
+                ],
+                "about": { "@id": "https://subhumusic.vercel.app/#brand" },
+                "creator": { "@id": "https://subhumusic.vercel.app/#creator" }
+              },
+              {
+                "@type": "SoftwareApplication",
+                "@id": "https://subhumusic.vercel.app/#android-app",
+                "name": "SubhuMusic",
+                "alternateName": "SubhuMusic Android Music Player",
+                "applicationCategory": "MultimediaApplication",
+                "operatingSystem": "Android",
+                "url": "https://subhumusic.vercel.app/",
+                "downloadUrl": "https://github.com/subhadip2217/SubhuMusic/releases/latest",
+                "brand": { "@id": "https://subhumusic.vercel.app/#brand" },
+                "author": { "@id": "https://subhumusic.vercel.app/#creator" },
+                "offers": {
+                  "@type": "Offer",
+                  "price": "0",
+                  "priceCurrency": "INR"
+                }
+              },
+              {
+                "@type": "Person",
+                "@id": "https://subhumusic.vercel.app/#creator",
+                "name": "Subhadip Tantubay",
+                "url": "https://github.com/subhadip2217",
+                "sameAs": [
+                  "https://github.com/subhadip2217",
+                  "https://www.instagram.com/subhadip.tantubay/",
+                  "https://www.youtube.com/@subhadip.tantubay"
+                ]
+              }
+            ]
+          })
+        }}
+      />
+`;
+  layoutSource = layoutSource.replace(bodyOpening, (match) => match + brandSchema);
+  fs.writeFileSync(layoutFile, layoutSource);
+}
+
 console.log("Original SubhuMusic cinematic reference source extracted successfully.");
