@@ -334,36 +334,6 @@ input[type="range"].vol::-webkit-slider-thumb { -webkit-appearance: none; width:
 .visualizer-mode { color: var(--text-faint); font-size: .64rem; font-weight: 800; letter-spacing: .11em; }
 .visualizer-mode.live { color: #70dfa9; }
 .visualizer-box canvas { display: block; width: 100%; height: 126px; }
-/* ---------- floating visualizer (mobile / no Document PiP) ---------- */
-.floating-viz {
-  position: fixed; right: 12px; z-index: 65;
-  bottom: calc(62px + var(--player-h) + env(safe-area-inset-bottom) + 10px);
-  width: min(92vw, 340px); border-radius: 18px; padding: 10px 12px 10px;
-  background: linear-gradient(160deg, rgba(26,26,40,.97), rgba(8,8,14,.97));
-  border: 1px solid var(--line); box-shadow: 0 18px 50px rgba(0,0,0,.55);
-}
-.floating-viz-hidden { visibility: hidden; pointer-events: none; }
-@media (min-width: 1024px) {
-  .floating-viz { bottom: calc(var(--player-h) + 14px); width: 360px; }
-}
-.floating-viz-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 2px 8px; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
-.floating-viz-head:active { cursor: grabbing; }
-.floating-viz-title { min-width: 0; display: flex; flex-direction: column; }
-.floating-viz-title b { font-size: .82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.floating-viz-title span { font-size: .7rem; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.floating-viz-actions { display: flex; gap: 2px; flex: none; }
-.floating-viz-actions .icon-btn { width: 32px; height: 32px; }
-.floating-viz canvas {
-  display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px;
-  background: radial-gradient(ellipse at 50% 50%, rgba(var(--accent-rgb),.12), transparent 70%), rgba(0,0,0,.4);
-}
-.floating-viz-seek { width: 100%; margin: 9px 0 2px; }
-.floating-viz-controls { display: flex; align-items: center; justify-content: center; gap: 8px; padding-top: 6px; }
-.floating-viz-controls .play-main { width: 44px; height: 44px; }
-.floating-viz-controls .icon-btn { width: 40px; height: 40px; }
-.floating-viz-live { margin-left: auto; font-size: .58rem; font-weight: 800; letter-spacing: .1em; color: #70dfa9; }
-.floating-viz-live.standby { color: var(--text-faint); }
-.floating-viz-time { font-size: .66rem; color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .visualizer-foot { display: flex; justify-content: space-between; color: var(--text-faint); font-size: .58rem; font-weight: 800; letter-spacing: .18em; opacity: .72; }
 .lyrics-section { margin-top: 22px; }
 .lyrics-heading { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 12px; padding: 0 3px; }
