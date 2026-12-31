@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, isCustomResolverConfigured, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
+  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, getCachedStreamUrl, isCustomResolverConfigured, prefetchStreamUrl, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, thumbProxyUrl, timeAgo, toTrack,
@@ -459,6 +459,9 @@ function AppMain() {
   const playIntentRef = useRef(false);
   const resumePlaybackInFlightRef = useRef(false);
   const fallbackTriedRef = useRef(false);
+  // Recovery depth for the current track (0 = first fallback). Bounded so a
+  // permanently broken track can't cycle proxy→mirror→proxy forever.
+  const fallbackStageRef = useRef(0);
   const embedModeRef = useRef(false);
   const embedStateRef = useRef(-1);
   const embedTimeRef = useRef(0);
@@ -1096,17 +1099,66 @@ function AppMain() {
     audio.volume = volumeRef.current;
     audio.muted = mutedRef.current;
     audio.playbackRate = speedRef.current;
-    audio.crossOrigin = "anonymous";
     if (preloaded) {
+      // Keep the deck's existing load mode: a direct CDN preload has no
+      // crossOrigin attribute, and changing it now would fight that load.
       audio.preload = "auto";
       audio.dataset.smActiveTrackId = track.id;
     } else {
+      audio.crossOrigin = "anonymous";
       audio.pause();
       delete audio.dataset.smPreloadKey;
       audio.dataset.smActiveTrackId = track.id;
     }
     return { audio, preloaded };
   }, [resetMobileCapture]);
+
+  // Instant-playback source for a track: a cached direct CDN URL plays
+  // straight from the browser with no Vercel hop; otherwise the same-origin
+  // proxy is used (warm server cache after a prefetch, cold resolve on miss).
+  // Raw googlevideo URLs send no CORS headers, so direct playback skips
+  // CORS for instant music (analyser goes flat) instead of paying a failed
+  // CORS load first. Proxy playback keeps CORS (same-origin, analyser works).
+  // A media element that has ever been routed through Web Audio outputs
+  // silence for non-CORS media, so such decks must stay on the CORS-enabled
+  // proxy instead of playing a raw CDN URL.
+  const deckIsWebAudioRouted = useCallback((audio: HTMLAudioElement | null | undefined) =>
+    !!audio && mediaElementSourcesRef.current.has(audio), []);
+
+  const sourceUrlForTrack = useCallback((track: Track, audio?: HTMLAudioElement | null): { url: string | null; direct: boolean; cors: boolean } => {
+    if (track.source === "local") return { url: track.localUrl || null, direct: false, cors: true };
+    const proxy = { url: track.videoId ? `/api/audio?videoId=${encodeURIComponent(track.videoId)}&quality=${qualityRef.current}` : null, direct: false, cors: true };
+    if (!track.videoId) return proxy;
+    const cached = getCachedStreamUrl(track.videoId, qualityRef.current);
+    if (!cached?.direct) return proxy;
+    if (!cached.cors && deckIsWebAudioRouted(audio)) return proxy;
+    return { url: cached.url, direct: true, cors: cached.cors };
+  }, [deckIsWebAudioRouted]);
+
+  // Cold tap: the proxy request above is already loading, but a cold server
+  // resolve can take many seconds. Resolve in parallel and, if a direct CDN
+  // URL arrives before real audio exists, swap to it so the song starts
+  // immediately (no proxy hop). A warm/playing proxy load is never disturbed.
+  const upgradeToDirectSource = useCallback((track: Track, audio: HTMLAudioElement) => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
+    if (getCachedStreamUrl(track.videoId, qualityRef.current)?.direct) return;
+    const token = playbackGenerationRef.current;
+    void prefetchStreamUrl(track.videoId, qualityRef.current).then((entry) => {
+      if (!entry?.direct) return;
+      if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id) return;
+      if (!entry.cors && deckIsWebAudioRouted(audio)) return;
+      if (audio.readyState >= 3 || audio.currentTime > 0.25) return;
+      if (audio.src === entry.url) return;
+      if (entry.cors) audio.crossOrigin = "anonymous";
+      else audio.removeAttribute("crossorigin");
+      directAudioUrlRef.current = entry.url;
+      directCorsAttemptRef.current = entry.cors;
+      directNoCorsTriedRef.current = !entry.cors;
+      audio.src = entry.url;
+      audio.load();
+      if (playIntentRef.current) audio.play().catch(() => { /* retry loop owns failures */ });
+    }).catch(() => null);
+  }, [deckIsWebAudioRouted]);
 
   const primeTrackAudio = useCallback((track: Track): boolean => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
@@ -1118,26 +1170,31 @@ function AppMain() {
     const active = audioRef.current;
     const reserved = new Set(cache.values());
     const decks = [primaryAudioRef.current, secondaryAudioRef.current, tertiaryAudioRef.current];
-    let preloader = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== active && !reserved.has(deck)) || null;
-    if (!preloader && cache.size) {
-      const oldest = cache.entries().next().value as [string, HTMLAudioElement] | undefined;
-      if (oldest) { cache.delete(oldest[0]); preloader = oldest[1]; }
-    }
+    // Never evict an in-flight preload to warm another song: eviction aborts
+    // the evicted track's resolve and thrashes when the user hovers quickly.
+    // When both decks are busy, URL-only prefetch (warmTrackStream) still
+    // warms the cache, so the tap stays fast without aborting anything.
+    const preloader = decks.find((deck): deck is HTMLAudioElement => !!deck && deck !== active && !reserved.has(deck)) || null;
     if (!preloader) return false;
     preloader.pause();
     preloader.removeAttribute("src");
     preloader.load();
     preloader.preload = "auto";
-    preloader.crossOrigin = "anonymous";
+    const cached = getCachedStreamUrl(track.videoId, qualityRef.current);
+    // Never buffer a raw CDN URL into a deck that Web Audio already owns —
+    // that deck would play silence. Such decks keep the CORS proxy.
+    const useDirect = !!cached?.direct && (cached.cors || !deckIsWebAudioRouted(preloader));
+    if (useDirect && cached && !cached.cors) preloader.removeAttribute("crossorigin");
+    else preloader.crossOrigin = "anonymous";
     preloader.volume = volumeRef.current;
     preloader.muted = mutedRef.current;
     preloader.playbackRate = speedRef.current;
     preloader.dataset.smPreloadKey = key;
-    preloader.src = "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
+    preloader.src = useDirect && cached ? cached.url : "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
     cache.set(key, preloader);
     preloader.load();
     return true;
-  }, []);
+  }, [deckIsWebAudioRouted]);
 
   // On browsers where media preload is explicitly disabled, keep the small
   // Range warm-up as a best-effort fallback.
@@ -1187,6 +1244,7 @@ function AppMain() {
         stopEmbed();
         clearEmbedWatchdog();
         fallbackTriedRef.current = false;
+        fallbackStageRef.current = 0;
         directCorsAttemptRef.current = false;
         directNoCorsTriedRef.current = false;
         directAudioUrlRef.current = null;
@@ -1202,12 +1260,26 @@ function AppMain() {
         resetMobileCapture();
         audio.pause();
         audio.playbackRate = speedRef.current;
-        audio.crossOrigin = "anonymous";
-        const sourceUrl = selected.source === "local"
-          ? selected.localUrl
-          : selected.videoId
-            ? `/api/audio?videoId=${encodeURIComponent(selected.videoId)}&quality=${qualityRef.current}`
-            : null;
+        const resolvedSource = sourceUrlForTrack(selected, audio);
+        const sourceUrl = resolvedSource.url;
+        // Direct CDN URLs without CORS play without CORS for instant music;
+        // everything else (proxy, local, CORS-capable mirrors) uses CORS.
+        if (resolvedSource.direct && !resolvedSource.cors) {
+          audio.removeAttribute("crossorigin");
+          directAudioUrlRef.current = sourceUrl;
+          directCorsAttemptRef.current = false;
+          directNoCorsTriedRef.current = true;
+        } else {
+          audio.crossOrigin = "anonymous";
+          directAudioUrlRef.current = resolvedSource.direct ? sourceUrl : null;
+          directCorsAttemptRef.current = !!resolvedSource.direct;
+          directNoCorsTriedRef.current = false;
+        }
+        // Cache miss: resolve in the background and swap to the direct CDN
+        // URL if it arrives before the proxy produces audio. A deck that is
+        // already buffering bytes is never disturbed. This tap still starts
+        // synchronously, so nothing waits on the prefetch.
+        if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
           // event. If this song was pre-buffered, keep its existing media
@@ -1246,7 +1318,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, sourceUrlForTrack, upgradeToDirectSource, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   // Start a queue transition in the event that caused it (Next/Previous,
   // queue selection, or the audio/YouTube ended event). Deferring this to the
@@ -1273,6 +1345,7 @@ function AppMain() {
       setPlaybackHelp(false);
       playbackGenerationRef.current += 1;
       fallbackTriedRef.current = false;
+      fallbackStageRef.current = 0;
       embedTriedRef.current = true;
       embedAltsRef.current.clear();
       mirrorRacingRef.current = false;
@@ -1300,6 +1373,7 @@ function AppMain() {
     stopEmbed();
     clearEmbedWatchdog();
     fallbackTriedRef.current = false;
+    fallbackStageRef.current = 0;
     directCorsAttemptRef.current = false;
     directNoCorsTriedRef.current = false;
     directAudioUrlRef.current = null;
@@ -1320,12 +1394,20 @@ function AppMain() {
     resetMobileCapture();
     audio.pause();
     audio.playbackRate = speedRef.current;
-    audio.crossOrigin = "anonymous";
-    const sourceUrl = selected.source === "local"
-      ? selected.localUrl
-      : selected.videoId
-        ? `/api/audio?videoId=${encodeURIComponent(selected.videoId)}&quality=${qualityRef.current}`
-        : null;
+    const resolvedSource = sourceUrlForTrack(selected, audio);
+    const sourceUrl = resolvedSource.url;
+    if (resolvedSource.direct && !resolvedSource.cors) {
+      audio.removeAttribute("crossorigin");
+      directAudioUrlRef.current = sourceUrl;
+      directCorsAttemptRef.current = false;
+      directNoCorsTriedRef.current = true;
+    } else {
+      audio.crossOrigin = "anonymous";
+      directAudioUrlRef.current = resolvedSource.direct ? sourceUrl : null;
+      directCorsAttemptRef.current = !!resolvedSource.direct;
+      directNoCorsTriedRef.current = false;
+    }
+    if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
 
     if (!sourceUrl) {
       gestureStartedTrackRef.current = null;
@@ -1355,7 +1437,7 @@ function AppMain() {
     });
     retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
-  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, sourceUrlForTrack, upgradeToDirectSource, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
@@ -1389,6 +1471,7 @@ function AppMain() {
       clearEmbedWatchdog();
     };
     fallbackTriedRef.current = false;
+    fallbackStageRef.current = 0;
     directCorsAttemptRef.current = false;
     directNoCorsTriedRef.current = false;
     directAudioUrlRef.current = null;
@@ -1400,7 +1483,6 @@ function AppMain() {
     setCurTime(0);
     lastProgressUiAtRef.current = 0;
     setDuration(current.duration);
-    audio.crossOrigin = "anonymous";
     resetMobileCapture();
     audio.playbackRate = speed;
     if (startedByGesture) {
@@ -1438,7 +1520,21 @@ function AppMain() {
     // delay every normal first play while a home device is offline or slow.
     const videoId = resolved.videoId || "";
     if (!requestIsCurrent() || !audioRef.current) return cleanup;
-    audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
+    const resolvedSource = sourceUrlForTrack(resolved, audio);
+    if (resolvedSource.direct && !resolvedSource.cors) {
+      audio.removeAttribute("crossorigin");
+      directAudioUrlRef.current = resolvedSource.url;
+      directCorsAttemptRef.current = false;
+      directNoCorsTriedRef.current = true;
+    } else {
+      audio.crossOrigin = "anonymous";
+      directAudioUrlRef.current = resolvedSource.direct ? resolvedSource.url : null;
+      directCorsAttemptRef.current = !!resolvedSource.direct;
+      directNoCorsTriedRef.current = false;
+    }
+    if (resolvedSource.url) audio.src = resolvedSource.url;
+    else audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
+    if (!resolvedSource.direct) upgradeToDirectSource(resolved, audio);
     audio.load();
     if (playIntentRef.current) {
       void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
@@ -1447,7 +1543,7 @@ function AppMain() {
     armEmbedWatchdog(videoId);
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture, selectAudioDeckForTrack]);
+  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture, selectAudioDeckForTrack, sourceUrlForTrack, upgradeToDirectSource]);
 
   // dynamic album colour
   useEffect(() => {
@@ -1878,13 +1974,29 @@ function AppMain() {
     if (!cur || !a || cur.source !== "online" || !cur.videoId) return;
     stopEmbed();
     fallbackTriedRef.current = false;
+    fallbackStageRef.current = 0;
     embedTriedRef.current = false;
     embedAltsRef.current.clear();
     consecErrorsRef.current = 0;
     playIntentRef.current = autoplay;
     detachAnalyser();
-    a.crossOrigin = "anonymous";
-    a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
+    // A manual retry deserves the same instant path: play a cached direct
+    // CDN URL when we have one, otherwise start the proxy and race a resolve.
+    const resolvedSource = sourceUrlForTrack(cur, a);
+    if (resolvedSource.direct && !resolvedSource.cors) {
+      a.removeAttribute("crossorigin");
+      directAudioUrlRef.current = resolvedSource.url;
+      directCorsAttemptRef.current = false;
+      directNoCorsTriedRef.current = true;
+    } else {
+      a.crossOrigin = "anonymous";
+      directAudioUrlRef.current = resolvedSource.direct ? resolvedSource.url : null;
+      directCorsAttemptRef.current = !!resolvedSource.direct;
+      directNoCorsTriedRef.current = false;
+    }
+    a.src = resolvedSource.url
+      || `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
+    if (!resolvedSource.direct) upgradeToDirectSource(cur, a);
     a.load();
     if (autoplay) {
       // Keep intent alive across rejection; the retry loop keeps trying
@@ -2270,35 +2382,28 @@ function AppMain() {
     return undefined;
   };
 
-  // Pre-buffer the actual inactive audio decks while the user browses.
-  // When one of those songs is selected, warmTrackStream's element is
-  // promoted directly; no second src/load request is made.
-  // A tiny Range request is the low-data fallback when audio preloading is
-  // disabled by the browser or the user's mobile data-saver preference.
+  // Warm a track in two cheap layers so a later tap starts instantly:
+  // 1) Resolve the stream URL now (one small JSON fetch + browser resolve,
+  //    deduped and cached for hours) — this removes the multi-second
+  //    InnerTube resolve from the tap's critical path. The old Range
+  //    bytes=0-0 fetch triggered a full server resolve just to discard
+  //    1 byte, so it is gone.
+  // 2) If a deck is free, also buffer bytes in it for a true zero-wait start.
+  //    When both decks are busy we skip byte buffering (never evict) and
+  //    rely on the warm URL cache, which is still instant.
   const warmTrackStream = (track: Track) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
-    if (primeTrackAudio(track)) return;
     const key = qualityRef.current + ":" + track.videoId;
     const now = Date.now();
     const warmedAt = warmedStreamAtRef.current.get(key);
     if (warmedAt && now - warmedAt < 10 * 60 * 1000) return;
     warmedStreamAtRef.current.set(key, now);
-    const url = `/api/audio?videoId=${encodeURIComponent(track.videoId)}&quality=${qualityRef.current}`;
-    void fetch(url, { headers: { Range: "bytes=0-0" } })
-      .then((response) => {
-        if (!response.ok) {
-          if (warmedStreamAtRef.current.get(key) === now) warmedStreamAtRef.current.delete(key);
-          return;
-        }
-        void response.body?.cancel().catch(() => {});
-      })
-      .catch(() => {
-        if (warmedStreamAtRef.current.get(key) === now) warmedStreamAtRef.current.delete(key);
-      });
-    if (warmedStreamAtRef.current.size > 32) {
+    if (warmedStreamAtRef.current.size > 64) {
       const oldest = warmedStreamAtRef.current.keys().next().value;
       if (oldest) warmedStreamAtRef.current.delete(oldest);
     }
+    void prefetchStreamUrl(track.videoId, qualityRef.current).catch(() => null);
+    primeTrackAudio(track);
   };
 
   // Warm the upcoming track as soon as playback starts, not only after the
@@ -2317,10 +2422,7 @@ function AppMain() {
     if (!next || next.id === cur.id || next.source === "local") return;
     if (preloadedNextIdRef.current === next.id) return;
     const resolved = resolveLocal(next);
-    const url = resolved.videoId
-      ? `/api/audio?videoId=${encodeURIComponent(resolved.videoId)}&quality=${qualityRef.current}`
-      : null;
-    if (!url) return;
+    if (!resolved.videoId) return;
     preloadedNextIdRef.current = next.id;
     // warmTrackStream also starts a bounded browser-side media preload, so
     // the next track follows the exact same fast path as first-play choices.
@@ -2336,6 +2438,15 @@ function AppMain() {
     if (!next) return;
     warmTrackStream(next);
     preloadNextTrack();
+    // Also warm the URLs (not the bytes) of the next few queue entries.
+    // URL resolution for an upcoming track costs one small fetch and is
+    // cached for hours, so skips and autoplay transitions start instantly
+    // instead of paying a cold resolve.
+    const q = queueRef.current;
+    for (let i = qIndexRef.current + 1; i < Math.min(q.length, qIndexRef.current + 4); i++) {
+      const t = q[i];
+      if (t && t.id !== current.id) warmTrackStream(t);
+    }
   }, [current?.id, current?.videoId, qIndex, queue.length, settings.autoPlay, settings.quality]);
 
   const toggleShuffle = useCallback(() => {
@@ -2503,8 +2614,28 @@ function AppMain() {
       armEmbedWatchdog(cur.videoId || "");
       return;
     }
-    if (cur.source === "online" && cur.videoId && !fallbackTriedRef.current) {
+    // Staged recovery: each failure advances one stage, so a dead direct CDN
+    // URL (expired or IP-mismatched) retries through the proxy immediately
+    // instead of blocking on slow mirror discovery first.
+    if (cur.source === "online" && cur.videoId) {
+      const stage = fallbackStageRef.current;
+      fallbackStageRef.current += 1;
       fallbackTriedRef.current = true;
+      if (stage === 0 && directAudioUrlRef.current) {
+        // A browser-resolved CDN URL failed. The same-origin proxy resolves
+        // with the server's own session and is usually already warm.
+        directAudioUrlRef.current = null;
+        directCorsAttemptRef.current = false;
+        directNoCorsTriedRef.current = false;
+        a.crossOrigin = "anonymous";
+        a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
+        a.load();
+        if (playIntentRef.current) a.play().catch(() => { /* next stage owns failures */ });
+        retryAudioPlayback(cur.id);
+        armEmbedWatchdog(cur.videoId);
+        void prefetchStreamUrl(cur.videoId, settings.quality).catch(() => null);
+        return;
+      }
       const playDirect = (url: string) => {
         if (!stillCurrent()) return;
         // First try a CORS-readable media request. Mirrors and some home
@@ -2523,8 +2654,8 @@ function AppMain() {
       //    YouTube blocks from datacenter IPs. A server-resolved direct
       //    URL can't be used here: googlevideo URLs are IP-locked to the
       //    server that requested them, so they 403 from this device.
-      if (isCustomResolverConfigured()) {
-        const url = await resolveViaCustomResolver(cur.videoId, 8000).catch(() => null);
+      if (stage <= 1 && isCustomResolverConfigured()) {
+        const url = await resolveViaCustomResolver(cur.videoId, 4000).catch(() => null);
         if (!stillCurrent()) return;
         if (url) { resolveErrorRef.current = null; playDirect(url); armEmbedWatchdog(cur.videoId); return; }
       }
@@ -2532,22 +2663,26 @@ function AppMain() {
       //    device — different networks than the Vercel server, so they can
       //    succeed where the hosted proxy is bot-walled. Hold the embed
       //    watchdog while the race is in flight.
-      mirrorRacingRef.current = true;
-      const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
-      if (!stillCurrent()) { mirrorRacingRef.current = false; return; }
-      mirrorRacingRef.current = false;
-      if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
+      if (stage <= 2) {
+        mirrorRacingRef.current = true;
+        const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
+        if (!stillCurrent()) { mirrorRacingRef.current = false; return; }
+        mirrorRacingRef.current = false;
+        if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
+      }
       // 3) Retry the server proxy once (it re-resolves fresh each time).
       // Restore CORS mode + analyser wiring explicitly: an earlier
       // no-CORS attempt may have removed the attribute, which would leave
       // this same-origin retry unanalysable for the rest of the track.
-      a.crossOrigin = "anonymous";
-      a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
-      a.load();
-      if (playIntentRef.current) a.play().catch(() => {});
-      retryAudioPlayback(cur.id);
-      armEmbedWatchdog(cur.videoId);
-      return;
+      if (stage <= 3) {
+        a.crossOrigin = "anonymous";
+        a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
+        a.load();
+        if (playIntentRef.current) a.play().catch(() => {});
+        retryAudioPlayback(cur.id);
+        armEmbedWatchdog(cur.videoId);
+        return;
+      }
     }
     // Last resort for online tracks: the YouTube embed player (plays
     // from the user's own connection; may show a YouTube ad). Tried
@@ -3409,12 +3544,16 @@ function AppMain() {
   }, [history, resolveLocal]);
 
   // Warm likely first-play choices while the user is browsing, rather than
-  // waiting until a tap. This gets the server-side stream resolution out of
-  // the critical playback path on touch devices, where pointer-down and click
-  // happen almost back-to-back. It keeps the real player/audio analyser intact.
+  // waiting until a tap. URL prefetch is cheap (one JSON fetch, cached for
+  // hours), so warm the first screenful of songs — not just 1-2 — to match
+  // Spotify/YouTube Music, which pre-resolve visible items. Byte buffering
+  // in decks still only covers the first couple (warmTrackStream handles
+  // that internally without evicting). This gets the multi-second
+  // InnerTube resolve out of the critical path on touch devices, where
+  // pointer-down and click happen almost back-to-back.
   useEffect(() => {
     if (view !== "explore") return;
-    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 1)];
+    const candidates = [...listenAgain.slice(0, 3), ...quickPicks.slice(0, 6)];
     const seen = new Set<string>();
     for (const track of candidates) {
       if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
@@ -3433,13 +3572,13 @@ function AppMain() {
       if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
       seen.add(track.id);
       warmTrackStream(track);
-      if (seen.size >= 2) break;
+      if (seen.size >= 8) break;
     }
   }, [view, searchLoading, searchTop, searchItems, current?.id, settings.quality]);
 
   useEffect(() => {
     if (view !== "detail" || detailLoading || !detail?.songs?.length) return;
-    for (const track of detail.songs.slice(0, 2)) {
+    for (const track of detail.songs.slice(0, 8)) {
       if (track.source === "online" && track.videoId && track.id !== current?.id) warmTrackStream(track);
     }
   }, [view, detail?.songs, detailLoading, current?.id, settings.quality]);
