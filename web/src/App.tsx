@@ -1248,12 +1248,22 @@ function AppMain() {
   // visualizer; resuming it after Android Chrome backgrounds/restores the tab
   // prevents a suspended analyser graph from silencing the media element.
   useEffect(() => {
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
     const resumePlaybackContext = () => {
       if (!playIntentRef.current) return;
       // Any non-running state (suspended OR interrupted), on every platform:
       // desktop graph freezes the same way when the tab/OS interrupts it.
       void resumeAudioContext();
       const audio = audioRef.current;
+      // If the OS/browser paused the element itself (call, alarm, another
+      // app taking audio focus) while playback intent is still on, resume
+      // it when we return to the foreground instead of staying stopped
+      // until the user presses play again. Deliberate pauses clear
+      // playIntentRef first (see setPlaybackUi), so this never overrides
+      // a user pause.
+      if (!embedModeRef.current && audio && audio.paused && !audio.ended && (audio.currentSrc || audio.src)) {
+        void audio.play().catch(() => { /* retried on next gesture/visibility */ });
+      }
       if (!document.hidden && (playerOpen || visualizerPipOpen) && settings.visualizer && audio && !audio.paused && !audio.ended) {
         ensureAnalyser();
       }
@@ -1263,18 +1273,50 @@ function AppMain() {
         } catch { /* Media Session is optional */ }
       }
     };
-    const handleVisibilityChange = () => resumePlaybackContext();
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        // Background on mobile: take the element off the capture graph
+        // entirely so playback is 100% native while the screen is off —
+        // a capture graph left attached can throttle/stutter audio on
+        // some Android builds when the page is backgrounded. Returning
+        // to the foreground rebuilds it via resumePlaybackContext.
+        if (mobile && mediaSourceKindRef.current === "capture") {
+          detachAnalyser();
+          resetMobileCapture();
+        }
+        return;
+      }
+      resumePlaybackContext();
+    };
     const handlePageShow = () => resumePlaybackContext();
     const handleFocus = () => resumePlaybackContext();
+    // The first tap/keypress after an unlock or interruption is a user
+    // gesture, which is what browsers require to restart a suspended or
+    // interrupted AudioContext. Resume (and rebuild a missing graph)
+    // there — without this, element-source playback could stay silently
+    // frozen, with a flat visualizer, until a full page refresh.
+    const handleGesture = () => {
+      if (!playIntentRef.current || embedModeRef.current) return;
+      const ctx = audioCtxRef.current;
+      if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
+        void resumeAudioContext(ctx).then((running) => { if (running) ensureAnalyserRef.current(); });
+      } else if (!analyserRef.current && (playerOpen || visualizerPipOpen) && settings.visualizer) {
+        ensureAnalyserRef.current();
+      }
+    };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("pageshow", handlePageShow);
     window.addEventListener("focus", handleFocus);
+    window.addEventListener("pointerdown", handleGesture, { passive: true });
+    window.addEventListener("keydown", handleGesture);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pageshow", handlePageShow);
       window.removeEventListener("focus", handleFocus);
+      window.removeEventListener("pointerdown", handleGesture);
+      window.removeEventListener("keydown", handleGesture);
     };
-  }, [ensureAnalyser, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen]);
+  }, [ensureAnalyser, resumeAudioContext, detachAnalyser, resetMobileCapture, playerOpen, settings.visualizer, visualizerPipOpen]);
 
   useEffect(() => {
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
@@ -2586,8 +2628,18 @@ function AppMain() {
         // capture track, dropped edge, frozen context) — rebuild it instead
         // of showing flat bars until reload. Skipped for sources that
         // cannot be analysed anyway (cross-origin without CORS).
-        if (analyser && audioPlaying && audioElement && audioElement.readyState >= 2) {
-          if (analyser.context.state !== "running") {
+        if (audioPlaying && audioElement && audioElement.readyState >= 2) {
+          if (!analyser) {
+            // No graph at all (never built, or detached by a gate): rebuild
+            // lazily from the loop instead of staying flat until the next
+            // track change or reload. Throttled to ~1.2s; ensureAnalyser
+            // itself applies the embed/CORS/mobile gates.
+            if (!silentSince) silentSince = frameAt;
+            else if (frameAt - silentSince > 1200) {
+              silentSince = frameAt;
+              ensureAnalyserRef.current();
+            }
+          } else if (analyser.context.state !== "running") {
             silentSince = 0;
             recoverAnalyserRef.current();
           } else if (sampledPeak > 0) {
@@ -2817,8 +2869,15 @@ function AppMain() {
         }
 
         // Same silent-graph watchdog as the main canvas (see there).
-        if (analyser && audioPlaying && audio && audio.readyState >= 2) {
-          if (analyser.context.state !== "running") {
+        if (audioPlaying && audio && audio.readyState >= 2) {
+          if (!analyser) {
+            // No graph at all: rebuild lazily (see main canvas watchdog).
+            if (!silentSince) silentSince = frameAt;
+            else if (frameAt - silentSince > 1200) {
+              silentSince = frameAt;
+              ensureAnalyserRef.current();
+            }
+          } else if (analyser.context.state !== "running") {
             silentSince = 0;
             recoverAnalyserRef.current();
           } else if (sampledPeak > 0) {
