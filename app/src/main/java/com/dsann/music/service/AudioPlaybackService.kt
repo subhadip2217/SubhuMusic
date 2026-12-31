@@ -1675,6 +1675,18 @@ class AudioPlaybackService : MediaSessionService() {
         }
         serviceScope.launch(Dispatchers.IO) {
             try {
+                // A next-track warmup is best-effort. Never let it compete with an active
+                // track that has less than the safe playback buffer ahead.
+                val canWarmNextTrack = withContext(Dispatchers.Main) {
+                    !player.isPlaying ||
+                        (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L) >=
+                        CACHE_START_BUFFER_AHEAD_MS
+                }
+                if (!canWarmNextTrack) {
+                    Log.d(TAG, "Skipping next-track byte warmup while active playback buffer is low")
+                    return@launch
+                }
+
                 val cacheDataSourceFactory = createCacheDataSourceFactory(applicationContext)
                 val dataSpec = DataSpec.Builder()
                     .setUri(streamUrl)
