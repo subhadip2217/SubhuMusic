@@ -97,8 +97,9 @@ console.log("Added the SubhuMusic Web Player link to desktop and mobile navigati
 const layoutFile = path.join(root, "src/app/layout.tsx");
 let layoutSource = fs.readFileSync(layoutFile, "utf8");
 if (!layoutSource.includes("SubhuMusic brand entity schema")) {
-  const bodyOpening = /<body\\b[^>]*>/;
-  if (!bodyOpening.test(layoutSource)) {
+  const bodyStart = layoutSource.indexOf("<body");
+  const bodyEnd = bodyStart >= 0 ? layoutSource.indexOf(">", bodyStart) : -1;
+  if (bodyEnd < 0) {
     throw new Error("Could not find the root body element for SubhuMusic brand schema.");
   }
   const brandSchema = `
@@ -164,7 +165,7 @@ if (!layoutSource.includes("SubhuMusic brand entity schema")) {
         }}
       />
 `;
-  layoutSource = layoutSource.replace(bodyOpening, (match) => match + brandSchema);
+  layoutSource = layoutSource.slice(0, bodyEnd + 1) + brandSchema + layoutSource.slice(bodyEnd + 1);
   fs.writeFileSync(layoutFile, layoutSource);
 }
 
