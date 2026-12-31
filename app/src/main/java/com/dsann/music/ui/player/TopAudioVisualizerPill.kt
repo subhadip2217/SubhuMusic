@@ -215,14 +215,7 @@ fun TopAudioVisualizerPill(
                     .offset { IntOffset(dragOffsetX.roundToInt(), dragOffsetY.roundToInt()) }
                     .width(cardWidth)
                     .shadow(22.dp, RoundedCornerShape(22.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(22.dp))
-                    .pointerInput(maxDragX, maxDragY) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(-maxDragX, 0f)
-                            dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(-maxDragY, 0f)
-                        }
-                    },
+                    .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(22.dp)),
                 shape = RoundedCornerShape(22.dp),
                 color = Color(0xF20B0D17),
                 tonalElevation = 8.dp,
@@ -243,7 +236,17 @@ fun TopAudioVisualizerPill(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .pointerInput(maxDragX, maxDragY) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(-maxDragX, 0f)
+                                        dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(-maxDragY, 0f)
+                                    }
+                                }
+                        ) {
                             Text(
                                 "NOW PLAYING  •  DRAG TO MOVE",
                                 color = accent,
