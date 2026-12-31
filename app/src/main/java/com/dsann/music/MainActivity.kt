@@ -221,6 +221,46 @@ class MainActivity : AppCompatActivity() {
             val topVisualizerAnimateColors by topVisualizerSettings.topVisualizerAnimateColors.collectAsStateWithLifecycle()
             val topVisualizerAnimationSpeed by topVisualizerSettings.topVisualizerAnimationSpeed.collectAsStateWithLifecycle()
             val topVisualizerArtworkBackground by topVisualizerSettings.topVisualizerArtworkBackground.collectAsStateWithLifecycle()
+            val topVisualizerShowLyrics by topVisualizerSettings.topVisualizerShowLyrics.collectAsStateWithLifecycle()
+            val topVisualizerSyncedLyrics by playerViewModel.syncedLyrics.collectAsStateWithLifecycle()
+            val topVisualizerPlainLyrics by playerViewModel.plainLyrics.collectAsStateWithLifecycle()
+            val topVisualizerLyricsLoading by playerViewModel.isLyricsLoading.collectAsStateWithLifecycle()
+
+            LaunchedEffect(currentSong?.id, topVisualizerShowLyrics) {
+                if (
+                    topVisualizerShowLyrics &&
+                    currentSong != null &&
+                    topVisualizerSyncedLyrics.isNullOrEmpty() &&
+                    topVisualizerPlainLyrics.isNullOrBlank() &&
+                    !topVisualizerLyricsLoading
+                ) {
+                    playerViewModel.fetchLyricsForCurrentSong()
+                }
+            }
+
+            val visualizerCurrentSyncedLyric = topVisualizerSyncedLyrics
+                ?.lastOrNull {
+                    it.startTimeMs <= currentPosition.toLong() &&
+                        !it.isInterlude && !it.isBackground && it.content.isNotBlank()
+                }
+                ?.content
+            val visualizerNextSyncedLyric = topVisualizerSyncedLyrics
+                ?.firstOrNull {
+                    it.startTimeMs > currentPosition.toLong() &&
+                        !it.isInterlude && !it.isBackground && it.content.isNotBlank()
+                }
+                ?.content
+            val visualizerPlainLines = remember(topVisualizerPlainLyrics) {
+                topVisualizerPlainLyrics
+                    ?.lineSequence()
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.take(2)
+                    ?.toList()
+                    .orEmpty()
+            }
+            val visualizerCurrentLyric = visualizerCurrentSyncedLyric ?: visualizerPlainLines.getOrNull(0)
+            val visualizerNextLyric = visualizerNextSyncedLyric ?: visualizerPlainLines.getOrNull(1)
 
             SpatialFlowTheme(darkTheme = isDarkTheme, dynamicAlbumColor = dynamicAlbumColor) {
                 val navLabelsMode by prefs.observeKey(
@@ -695,14 +735,10 @@ class MainActivity : AppCompatActivity() {
                                     isPlaying = isPlaying,
                                     style = topVisualizerStyle,
                                     colorPreset = topVisualizerColor,
-                                    currentPositionMs = currentPosition,
-                                    durationMs = duration,
-                                    onSeek = playerViewModel::seekTo,
-                                    onPrevious = { playerViewModel.playPreviousSong() },
-                                    onPlayPause = {
-                                        if (isPlaying) playerViewModel.pauseAudio() else playerViewModel.playAudio()
-                                    },
-                                    onNext = { playerViewModel.playNextSong() },
+                                    currentLyric = visualizerCurrentLyric,
+                                    nextLyric = visualizerNextLyric,
+                                    isLyricsLoading = topVisualizerLyricsLoading,
+                                    showLyrics = topVisualizerShowLyrics,
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
