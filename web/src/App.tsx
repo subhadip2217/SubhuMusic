@@ -295,6 +295,9 @@ function AppMain() {
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [visualizerLive, setVisualizerLive] = useState(false);
+  const [visualizerSignal, setVisualizerSignal] = useState(false);
+  const visualizerSignalRef = useRef(false);
+  const lastVisualizerSignalAtRef = useRef(0);
   const [curTime, setCurTime] = useState(0);
   const [duration, setDuration] = useState<number | undefined>(undefined);
   const [volume, setVolume] = useState(() => load("sm_volume", 0.85));
@@ -470,6 +473,7 @@ function AppMain() {
   const mobileCaptureStreamRef = useRef<MediaStream | null>(null);
   const mobileCaptureTrackIdRef = useRef<string | null>(null);
   const mobileCaptureStreamCleanupRef = useRef<(() => void) | null>(null);
+  const mobileCaptureTrackCleanupRef = useRef<(() => void) | null>(null);
   const ensureAnalyserRef = useRef<() => void>(() => {});
   const recoverAnalyserRef = useRef<() => void>(() => {});
   // Last time the draw-loop watchdog rebuilt the analyser graph, so a
@@ -668,6 +672,9 @@ function AppMain() {
     // cycle leaks a node that stays wired to the destination/silent gain.
     try { analyserRef.current?.disconnect(); } catch { /* already disconnected */ }
     analyserRef.current = null;
+    visualizerSignalRef.current = false;
+    lastVisualizerSignalAtRef.current = 0;
+    setVisualizerSignal(false);
     setVisualizerLive(false);
   }, []);
 
@@ -678,6 +685,8 @@ function AppMain() {
       window.clearTimeout(captureRetryTimerRef.current);
       captureRetryTimerRef.current = null;
     }
+    mobileCaptureTrackCleanupRef.current?.();
+    mobileCaptureTrackCleanupRef.current = null;
     mobileCaptureStreamCleanupRef.current?.();
     mobileCaptureStreamCleanupRef.current = null;
     mobileCaptureStreamRef.current = null;
@@ -687,6 +696,9 @@ function AppMain() {
       mediaSourceRef.current = null;
       mediaSourceKindRef.current = null;
     }
+    visualizerSignalRef.current = false;
+    lastVisualizerSignalAtRef.current = 0;
+    setVisualizerSignal(false);
     setVisualizerLive(false);
   }, []);
 
@@ -739,6 +751,8 @@ function AppMain() {
         // MediaStreamAudioSourceNode whenever the live track ID changes.
         let stream = mobileCaptureStreamRef.current;
         if (!stream || !stream.active) {
+          mobileCaptureTrackCleanupRef.current?.();
+          mobileCaptureTrackCleanupRef.current = null;
           mobileCaptureStreamCleanupRef.current?.();
           mobileCaptureStreamCleanupRef.current = null;
           try {
@@ -777,10 +791,15 @@ function AppMain() {
           // instead of re-checking a dead one forever, and retry shortly —
           // previously this just returned and the visualizer stayed flat
           // until the next track or a page reload.
+          mobileCaptureTrackCleanupRef.current?.();
+          mobileCaptureTrackCleanupRef.current = null;
           mobileCaptureStreamCleanupRef.current?.();
           mobileCaptureStreamCleanupRef.current = null;
           mobileCaptureStreamRef.current = null;
           mobileCaptureTrackIdRef.current = null;
+          visualizerSignalRef.current = false;
+          lastVisualizerSignalAtRef.current = 0;
+          setVisualizerSignal(false);
           setVisualizerLive(false);
           if (captureRetryTimerRef.current == null && (audio.currentSrc || audio.src)) {
             captureRetryTimerRef.current = window.setTimeout(() => {
@@ -801,6 +820,40 @@ function AppMain() {
           mediaSourceRef.current = source;
           mediaSourceKindRef.current = "capture";
           mobileCaptureTrackIdRef.current = liveTrack.id;
+
+          // A track can stay "live" while Chrome marks it muted after a
+          // source switch or background/foreground transition. Re-capture
+          // the media element instead of leaving the analyser attached to a
+          // silent track until the next page reload.
+          mobileCaptureTrackCleanupRef.current?.();
+          const recoverCaptureTrack = () => {
+            if (mobileCaptureStreamRef.current !== stream) return;
+            if (liveTrack.readyState === "live" && !liveTrack.muted) {
+              window.setTimeout(() => {
+                if (mobileCaptureStreamRef.current === stream) ensureAnalyserRef.current();
+              }, 0);
+              return;
+            }
+            visualizerSignalRef.current = false;
+            lastVisualizerSignalAtRef.current = 0;
+            setVisualizerSignal(false);
+            setVisualizerLive(false);
+            if (!playIntentRef.current || captureRetryTimerRef.current != null) return;
+            captureRetryTimerRef.current = window.setTimeout(() => {
+              captureRetryTimerRef.current = null;
+              if (mobileCaptureStreamRef.current !== stream) return;
+              resetMobileCapture();
+              ensureAnalyserRef.current();
+            }, 750);
+          };
+          liveTrack.addEventListener("mute", recoverCaptureTrack);
+          liveTrack.addEventListener("unmute", recoverCaptureTrack);
+          liveTrack.addEventListener("ended", recoverCaptureTrack);
+          mobileCaptureTrackCleanupRef.current = () => {
+            liveTrack.removeEventListener("mute", recoverCaptureTrack);
+            liveTrack.removeEventListener("unmute", recoverCaptureTrack);
+            liveTrack.removeEventListener("ended", recoverCaptureTrack);
+          };
         }
       } else if (!source || mediaSourceKindRef.current !== "element") {
         if (mediaSourceKindRef.current === "capture") {
@@ -870,7 +923,7 @@ function AppMain() {
     } catch {
       setVisualizerLive(false);
     }
-  }, [detachAnalyser, ensureAudioContext, resumeAudioContext, playerOpen, settings.visualizer, visualizerPipOpen]);
+  }, [detachAnalyser, ensureAudioContext, resumeAudioContext, resetMobileCapture, playerOpen, settings.visualizer, visualizerPipOpen]);
   ensureAnalyserRef.current = ensureAnalyser;
 
   // Last-resort recovery used by the draw-loop watchdog: resume a frozen
@@ -963,6 +1016,7 @@ function AppMain() {
         setCurTime(0);
         setDuration(selected.duration);
         setPlaybackHelp(false);
+        resetMobileCapture();
         audio.pause();
         audio.playbackRate = speedRef.current;
         audio.crossOrigin = "anonymous";
@@ -999,7 +1053,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi]);
+  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi]);
 
   // Start a queue transition in the event that caused it (Next/Previous,
   // queue selection, or the audio/YouTube ended event). Deferring this to the
@@ -1072,6 +1126,7 @@ function AppMain() {
       return;
     }
 
+    resetMobileCapture();
     audio.pause();
     audio.playbackRate = speedRef.current;
     audio.crossOrigin = "anonymous";
@@ -1107,7 +1162,7 @@ function AppMain() {
     });
     retryAudioPlayback(selected.id);
     if (selected.source === "online" && selected.videoId) armEmbedWatchdog(selected.videoId);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   const playSingle = useCallback((item: AnyItem) => {
     if (!isSong(item)) return;
@@ -1150,6 +1205,7 @@ function AppMain() {
     setDuration(current.duration);
     audio.crossOrigin = "anonymous";
     const resolved = resolveLocal(current);
+    resetMobileCapture();
     audio.playbackRate = speed;
     if (gestureStartedTrackRef.current === current.id) {
       // Source and play() were already started inside the song-selection
@@ -1218,7 +1274,7 @@ function AppMain() {
     })();
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback]);
+  }, [current?.id, current?.localUrl, current?.videoId, retryAudioPlayback, resetMobileCapture]);
 
   // dynamic album colour
   useEffect(() => {
@@ -2622,6 +2678,19 @@ function AppMain() {
           peaks[i] = Math.max(levels[i], peaks[i] - (reducedMotion ? 0 : 0.028));
         }
 
+        if (audioPlaying && sampledPeak > 1) {
+          lastVisualizerSignalAtRef.current = frameAt;
+          if (!visualizerSignalRef.current) {
+            visualizerSignalRef.current = true;
+            setVisualizerSignal(true);
+          }
+        } else if (!audioPlaying || (visualizerSignalRef.current && frameAt - lastVisualizerSignalAtRef.current > 1400)) {
+          if (visualizerSignalRef.current) {
+            visualizerSignalRef.current = false;
+            setVisualizerSignal(false);
+          }
+        }
+
         // Watchdog: the element is playing and the context claims to be
         // running, yet every frequency bin is exactly zero for seconds.
         // That means the graph is wired to a stale/silent source (replaced
@@ -2793,6 +2862,7 @@ function AppMain() {
         frequencyData = new Uint8Array(analyser.frequencyBinCount);
       }
       if (analyser && audioPlaying && frequencyData.length) analyser.getByteFrequencyData(frequencyData);
+      let sampledPeak = 0;
 
       if (ctx && rect.width > 0 && rect.height > 0) {
         const dpr = Math.min(pipWindow.devicePixelRatio || 1, 1.5);
@@ -2839,7 +2909,7 @@ function AppMain() {
         const minHz = 35;
         const maxHz = Math.min(16000, sampleRate * 0.46);
 
-        let sampledPeak = 0;
+        sampledPeak = 0;
         for (let i = 0; i < BAR_COUNT; i++) {
           let target = 0.025;
           if (analyser && audioPlaying && frequencyData.length) {
@@ -2991,7 +3061,7 @@ function AppMain() {
 
       if (visualizerPipStatusRef.current) {
         visualizerPipStatusRef.current.textContent = analyser && audioPlaying
-          ? "LIVE AUDIO · REAL-TIME SPECTRUM"
+          ? sampledPeak > 1 ? "LIVE AUDIO · REAL-TIME SPECTRUM" : "WAITING FOR AUDIO"
           : audioPlaying ? "AUDIO PLAYING · SOURCE LIMITED"
           : "PAUSED · READY";
       }
@@ -4142,7 +4212,7 @@ npm start`}</pre>
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
                       <div className="visualizer-head-actions">
                         <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
-                          {visualizerLive ? (isPlaying ? "LIVE AUDIO" : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
+                          {visualizerLive ? (isPlaying ? (visualizerSignal ? "LIVE AUDIO" : "WAITING FOR AUDIO") : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
                         </span>
                         <button className={`icon-btn visualizer-pip-btn ${visualizerPipOpen ? "on" : ""}`} title={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} aria-label={visualizerPipOpen ? "Close floating visualizer" : "Open floating visualizer"} onClick={() => void toggleVisualizerPiP()}>
                           <Ic n={visualizerPipOpen ? "close" : "pip"} s={16} />
