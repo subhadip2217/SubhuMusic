@@ -37,6 +37,11 @@ object YouTubeMusic {
     // Signed googlevideo URLs are short-lived; cache only until the provider expiry (with a margin).
     private const val CACHE_TTL = StreamUrlCachePolicy.MAX_CACHE_TTL_MS
 
+    // Safety net for the concurrent resolver. Each source already bounds itself (InnerTube uses a
+    // short-deadline HTTP client, NewPipe has its own downloader timeouts), so this only stops a
+    // wedged source from holding the player forever.
+    private const val STREAM_RACE_DEADLINE_MS = 30_000L
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private fun cleanExpiredCache() {
@@ -321,34 +326,52 @@ object YouTubeMusic {
             } else {
                 val newDeferred = appScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                 try {
+                    // Fast path, mirroring the SubhuMusic Web Player: every resolver runs at the
+                    // same time and the first playable URL wins. The old chain ran NewPipe
+                    // extraction first and only then the InnerTube clients, so a single slow
+                    // resolver decided how long the listener stared at a buffering spinner.
                     var bestUrl: String? = try {
-                        NewPipeStreamExtractor.getStreamUrl(id, allowFormatChoice = promptForFormatChoice)
-                    } catch (extractorEx: Exception) {
-                        if (extractorEx is AudioFormatSelectionCancelledException ||
-                            extractorEx is RequestedAudioFormatUnavailableException
-                        ) throw extractorEx
-                        Log.e(TAG, "NewPipe extraction failed for $id; trying InnerTube fallback", extractorEx)
-                        null
+                        raceStreamSources(id)
+                    } catch (userDecision: AudioFormatSelectionCancelledException) {
+                        throw userDecision
+                    } catch (unavailable: RequestedAudioFormatUnavailableException) {
+                        throw unavailable
                     }
 
                     if (bestUrl.isNullOrEmpty()) {
-                        Log.d(TAG, "NewPipe extractor returned empty for $id. Falling back to native InnerTube player client...")
-                        try {
-                            val playerJson = InnerTubeClient.player(id)
-                            val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
-                            bestUrl = chooseInnerTubeStream(
-                                parsed = parsed,
-                                videoId = id,
-                                promptForFormatChoice = promptForFormatChoice
-                            )
-                            if (!bestUrl.isNullOrEmpty()) {
-                                Log.d(TAG, "Successfully resolved fallback stream via InnerTube player for $id")
+                        // Nothing matched the configured container/bitrate yet. Only now is a
+                        // format-choice question fair, because it needs the full stream list that
+                        // the non-interactive race deliberately skipped.
+                        Log.d(TAG, "Concurrent resolution found no matching stream for $id; retrying interactively")
+                        bestUrl = try {
+                            NewPipeStreamExtractor.getStreamUrl(id, allowFormatChoice = promptForFormatChoice)
+                        } catch (extractorEx: Exception) {
+                            if (extractorEx is AudioFormatSelectionCancelledException ||
+                                extractorEx is RequestedAudioFormatUnavailableException
+                            ) throw extractorEx
+                            Log.e(TAG, "NewPipe extraction failed for $id; trying InnerTube fallback", extractorEx)
+                            null
+                        }
+
+                        if (bestUrl.isNullOrEmpty()) {
+                            Log.d(TAG, "NewPipe extractor returned empty for $id. Falling back to native InnerTube player client...")
+                            try {
+                                val playerJson = InnerTubeClient.player(id)
+                                val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
+                                bestUrl = chooseInnerTubeStream(
+                                    parsed = parsed,
+                                    videoId = id,
+                                    promptForFormatChoice = promptForFormatChoice
+                                )
+                                if (!bestUrl.isNullOrEmpty()) {
+                                    Log.d(TAG, "Successfully resolved fallback stream via InnerTube player for $id")
+                                }
+                            } catch (fallbackEx: Exception) {
+                                if (fallbackEx is AudioFormatSelectionCancelledException ||
+                                    fallbackEx is RequestedAudioFormatUnavailableException
+                                ) throw fallbackEx
+                                Log.e(TAG, "InnerTube player fallback failed for $id: ${fallbackEx.message}")
                             }
-                        } catch (fallbackEx: Exception) {
-                            if (fallbackEx is AudioFormatSelectionCancelledException ||
-                                fallbackEx is RequestedAudioFormatUnavailableException
-                            ) throw fallbackEx
-                            Log.e(TAG, "InnerTube player fallback failed for $id: ${fallbackEx.message}")
                         }
                     }
 
@@ -384,11 +407,47 @@ object YouTubeMusic {
     }
 
 
-    private suspend fun chooseInnerTubeStream(
-        parsed: PlayerResult?,
-        videoId: String,
-        promptForFormatChoice: Boolean
-    ): String? {
+    /**
+     * Resolves a playable audio URL through every available source concurrently, the way the
+     * SubhuMusic Web Player does it. Attempt order is irrelevant because they all run at once; the
+     * fastest source that can serve the configured container wins and the others are cancelled.
+     *
+     * Attempts are deliberately non-interactive: a source that cannot honour the configured
+     * container returns null instead of opening the format dialog. That keeps exactly one dialog
+     * able to appear and stops a slow resolver from sitting in front of playback.
+     */
+    private suspend fun raceStreamSources(videoId: String): String? {
+        val newPipeAttempt: suspend () -> String? = {
+            NewPipeStreamExtractor.getStreamUrl(videoId, allowFormatChoice = false)
+        }
+        val nativeInnerTubeAttempt: suspend () -> String? = {
+            val parsed = InnerTubeParser.parsePlayerResponse(InnerTubeClient.player(videoId))
+            pickInnerTubeAudioUrl(parsed)
+        }
+        val webRemixAttempt: suspend () -> String? = {
+            // The same client the SubhuMusic Web Player uses to start a song.
+            val parsed = InnerTubeParser.parsePlayerResponse(InnerTubeClient.playerWebRemix(videoId))
+            pickInnerTubeAudioUrl(parsed)
+        }
+
+        val startedAtMs = System.currentTimeMillis()
+        val resolved = StreamRace.firstSuccess(
+            attempts = listOf(newPipeAttempt, nativeInnerTubeAttempt, webRemixAttempt),
+            deadlineMs = STREAM_RACE_DEADLINE_MS
+        )
+        Log.d(
+            TAG,
+            "Concurrent stream resolution for $videoId ${if (resolved != null) "succeeded" else "found nothing"} " +
+                "in ${System.currentTimeMillis() - startedAtMs}ms"
+        )
+        return resolved
+    }
+
+    /**
+     * Selects a stream matching the configured container/bitrate without prompting. A null result
+     * simply means this source cannot serve the current settings.
+     */
+    private fun pickInnerTubeAudioUrl(parsed: PlayerResult?): String? {
         val audio = parsed?.streams.orEmpty()
             .filter { it.mimeType.contains("audio", ignoreCase = true) && it.url.isNotBlank() }
         if (audio.isEmpty()) return null
@@ -406,15 +465,28 @@ object YouTubeMusic {
                 it.mimeType.contains("audio/mp4", ignoreCase = true)
             }.ifEmpty { audio }
             matching.isNotEmpty() -> matching
-            else -> emptyList()
+            else -> return null
         }
 
-        if (candidates.isNotEmpty()) {
-            return candidates.minByOrNull { stream ->
-                val kbps = if (stream.bitrate > 1000) stream.bitrate / 1000 else stream.bitrate
-                if (kbps > 0) kotlin.math.abs(kbps - targetKbps) else Int.MAX_VALUE
-            }?.url
-        }
+        return candidates.minByOrNull { stream ->
+            val kbps = if (stream.bitrate > 1000) stream.bitrate / 1000 else stream.bitrate
+            if (kbps > 0) kotlin.math.abs(kbps - targetKbps) else Int.MAX_VALUE
+        }?.url
+    }
+
+    private suspend fun chooseInnerTubeStream(
+        parsed: PlayerResult?,
+        videoId: String,
+        promptForFormatChoice: Boolean
+    ): String? {
+        val audio = parsed?.streams.orEmpty()
+            .filter { it.mimeType.contains("audio", ignoreCase = true) && it.url.isNotBlank() }
+        if (audio.isEmpty()) return null
+
+        pickInnerTubeAudioUrl(parsed)?.let { return it }
+
+        val requestedFormat = NewPipeStreamExtractor.getPlaybackAudioFormat()
+        val targetKbps = NewPipeStreamExtractor.getTargetBitrateKbps()
 
         if (requestedFormat == "auto") return null
         if (!promptForFormatChoice) throw RequestedAudioFormatUnavailableException(requestedFormat)
@@ -1145,14 +1217,36 @@ object YouTubeMusic {
     }
 
     /**
-     * Prefetch a stream in background to speed up playback switches
+     * Prefetch a stream in background to speed up playback switches.
+     *
+     * Warms the exact resolver the play button uses (concurrent InnerTube + NewPipe race) instead
+     * of only pre-running the slowest source, so a warm-up can never be wasted work.
      */
     fun prefetchStream(videoId: String?) {
         if (videoId.isNullOrEmpty()) return
-        com.dsann.music.data.innertube.NewPipeStreamExtractor.prefetchBatch(
-            listOf(videoId), 
-            com.dsann.music.data.innertube.NewPipeStreamExtractor.PrefetchPriority.LOW
-        )
+        prefetch(videoId)
+    }
+
+    /**
+     * Warm resolvers for the tracks a listener is most likely to tap next — quick picks, the top
+     * search result, the first songs of an album or playlist that just opened. This is the app
+     * counterpart of the web player's visible-track prewarming: it moves stream resolution out of
+     * the tap-to-play path entirely.
+     *
+     * Tracks are warmed one at a time so background work cannot steal bandwidth from playback.
+     */
+    fun prewarmLikelyTracks(videoIds: List<String?>, limit: Int = 2) {
+        val targets = videoIds.filterNot { it.isNullOrBlank() }.distinct().take(limit)
+        if (targets.isEmpty()) return
+        appScope.launch {
+            targets.forEach { videoId ->
+                try {
+                    getStreamUrl(videoId)
+                } catch (_: Exception) {
+                    // Prewarming is best-effort; a miss simply leaves the tap to resolve normally.
+                }
+            }
+        }
     }
 
     /**

@@ -324,10 +324,13 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                     // Only warm visible artwork and the first likely playback target. Larger prefetch
                     // bursts compete with scrolling and playback on low-RAM/older Android devices.
                     prefetchThumbnails(uniqueItems.take(6))
-                    uniqueItems
-                        .filterIsInstance<SearchItem.Song>()
-                        .firstOrNull()
-                        ?.let { YouTubeMusic.prefetchStream(it.song.videoId) }
+                    // Prewarm the tracks this result list will most likely play first (the top
+                    // result, then the first listed songs), exactly like the web player warms
+                    // visible tracks. Resolution is moved out of the tap-to-play path.
+                    val likelySearchVideoIds = listOfNotNull(
+                        (visibleTop as? SearchItem.Song)?.song?.videoId
+                    ) + uniqueItems.filterIsInstance<SearchItem.Song>().map { it.song.videoId }
+                    YouTubeMusic.prewarmLikelyTracks(likelySearchVideoIds)
                 }
                 result.onFailure { e ->
                     Log.e(TAG, "Search failed", e)
@@ -643,6 +646,15 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(homeSections = mergedSections, isLoadingHome = false) }
                 homeLoaded = true
                 prefetchThumbnails(mergedSections.take(3).flatMap { it.items.take(3) })
+                // The web player stays instant on the first tap because it warms likely first-play
+                // tracks while the listener browses. Do the same for the leading home cards — one
+                // track only, so browsing never competes with playback for bandwidth.
+                YouTubeMusic.prewarmLikelyTracks(
+                    videoIds = mergedSections.take(2).flatMap { section ->
+                        section.items.filterIsInstance<SearchItem.Song>().map { it.song.videoId }
+                    },
+                    limit = 1
+                )
                 loadPersonalizedSectionsInBackground()
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -814,6 +826,9 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     prefetchUrls(listOfNotNull(res.album.thumbnailUrl) + res.songs.map { it.thumbnailUrl })
+                    // An opened album almost always starts at its first track: warm those stream
+                    // URLs now so tapping Play does not wait on resolution.
+                    YouTubeMusic.prewarmLikelyTracks(res.songs.map { it.videoId })
                 }
                 result.onFailure { _uiState.update { it.copy(error = "Failed to load album") } }
             } finally {
@@ -861,6 +876,9 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     prefetchUrls(listOfNotNull(res.playlist.thumbnailUrl) + res.songs.map { it.thumbnailUrl })
+                    // Same as albums: the first tracks of a freshly opened playlist are warmed so
+                    // the first tap plays immediately.
+                    YouTubeMusic.prewarmLikelyTracks(res.songs.map { it.videoId })
                 }
                 result.onFailure { _uiState.update { it.copy(error = "Failed to load playlist") } }
             } finally {
