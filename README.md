@@ -4,7 +4,7 @@
 
 ### Your music. Your space. Your soundtrack.
 
-A feature-rich Android music player built to bring streaming discovery, a personal music library, lyrics, and offline listening together in one place.
+SubhuMusic is an independent music software product by Subhadip Tantubay, available as an Android music player and a browser-based web player. The official website, Android app, and web player all use the same SubhuMusic product name.
 
 [![GitHub Stars](https://img.shields.io/github/stars/subhadip2217/SubhuMusic?style=for-the-badge&logo=github&color=f5c542)](https://github.com/subhadip2217/SubhuMusic/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/subhadip2217/SubhuMusic?style=for-the-badge&logo=github&color=8b5cf6)](https://github.com/subhadip2217/SubhuMusic/network/members)
@@ -30,7 +30,7 @@ A feature-rich Android music player built to bring streaming discovery, a person
 
 ## ✨ About SubhuMusic
 
-SubhuMusic is an Android music application designed around a simple idea: make discovering, playing, and managing music feel seamless.
+The SubhuMusic Android app is one part of the SubhuMusic music-player project. The browser version is available as the SubhuMusic Web Player, while this repository contains the Android app source and releases.
 
 Explore music, enjoy a dedicated player experience, follow lyrics, organise your library, and save tracks for offline listening — all from one app.
 
