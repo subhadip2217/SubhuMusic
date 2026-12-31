@@ -34,7 +34,8 @@ object YouTubeMusic {
     )
     private val activeStreamRequests = ConcurrentHashMap<String, ActiveStreamRequest>()
     private val streamSelectionGeneration = AtomicLong(0L)
-    private const val CACHE_TTL = 6 * 60 * 60 * 1000L // Standard 6 Hour TTL
+    // Signed googlevideo URLs are short-lived; cache only until the provider expiry (with a margin).
+    private const val CACHE_TTL = StreamUrlCachePolicy.MAX_CACHE_TTL_MS
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -354,7 +355,7 @@ object YouTubeMusic {
                     if (!bestUrl.isNullOrEmpty()) {
                         // Commit successfully resolved URL to memory cache
                         if (streamSelectionGeneration.get() == requestGeneration) {
-                            streamUrlCache[id] = bestUrl to (System.currentTimeMillis() + CACHE_TTL)
+                            streamUrlCache[id] = bestUrl to minOf(System.currentTimeMillis() + CACHE_TTL, StreamUrlCachePolicy.expiryFor(bestUrl))
                         }
                         Result.success(bestUrl)
                     } else {
