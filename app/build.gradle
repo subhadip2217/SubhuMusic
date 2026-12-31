@@ -10,8 +10,8 @@ plugins {
 
 // Versioned release workflows pass these properties so the installed APK can be updated
 // in place. Local/debug builds keep the current fallback version.
-def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.32').toString()
-def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008032').toString().toInteger()
+def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.33').toString()
+def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008033').toString().toInteger()
 
 android {
     namespace 'com.dsann.music'
