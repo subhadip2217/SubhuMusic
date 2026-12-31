@@ -2122,13 +2122,13 @@ function AppMain() {
   // Pre-buffer the opening media data for at most two likely choices. This
   // runs while browsing, before the click, and respects mobile data-saver
   // preferences. The main audio element still owns playback and the analyser.
-  const primeTrackAudio = (track: Track) => {
-    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return;
+  const primeTrackAudio = (track: Track): boolean => {
+    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
     const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return;
+    if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
     const key = qualityRef.current + ":" + track.videoId;
     const cache = playbackPreloadAudioRef.current;
-    if (cache.has(key)) return;
+    if (cache.has(key)) return true;
     const preloader = new Audio();
     preloader.preload = "auto";
     preloader.crossOrigin = "anonymous";
@@ -2150,13 +2150,14 @@ function AppMain() {
       oldestAudio.load();
       cache.delete(oldestKey);
     }
+    return true;
   };
 
-  // A tiny Range request also warms the server-side resolver. The full
-  // pre-buffer above makes the opening audio bytes available in the browser.
+  // A tiny Range request is the low-data fallback when audio preloading is
+  // disabled by the browser or the user's mobile data-saver preference.
   const warmTrackStream = (track: Track) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
-    primeTrackAudio(track);
+    if (primeTrackAudio(track)) return;
     const key = qualityRef.current + ":" + track.videoId;
     const now = Date.now();
     const warmedAt = warmedStreamAtRef.current.get(key);
@@ -3286,7 +3287,7 @@ function AppMain() {
   // happen almost back-to-back. It keeps the real player/audio analyser intact.
   useEffect(() => {
     if (view !== "explore") return;
-    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 2)];
+    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 1)];
     const seen = new Set<string>();
     for (const track of candidates) {
       if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
