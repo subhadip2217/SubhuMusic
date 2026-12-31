@@ -176,7 +176,7 @@ fun TopAudioVisualizerPill(
                     modifier = Modifier
                         .size(30.dp * safeScale)
                         .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C))),
+                        .background(Brush.linearGradient(listOf(accent, Color(0xFF182A3C)))),
                     contentAlignment = Alignment.Center
                 ) {
                     if (artworkUri != null) {
