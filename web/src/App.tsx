@@ -959,7 +959,7 @@ function AppMain() {
   // so a legitimately silent passage can't cause rebuild churn.
   const recoverAnalyser = useCallback(() => {
     const now = performance.now();
-    if (now - visualizerRecoverAtRef.current < 6000) return;
+    if (visualizerRecoverAtRef.current > 0 && now - visualizerRecoverAtRef.current < 6000) return;
     visualizerRecoverAtRef.current = now;
     if (embedModeRef.current) return;
     const ctx = audioCtxRef.current;
@@ -2678,18 +2678,14 @@ function AppMain() {
     const peaks = new Float32Array(BAR_COUNT);
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
+    let lastDrawErrorAt = 0;
     const draw = () => {
+      raf = requestAnimationFrame(draw);
+      try {
       const audioElement = audioRef.current;
       const audioPlaying = !!audioElement && !audioElement.paused && !audioElement.ended && !embedModeRef.current;
       const frameAt = performance.now();
-      if (frameAt - lastFrameAt < FRAME_INTERVAL) {
-        // Keep scheduling while this effect is mounted. Gating the next
-        // frame on a snapshot of "is playing" could kill the loop for good
-        // (e.g. opened paused, then playback started without an isPlaying
-        // transition this closure saw), leaving flat bars until remount.
-        raf = requestAnimationFrame(draw);
-        return;
-      }
+      if (frameAt - lastFrameAt < FRAME_INTERVAL) return;
       lastFrameAt = frameAt;
       const canvas = canvasRef.current;
       const rect = canvas?.getBoundingClientRect();
@@ -2813,7 +2809,7 @@ function AppMain() {
           } else if (analyser.context.state !== "running") {
             silentSince = 0;
             recoverAnalyserRef.current();
-          } else if (sampledPeak > 0) {
+          } else if (sampledPeak > 1) {
             silentSince = 0;
           } else {
             if (!silentSince) silentSince = frameAt;
@@ -2922,7 +2918,16 @@ function AppMain() {
         }
         ctx.globalAlpha = 1;
       }
-      raf = requestAnimationFrame(draw);
+      } catch {
+        // Keep the animation loop alive even if a browser temporarily loses
+        // its canvas/Web Audio context during a tab or audio-focus transition.
+        const now = performance.now();
+        const audio = audioRef.current;
+        if (audio && !audio.paused && !audio.ended && now - lastDrawErrorAt > 1500) {
+          lastDrawErrorAt = now;
+          recoverAnalyserRef.current();
+        }
+      }
     };
     draw();
     return () => cancelAnimationFrame(raf);
@@ -2945,13 +2950,13 @@ function AppMain() {
     let lastFrameAt = 0;
     let silentSince = 0;
 
+    let lastDrawErrorAt = 0;
     const draw = () => {
       if (pipWindow.closed || visualizerPipCanvasRef.current !== canvas) return;
+      frameId = pipWindow.requestAnimationFrame(draw);
+      try {
       const frameAt = performance.now();
-      if (frameAt - lastFrameAt < FRAME_INTERVAL) {
-        frameId = pipWindow.requestAnimationFrame(draw);
-        return;
-      }
+      if (frameAt - lastFrameAt < FRAME_INTERVAL) return;
       lastFrameAt = frameAt;
 
       const ctx = canvas.getContext("2d");
@@ -3052,7 +3057,7 @@ function AppMain() {
           } else if (analyser.context.state !== "running") {
             silentSince = 0;
             recoverAnalyserRef.current();
-          } else if (sampledPeak > 0) {
+          } else if (sampledPeak > 1) {
             silentSince = 0;
           } else {
             if (!silentSince) silentSince = frameAt;
@@ -3167,9 +3172,16 @@ function AppMain() {
           : audioPlaying ? "AUDIO PLAYING · SOURCE LIMITED"
           : "PAUSED · READY";
       }
-      // Animate in the PiP window itself so background-tab timer throttling
-      // does not freeze the floating visualiser.
-      frameId = pipWindow.requestAnimationFrame(draw);
+      // Scheduling happens at the start of each frame, so a transient draw
+      // error cannot stop the floating visualiser permanently.
+      } catch {
+        const now = performance.now();
+        const audio = audioRef.current;
+        if (audio && !audio.paused && !audio.ended && now - lastDrawErrorAt > 1500) {
+          lastDrawErrorAt = now;
+          recoverAnalyserRef.current();
+        }
+      }
     };
 
     frameId = pipWindow.requestAnimationFrame(draw);
