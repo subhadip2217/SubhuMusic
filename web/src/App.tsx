@@ -1075,8 +1075,6 @@ function AppMain() {
     } else {
       audio.pause();
       delete audio.dataset.smPreloadKey;
-      audio.removeAttribute("src");
-      audio.load();
       audio.dataset.smActiveTrackId = track.id;
     }
     return { audio, preloaded };
@@ -1147,7 +1145,8 @@ function AppMain() {
       queueRef.current = finalList;
       qIndexRef.current = finalIdx;
       currentRef.current = selected;
-      const audio = audioRef.current;
+      const deck = selectAudioDeckForTrack(selected);
+      const audio = deck?.audio || audioRef.current;
       if (audio) {
         stopEmbed();
         clearEmbedWatchdog();
@@ -1175,10 +1174,12 @@ function AppMain() {
             : null;
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
-          // event. Deferring it to the current-track effect loses transient
-          // browser user activation, especially on mobile Safari/Chrome.
-          audio.src = sourceUrl;
-          audio.load();
+          // event. If this song was pre-buffered, keep its existing media
+          // element and byte buffer; otherwise load it into the selected deck.
+          if (!deck?.preloaded) {
+            audio.src = sourceUrl;
+            audio.load();
+          }
           ensureAnalyser();
           gestureStartedTrackRef.current = selected.id;
           const playRequest = audio.play();
@@ -1209,7 +1210,7 @@ function AppMain() {
     setQueue(finalList);
     setQIndex(finalIdx);
     if (opts?.openPlayer) setPlayerOpen(true);
-  }, [resolveLocal, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
+  }, [resolveLocal, selectAudioDeckForTrack, primeAudioAnalyser, ensureAnalyser, resetMobileCapture, showToast, setPlaybackUi, retryAudioPlayback]);
 
   // Start a queue transition in the event that caused it (Next/Previous,
   // queue selection, or the audio/YouTube ended event). Deferring this to the
@@ -1217,7 +1218,6 @@ function AppMain() {
   const startTrackImmediately = useCallback((track: Track, index: number) => {
     const selected = resolveLocal(track);
     const previousId = currentRef.current?.id;
-    const audio = audioRef.current;
 
     // Keep a live YouTube fallback player alive across track changes. Recreating
     // a cross-origin iframe for every song asks the browser to autoplay a new
@@ -1258,6 +1258,8 @@ function AppMain() {
     qIndexRef.current = index;
     setPlaybackUi(true);
     setQIndex(index);
+    const deck = selectAudioDeckForTrack(selected);
+    const audio = deck?.audio || audioRef.current;
     primeAudioAnalyser();
 
     stopEmbed();
@@ -1301,8 +1303,10 @@ function AppMain() {
       return;
     }
 
-    audio.src = sourceUrl;
-    audio.load();
+    if (!deck?.preloaded) {
+      audio.src = sourceUrl;
+      audio.load();
+    }
     ensureAnalyser();
     // Only set the marker when React will see a track change. Re-selecting
     // the current item does not run the track effect, so it needs no marker.
