@@ -4,7 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#000000" />
-    <meta name="description" content="SubhuMusic Web — free online music player. Search and play songs instantly in your browser, manage your queue and playlists, and follow synced lyrics. No pop-up ads. By Subhadip Tantubay." />
+    <meta name="application-name" content="SubhuMusic" />
+    <meta name="author" content="Subhadip Tantubay" />
+    <meta name="description" content="SubhuMusic is a free online music player by Subhadip Tantubay. Play songs in your browser, manage queues and playlists, follow synced lyrics, and enjoy a live audio visualizer. The browser edition is also known as the SubhuMusic Web Player." />
     <meta name="robots" content="index, follow, max-image-preview:large" />
     <meta name="google-site-verification" content="XzvLEsQ5mrMmXTNGxWLoSIuSriqoPCbJLe16uQDYMas" />
     <meta name="msvalidate.01" content="4810EB7434FBAF5FB0E266D35BACDD82" />
@@ -18,17 +20,17 @@
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="SubhuMusic" />
-    <meta property="og:title" content="SubhuMusic Web — Free Online Music Player" />
-    <meta property="og:description" content="Play songs instantly in your browser with SubhuMusic Web — queue, playlists and synced lyrics, with no pop-up ads." />
+    <meta property="og:title" content="SubhuMusic — Free Online Music Player | Official Web Player" />
+    <meta property="og:description" content="Use SubhuMusic, the free online music player: stream songs in your browser, manage queues and playlists, and follow synced lyrics with a live audio visualizer." />
     <meta property="og:url" content="https://subhumusic-web.vercel.app/" />
     <meta property="og:image" content="https://subhumusic-web.vercel.app/og-image.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="SubhuMusic Web — Free Online Music Player" />
+    <meta property="og:image:alt" content="SubhuMusic — Free Online Music Player | Official Web Player" />
     <meta property="og:locale" content="en_IN" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="SubhuMusic Web — Free Online Music Player" />
+    <meta name="twitter:title" content="SubhuMusic — Free Online Music Player | Official Web Player" />
     <meta name="twitter:description" content="Play songs instantly in your browser with SubhuMusic Web — queue, playlists and synced lyrics, with no pop-up ads." />
     <meta name="twitter:image" content="https://subhumusic-web.vercel.app/og-image.png" />
     <meta name="twitter:image:alt" content="SubhuMusic Web — Free Online Music Player" />
@@ -38,28 +40,54 @@
         "@context": "https://schema.org",
         "@graph": [
           {
-            "@type": "WebSite",
+            "@type": "Brand",
+            "@id": "https://subhumusic.vercel.app/#brand",
             "name": "SubhuMusic",
-            "alternateName": "SubhuMusic Web",
-            "url": "https://subhumusic-web.vercel.app/"
+            "url": "https://subhumusic.vercel.app/",
+            "sameAs": [
+              "https://subhumusic-web.vercel.app/",
+              "https://github.com/subhadip2217/SubhuMusic"
+            ]
+          },
+          {
+            "@type": "Person",
+            "@id": "https://subhumusic.vercel.app/#creator",
+            "name": "Subhadip Tantubay",
+            "url": "https://github.com/subhadip2217",
+            "sameAs": [
+              "https://github.com/subhadip2217",
+              "https://www.instagram.com/subhadip.tantubay/",
+              "https://www.youtube.com/@subhadip.tantubay"
+            ]
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://subhumusic-web.vercel.app/#website",
+            "url": "https://subhumusic-web.vercel.app/",
+            "name": "SubhuMusic",
+            "alternateName": "SubhuMusic Web Player",
+            "inLanguage": "en-IN",
+            "about": { "@id": "https://subhumusic.vercel.app/#brand" },
+            "creator": { "@id": "https://subhumusic.vercel.app/#creator" },
+            "isPartOf": { "@id": "https://subhumusic.vercel.app/#website" }
           },
           {
             "@type": "SoftwareApplication",
-            "name": "SubhuMusic Web",
+            "@id": "https://subhumusic-web.vercel.app/#web-player",
+            "name": "SubhuMusic",
+            "alternateName": "SubhuMusic Web Player",
             "applicationCategory": "MultimediaApplication",
             "operatingSystem": "Web browser",
             "inLanguage": "en-IN",
             "offers": { "@type": "Offer", "price": "0", "priceCurrency": "INR" },
-            "browserRequirements": "Requires JavaScript. Requires HTML5 Audio.",
+            "browserRequirements": "Requires JavaScript and HTML5 Audio.",
             "url": "https://subhumusic-web.vercel.app/",
-            "description": "A browser-based music player for discovering and playing music, managing queues and playlists, and viewing synced lyrics.",
-            "author": {
-              "@type": "Person",
-              "name": "Subhadip Tantubay",
-              "url": "https://github.com/subhadip2217"
-            },
+            "description": "The official browser-based SubhuMusic music player for searching and playing songs, managing queues and playlists, and viewing synced lyrics.",
+            "brand": { "@id": "https://subhumusic.vercel.app/#brand" },
+            "author": { "@id": "https://subhumusic.vercel.app/#creator" },
             "sameAs": [
-              "https://github.com/subhadip2217/SubhuMusic"
+              "https://github.com/subhadip2217/SubhuMusic",
+              "https://subhumusic.vercel.app/"
             ]
           }
         ]
@@ -78,7 +106,7 @@
           SubhuMusic Android app by Subhadip Tantubay.
         </p>
         <p style="margin:0;color:#a7a5b8">
-          <a href="https://github.com/subhadip2217/SubhuMusic/releases/latest" style="color:#6faeff">Download the SubhuMusic Android app</a>
+          <a href="https://subhumusic.vercel.app/" style="color:#6faeff">Official SubhuMusic website</a>\n          ·\n          <a href="https://github.com/subhadip2217/SubhuMusic/releases/latest" style="color:#6faeff">Download the SubhuMusic Android app</a>
           ·
           <a href="https://github.com/subhadip2217/SubhuMusic" style="color:#6faeff">SubhuMusic on GitHub</a>
         </p>
