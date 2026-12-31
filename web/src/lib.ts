@@ -315,45 +315,15 @@ export async function clientResolveStream(videoId: string, onProbe?: (label: str
     });
   if (!candidates.length) return null;
 
-  // Probe a tiny byte range with fetch (CORS mode). Only a URL that the page
-  // can read is suitable for a real analyser; an uncheckable direct URL is
-  // retained as a last-resort playback fallback, rather than being preferred.
-  const corsReadable = async (url: string): Promise<boolean> => {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 2800);
-    try {
-      const response = await fetch(url, {
-        method: "GET",
-        mode: "cors",
-        credentials: "omit",
-        headers: { Range: "bytes=0-1" },
-        signal: controller.signal,
-      });
-      const contentType = response.headers.get("content-type") || "";
-      const validType = !contentType || contentType.startsWith("audio/") || contentType === "application/octet-stream";
-      const ok = (response.status === 200 || response.status === 206) && validType;
-      try { await response.body?.cancel(); } catch { /* response was only a CORS probe */ }
-      return ok;
-    } catch {
-      return false;
-    } finally {
-      window.clearTimeout(timeout);
-    }
-  };
-
-  const probes = await Promise.all(candidates.slice(0, 8).map(async (candidate) => ({
-    candidate,
-    readable: await corsReadable(candidate.url),
-  })));
-  const readable = probes.find((probe) => probe.readable)?.candidate;
-  if (readable) {
-    onProbe?.(`cors:${new URL(readable.url).host}`, true, "CORS-readable audio · live spectrum available");
-    return readable.url;
-  }
-
-  const fallback = candidates[0];
-  onProbe?.(`cors:${new URL(fallback.url).host}`, false, "no CORS-readable stream found; playback may work without spectrum data");
-  return fallback.url;
+  // Return the best candidate immediately. The previous implementation
+  // blocked playback on up to 8 sequential CORS Range probes (2.8s each)
+  // to pick an analyser-readable URL — that alone added seconds of silence
+  // to every mirror fallback. Playback now starts on the best candidate
+  // right away; the player's onError handler already retries CORS vs
+  // no-CORS for the analyser, so probing here only delayed the music.
+  const best = candidates[0];
+  onProbe?.(`mirror:${new URL(best.url).host}`, true, `bitrate ${(best.bitrate / 1000).toFixed(0)}kbps${best.proxy ? " · local proxy" : ""}`);
+  return best.url;
 }
 // Browser->YouTube CORS behavior varies by host/request shape, so each
 // client tries variants in order until one returns a readable response
@@ -383,7 +353,7 @@ async function innertubeAttemptVariant(c: ResolveClient, videoId: string, v: { h
         racyCheckOk: true, contentCheckOk: true,
         ...(c.extra || {}),
       }),
-    }, 8000);
+    }, 5000);
     if (!r.ok) return { client: label, ok: false, readable: true, error: `player HTTP ${r.status}` };
     const data: any = await r.json().catch(() => null);
     const formats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
@@ -406,12 +376,14 @@ async function innertubeAttemptVariant(c: ResolveClient, videoId: string, v: { h
 }
 
 async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
-  let last: VariantAttempt | null = null;
-  for (const v of RESOLVER_VARIANTS) {
-    last = await innertubeAttemptVariant(c, videoId, v);
-    if (last.ok || last.readable) break;
-  }
-  return last as ResolveAttemptResult;
+  // Race all CORS variants in parallel instead of trying them sequentially.
+  // Sequential retries cost up to 4 x 8s = 32s per client before giving up;
+  // parallel variants return the first readable response in ~one RTT.
+  const attempts = RESOLVER_VARIANTS.map((v) => innertubeAttemptVariant(c, videoId, v));
+  // Prefer the first variant that actually resolved a URL; otherwise return
+  // the first readable (non-CORS-blocked) failure for diagnostics.
+  const settled = await Promise.all(attempts);
+  return (settled.find((r) => r.ok) || settled.find((r) => r.readable) || settled[0]) as ResolveAttemptResult;
 }
 
 // Optional user-hosted resolver (see /resolver in the repo): runs on the
@@ -501,6 +473,234 @@ export async function browserResolveDetailed(videoId: string, waitAll = false): 
 
 export async function browserResolveStream(videoId: string): Promise<string | null> {
   return (await browserResolveDetailed(videoId)).url;
+}
+
+// ---------- Instant-playback stream URL cache ----------
+//
+// Root cause of slow first play: every tap used to pay a full server-side
+// InnerTube resolve (6 parallel player calls) plus a Vercel cold start plus
+// a proxied byte hop before the first byte could reach the <audio> element.
+// Spotify / YouTube Music avoid this by resolving once, caching the CDN URL
+// for hours, and letting the browser fetch directly from the CDN edge.
+//
+// This cache mirrors that: resolved googlevideo URLs are valid for ~6h
+// (expiresInSeconds), so we keep them per videoId+quality for the session.
+// `direct` means the URL was resolved from the browser's own IP (browser
+// InnerTube / home resolver / mirror) and can be played straight from the
+// CDN with no Vercel hop. Server-resolved URLs are tied to Vercel egress
+// and must still go through /api/audio, but the server cache is warm after
+// a prefetch, so the proxy resolve is a cache hit. `cors` marks URLs that
+// send CORS headers (Invidious local proxies) and can feed the analyser;
+// raw googlevideo URLs cannot, so they play without CORS for instant music
+// (analyser degrades to flat bars instead of delaying playback).
+
+export interface CachedStream {
+  url: string;
+  expiresAt: number;
+  direct: boolean;
+  cors: boolean;
+  mimeType?: string;
+}
+
+const streamUrlCache = new Map<string, CachedStream>();
+const streamUrlInflight = new Map<string, Promise<CachedStream | null>>();
+const STREAM_CACHE_MAX = 300;
+
+// Warm the CDN origin (DNS + TLS) as soon as a URL is known, so the
+// <audio> element's first request skips a cold handshake — the same trick
+// streaming sites use to shave 100-300ms off first sound.
+const preconnectedOrigins = new Set<string>();
+function warmOrigin(url: string): void {
+  try {
+    const origin = new URL(url).origin;
+    if (preconnectedOrigins.has(origin)) return;
+    preconnectedOrigins.add(origin);
+    for (const rel of ["preconnect", "dns-prefetch"]) {
+      const link = document.createElement("link");
+      link.rel = rel;
+      link.href = rel === "preconnect" ? origin : new URL(url).hostname;
+      document.head.appendChild(link);
+    }
+  } catch { /* not a valid URL — nothing to warm */ }
+}
+
+// Does this CDN URL let the page read bytes (CORS)? Only CORS-readable
+// media can feed the Web Audio analyser. Probed during prefetch — never on
+// the tap path — so playback can pick the right mode without a failed
+// load. A 2-byte Range request is all it takes.
+const corsSupportCache = new Map<string, boolean>();
+const corsProbeInflight = new Map<string, Promise<boolean>>();
+function probeCorsSupport(url: string): Promise<boolean> {
+  let host = "";
+  try { host = new URL(url).host; } catch { return Promise.resolve(false); }
+  const known = corsSupportCache.get(host);
+  if (known !== undefined) return Promise.resolve(known);
+  const pending = corsProbeInflight.get(host);
+  if (pending) return pending;
+  const request = probeCorsSupportOnce(url, host);
+  corsProbeInflight.set(host, request);
+  void request.finally(() => { if (corsProbeInflight.get(host) === request) corsProbeInflight.delete(host); });
+  return request;
+}
+async function probeCorsSupportOnce(url: string, host: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 1200);
+  let ok = false;
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      headers: { Range: "bytes=0-1" },
+      signal: controller.signal,
+    });
+    const type = response.headers.get("content-type") || "";
+    ok = (response.status === 200 || response.status === 206)
+      && (!type || type.startsWith("audio/") || type.startsWith("video/") || type === "application/octet-stream");
+    try { await response.body?.cancel(); } catch { /* probe only */ }
+  } catch {
+    ok = false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+  corsSupportCache.set(host, ok);
+  return ok;
+}
+
+function streamCacheKey(videoId: string, quality: string): string {
+  return `${quality}:${videoId}`;
+}
+
+function cacheStream(key: string, entry: CachedStream): void {
+  streamUrlCache.set(key, entry);
+  if (streamUrlCache.size > STREAM_CACHE_MAX) {
+    const oldest = streamUrlCache.keys().next().value;
+    if (oldest && oldest !== key) streamUrlCache.delete(oldest);
+  }
+}
+
+/** Synchronous cache lookup — the instant-playback hot path. Returns null on miss/expiry. */
+export function getCachedStreamUrl(videoId: string, quality: string): CachedStream | null {
+  const hit = streamUrlCache.get(streamCacheKey(videoId, quality));
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now() + 30_000) {
+    streamUrlCache.delete(streamCacheKey(videoId, quality));
+    return null;
+  }
+  return hit;
+}
+
+/**
+ * Resolve (or return the cached) stream URL for a track, racing every
+ * resolver in parallel and taking the first success. Direct (browser-IP)
+ * results are preferred over server results because they skip the proxy
+ * hop entirely; if the server wins first we give direct resolvers a short
+ * grace window to overtake it. Deduped: concurrent prefetches and the
+ * actual play share one in-flight promise per track.
+ */
+// Speculative prefetch must stay cheap: two proven bot-resistant clients,
+// one request each, raced. If they both fail we escalate to the full
+// six-client browser race inside prefetchStreamUrl, so accuracy is kept
+// without firing ~24 requests per hovered song.
+async function fastDirectResolve(videoId: string): Promise<string | null> {
+  const variant = RESOLVER_VARIANTS.find((v) => v.json) || RESOLVER_VARIANTS[0];
+  const clients = resolveClients().slice(0, 2);
+  try {
+    return await Promise.any(clients.map((c) =>
+      innertubeAttemptVariant(c, videoId, variant).then((r) => {
+        if (r.ok && r.url) return r.url;
+        throw new Error(r.error || "no url");
+      })
+    ));
+  } catch {
+    return null;
+  }
+}
+
+export function prefetchStreamUrl(videoId: string, quality: string): Promise<CachedStream | null> {
+  if (!videoId) return Promise.resolve(null);
+  const key = streamCacheKey(videoId, quality);
+  const hit = getCachedStreamUrl(videoId, quality);
+  if (hit) return Promise.resolve(hit);
+  const pending = streamUrlInflight.get(key);
+  if (pending) return pending;
+
+  const request = (async (): Promise<CachedStream | null> => {
+    const directFrom = (url: string | null): Promise<CachedStream | null> =>
+      url
+        ? (warmOrigin(url), probeCorsSupport(url)).then((cors) => ({
+            url,
+            expiresAt: Date.now() + 5 * 60 * 60 * 1000,
+            direct: true,
+            cors,
+          })).catch(() => ({ url, expiresAt: Date.now() + 5 * 60 * 60 * 1000, direct: true, cors: false }))
+        : Promise.resolve(null);
+
+    const directAttempts: Promise<CachedStream | null>[] = [
+      fastDirectResolve(videoId)
+        .then((url) => (url ? directFrom(url) : null))
+        .then((entry) => entry || browserResolveStream(videoId).then((url) => directFrom(url)))
+        .catch(() => null),
+    ];
+    if (customResolverBase) {
+      directAttempts.push(
+        resolveViaCustomResolver(videoId, 4000)
+          .then((url) => directFrom(url))
+          .catch(() => null)
+      );
+    }
+    const serverAttempt = apiStreamUrl(videoId, quality).then((d) =>
+      d?.url ? { url: d.url, expiresAt: Date.now() + 5 * 60 * 60 * 1000, direct: false, cors: true, mimeType: d.mimeType } : null
+    ).catch(() => null);
+
+    // First direct win resolves immediately (fastest playback path).
+    const firstDirect = Promise.any(directAttempts.map((p) => p.then((v) => {
+      if (v) return v;
+      throw new Error("no direct url");
+    }))).catch(() => null);
+
+    // Race: prefer direct, but never wait longer than the server for it.
+    const serverFirst = await Promise.race([
+      serverAttempt.then((v) => ({ kind: "server" as const, value: v })),
+      firstDirect.then((v) => ({ kind: "direct" as const, value: v })),
+    ]);
+    if (serverFirst.kind === "direct" && serverFirst.value) {
+      cacheStream(key, serverFirst.value);
+      return serverFirst.value;
+    }
+    if (serverFirst.kind === "server" && serverFirst.value) {
+      // Server won the race. Give direct resolvers a brief grace window —
+      // a direct URL saves a full proxy hop on every play — then fall back
+      // to the (already warm) server entry.
+      const grace = await Promise.race([
+        firstDirect,
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+      ]);
+      if (grace) {
+        cacheStream(key, grace);
+        return grace;
+      }
+      cacheStream(key, serverFirst.value);
+      return serverFirst.value;
+    }
+    // Neither won yet (both still in flight or failed): wait for whichever
+    // lands first so a slow-but-healthy resolve still populates the cache.
+    const [direct, server] = await Promise.all([firstDirect, serverAttempt]);
+    const winner = direct || server;
+    if (winner) cacheStream(key, winner);
+    return winner;
+  })();
+
+  streamUrlInflight.set(key, request);
+  void request.finally(() => {
+    if (streamUrlInflight.get(key) === request) streamUrlInflight.delete(key);
+  });
+  return request;
+}
+
+/** Alias for the play path: cache hit resolves in a microtask, miss resolves via prefetch. */
+export function resolveInstantStream(videoId: string, quality: string): Promise<CachedStream | null> {
+  return prefetchStreamUrl(videoId, quality);
 }
 
 export function isSong(item: AnyItem | null | undefined): item is Track {

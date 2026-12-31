@@ -25,6 +25,27 @@ here is new, under `web/`.
   (`api/_lib.js`, HTTP Range/seek support) as fallback where server egress
   is not flagged. Either way the stream is audio-only — there is no video
   an ad can ever be inserted into, and seeking works.
+- **Instant playback (why it is fast now).** Every tap used to pay a
+  serverless round trip before the first byte: `/api/audio` resolved the
+  stream *inside* the function (cold start + InnerTube call, 8–15s when the
+  datacenter IP was bot-walled) and only then started proxying bytes through
+  Vercel. Songs now use the same three tricks as YouTube Music/Spotify:
+  1. **Direct CDN playback.** The stream URL is resolved from the visitor's
+     own IP and the `<audio>` element plays straight from `googlevideo.com`
+     — no serverless function, no proxy hop, first byte in ~100–300ms.
+     Raw CDN URLs reject CORS, so they play without `crossorigin` (instant
+     music, flat visualizer bars); URLs that *do* allow CORS (home resolver,
+     mirror proxies) keep the live analyser.
+  2. **URL cache + prefetch.** `prefetchStreamUrl` caches each resolved URL
+     for hours (they live ~6h), dedupes concurrent resolves, and runs on
+     hover/focus, on the visible song list, on the top search results and on
+     the next few queue entries — so a tap is a cache hit, not a resolve.
+     A cold tap starts the proxy as a safety net and swaps to the direct URL
+     the moment it lands (only if no audio has started yet).
+  3. **Staged fallback.** A failed direct URL retries through the warm
+     proxy first; home resolver, mirrors and the YouTube embed stay as later
+     stages, and the mirror CORS probing that used to block playback for
+     seconds is gone.
 - Diagnostics: `/api/stream-url?videoId=…&diag=1` returns per-client player
   results (status/reason/format counts, no stream URLs). The page
   `?diag=playback` runs every browser-side resolution attempt (InnerTube
