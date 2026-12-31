@@ -3177,6 +3177,54 @@ function AppMain() {
     return out;
   }, [history, resolveLocal]);
 
+  // Warm likely first-play choices while the user is browsing, rather than
+  // waiting until a tap. This gets the server-side stream resolution out of
+  // the critical playback path on touch devices, where pointer-down and click
+  // happen almost back-to-back. It keeps the real player/audio analyser intact.
+  useEffect(() => {
+    if (view !== "explore") return;
+    const candidates = [...listenAgain.slice(0, 1), ...quickPicks.slice(0, 2)];
+    const seen = new Set<string>();
+    for (const track of candidates) {
+      if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
+      seen.add(track.id);
+      warmTrackStream(track);
+    }
+  }, [view, listenAgain, quickPicks, current?.id, settings.quality]);
+
+  useEffect(() => {
+    if (view !== "search" || searchLoading) return;
+    const candidates: Track[] = [];
+    if (searchTop && isSong(searchTop)) candidates.push(toTrack(searchTop));
+    for (const item of searchItems) if (isSong(item)) candidates.push(toTrack(item));
+    const seen = new Set<string>();
+    for (const track of candidates) {
+      if (track.source !== "online" || !track.videoId || track.id === current?.id || seen.has(track.id)) continue;
+      seen.add(track.id);
+      warmTrackStream(track);
+      if (seen.size >= 2) break;
+    }
+  }, [view, searchLoading, searchTop, searchItems, current?.id, settings.quality]);
+
+  useEffect(() => {
+    if (view !== "detail" || detailLoading || !detail?.songs?.length) return;
+    for (const track of detail.songs.slice(0, 2)) {
+      if (track.source === "online" && track.videoId && track.id !== current?.id) warmTrackStream(track);
+    }
+  }, [view, detail?.songs, detailLoading, current?.id, settings.quality]);
+
+  useEffect(() => {
+    if (!searchFocused) return;
+    const candidates = suggestItems.filter(isSong).slice(0, 1);
+    for (const item of candidates) warmTrackStream(toTrack(item));
+  }, [searchFocused, suggestItems, settings.quality]);
+
+  useEffect(() => {
+    if (view !== "library") return;
+    const firstOnline = favs.find((track) => track.source === "online" && !!track.videoId);
+    if (firstOnline && firstOnline.id !== current?.id) warmTrackStream(firstOnline);
+  }, [view, favs, current?.id, settings.quality]);
+
   /* ---------- render helpers ---------- */
   const renderEq = (playing: boolean) => (
     <span className={`eq ${playing ? "playing" : ""}`}><i /><i /><i /><i /></span>
