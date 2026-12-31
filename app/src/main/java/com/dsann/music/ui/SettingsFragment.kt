@@ -630,6 +630,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         prefs.edit { putBoolean("top_audio_visualizer_artwork_background", value) }
     }
 
+    private val _topVisualizerShowLyrics = MutableStateFlow(
+        prefs.getBoolean("top_audio_visualizer_show_lyrics", true)
+    )
+    val topVisualizerShowLyrics: StateFlow<Boolean> = _topVisualizerShowLyrics.asStateFlow()
+    fun setTopVisualizerShowLyrics(value: Boolean) {
+        _topVisualizerShowLyrics.value = value
+        prefs.edit { putBoolean("top_audio_visualizer_show_lyrics", value) }
+    }
+
     init {
         PlaybackAudioVisualizer.setEnabled(_topVisualizerEnabled.value)
     }
@@ -1180,6 +1189,7 @@ fun SettingsScreenContent(
     val topVisualizerAnimateColors by viewModel.topVisualizerAnimateColors.collectAsStateWithLifecycle()
     val topVisualizerAnimationSpeed by viewModel.topVisualizerAnimationSpeed.collectAsStateWithLifecycle()
     val topVisualizerArtworkBackground by viewModel.topVisualizerArtworkBackground.collectAsStateWithLifecycle()
+    val topVisualizerShowLyrics by viewModel.topVisualizerShowLyrics.collectAsStateWithLifecycle()
     val lyricsTextSize by viewModel.lyricsTextSize.collectAsStateWithLifecycle()
     val lyricsAlignment by viewModel.lyricsAlignment.collectAsStateWithLifecycle()
     val lyricsFontFamily by viewModel.lyricsFontFamily.collectAsStateWithLifecycle()
@@ -1431,7 +1441,9 @@ fun SettingsScreenContent(
                 topVisualizerAnimationSpeed = topVisualizerAnimationSpeed,
                 onTopVisualizerAnimationSpeedChange = { viewModel.setTopVisualizerAnimationSpeed(it) },
                 topVisualizerArtworkBackground = topVisualizerArtworkBackground,
-                onTopVisualizerArtworkBackgroundChange = { viewModel.setTopVisualizerArtworkBackground(it) }
+                onTopVisualizerArtworkBackgroundChange = { viewModel.setTopVisualizerArtworkBackground(it) },
+                topVisualizerShowLyrics = topVisualizerShowLyrics,
+                onTopVisualizerShowLyricsChange = { viewModel.setTopVisualizerShowLyrics(it) }
             )
         }
         composable(SettingsRoute.Controls.route) {
@@ -2483,7 +2495,9 @@ private fun AppearanceScreen(
     topVisualizerAnimationSpeed: Float,
     onTopVisualizerAnimationSpeedChange: (Float) -> Unit,
     topVisualizerArtworkBackground: Boolean,
-    onTopVisualizerArtworkBackgroundChange: (Boolean) -> Unit
+    onTopVisualizerArtworkBackgroundChange: (Boolean) -> Unit,
+    topVisualizerShowLyrics: Boolean,
+    onTopVisualizerShowLyricsChange: (Boolean) -> Unit
 ) {
     Scaffold(
         topBar = { SettingsDetailTopBar("Customize") { navController.popBackStack() } }
@@ -2665,7 +2679,7 @@ private fun AppearanceScreen(
                 )
             })
 
-            SettingsHeader("Top audio capsule")
+            SettingsHeader("Floating audio visualizer")
             SettingsGroupCard(listOf(
                 {
                     Row(
@@ -2673,9 +2687,9 @@ private fun AppearanceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Show top audio visualizer", fontWeight = FontWeight.SemiBold)
+                            Text("Show floating visualizer", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Display the floating capsule while a track is loaded. It reacts to the actual playback audio.",
+                                "Show a compact live-spectrum capsule. Tap it to open the transparent visualizer and lyrics card.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2688,7 +2702,7 @@ private fun AppearanceScreen(
                 },
                 {
                     SettingsChoiceRow(
-                        title = "Capsule pattern",
+                        title = "Spectrum pattern",
                         description = "Choose equalizer bars, a waveform or stacked dots.",
                         selected = topVisualizerStyle,
                         options = listOf("Bars", "Wave", "Dots"),
@@ -2697,8 +2711,8 @@ private fun AppearanceScreen(
                 },
                 {
                     SettingsChoiceRow(
-                        title = "Capsule colours",
-                        description = "Choose the base palette for the capsule.",
+                        title = "Spectrum colours",
+                        description = "Choose the live spectrum palette.",
                         selected = topVisualizerColor,
                         options = listOf("Spectrum", "Accent", "Amber", "Ocean", "Violet"),
                         onSelected = onTopVisualizerColorChange
@@ -2716,8 +2730,17 @@ private fun AppearanceScreen(
                 {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Background follows artwork", fontWeight = FontWeight.SemiBold)
-                            Text("Smoothly tint the capsule background from the current track cover. Turn off to keep the original dark background.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Show synced lyrics", fontWeight = FontWeight.SemiBold)
+                            Text("Display the current and next lyric lines over the live spectrum. Lyrics are fetched automatically when needed.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = topVisualizerShowLyrics, onCheckedChange = onTopVisualizerShowLyricsChange)
+                    }
+                },
+                {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Artwork glass tint", fontWeight = FontWeight.SemiBold)
+                            Text("Blend a subtle tint from the current cover into the translucent visualizer surface.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = topVisualizerArtworkBackground, onCheckedChange = onTopVisualizerArtworkBackgroundChange)
                     }
@@ -2733,7 +2756,7 @@ private fun AppearanceScreen(
                 },
                 {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        Text("Capsule size: " + (topVisualizerSize * 100f).toInt() + "%")
+                        Text("Visualizer size: " + (topVisualizerSize * 100f).toInt() + "%")
                         Slider(value = topVisualizerSize, onValueChange = onTopVisualizerSizeChange, valueRange = 0.75f..1.35f, steps = 11)
                     }
                 },
