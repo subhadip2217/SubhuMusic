@@ -279,10 +279,10 @@ function AppMain() {
   // audioRef always points to the deck that is currently audible. The other
   // mounted decks are filled ahead of time and promoted on a song tap, so
   // playback does not throw away the already-buffered media request.
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const primaryAudioRef = useRef<HTMLAudioElement>(null);
-  const secondaryAudioRef = useRef<HTMLAudioElement>(null);
-  const tertiaryAudioRef = useRef<HTMLAudioElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const secondaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const tertiaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const attachPrimaryAudio = useCallback((element: HTMLAudioElement | null) => {
     primaryAudioRef.current = element;
     if (element && !audioRef.current) audioRef.current = element;
