@@ -600,6 +600,10 @@ class AudioPlaybackService : MediaSessionService() {
             viewModel?.postIsPlaying(isPlayingState)
 
             if (state == Player.STATE_BUFFERING) {
+                // Arm the watchdog from the state callback itself; callback order relative to
+                // onIsPlayingChanged(false) differs across Media3 transitions.
+                handler.removeCallbacks(progressUpdateRunnable)
+                handler.post(progressUpdateRunnable)
                 viewModel?.setLoading(true)
                 playbackNeedsPriority = player.playWhenReady
                 val now = System.currentTimeMillis()
