@@ -4760,83 +4760,77 @@ npm start`}</pre>
     void audioCtxRef.current?.close().catch(() => {});
   }, []);
 
+  const audioDeckProps: import("react").AudioHTMLAttributes<HTMLAudioElement> = {
+    preload: "auto",
+    crossOrigin: "anonymous",
+    loop: false,
+    onEmptied: (e) => {
+      if (e.currentTarget !== audioRef.current) return;
+      // Emptied fires asynchronously after every src/load() change —
+      // exactly when the active capture graph needs rebuilding.
+      resetMobileCapture();
+      if (!embedModeRef.current) ensureAnalyserRef.current();
+    },
+    onPlay: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current || e.currentTarget.paused) return;
+      setPlaybackUi(true);
+      ensureAnalyser();
+    },
+    onPlaying,
+    onLoadedData: (e) => { if (e.currentTarget === audioRef.current && !embedModeRef.current) ensureAnalyser(); },
+    onCanPlay: (e) => { if (e.currentTarget === audioRef.current && !embedModeRef.current) ensureAnalyser(); },
+    onPause: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current || !e.currentTarget.paused) return;
+      try {
+        if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+      } catch { /* Media Session is optional */ }
+      // A delayed pause event during a deck handoff must not cancel the new
+      // track's playback intent.
+      if (!playIntentRef.current) setPlaybackUi(false);
+    },
+    onTimeUpdate: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const a = e.currentTarget;
+      const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
+      const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
+      if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
+      const now = performance.now();
+      if (now - lastProgressUiAtRef.current < 300) return;
+      lastProgressUiAtRef.current = now;
+      setCurTime(a.currentTime);
+      if (videoModeRef.current && !embedModeRef.current) {
+        const syncNow = performance.now();
+        if (Math.abs(embedTimeRef.current - a.currentTime) > 1.25 && syncNow - lastVideoSyncAtRef.current > 1200) {
+          lastVideoSyncAtRef.current = syncNow;
+          embedSend("seekTo", [a.currentTime, true]);
+        }
+      }
+    },
+    onLoadedMetadata: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const d = e.currentTarget.duration;
+      if (isFinite(d) && d > 0) {
+        setDuration(d);
+        const cur = currentRef.current;
+        if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
+      }
+    },
+    onEnded: (e) => {
+      if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      const generation = playbackGenerationRef.current;
+      if (lastAutoAdvanceGenerationRef.current === generation) return;
+      lastAutoAdvanceGenerationRef.current = generation;
+      void advance("auto");
+    },
+    onError: (e) => { void onError(e); },
+  };
   /* ---------- shell ---------- */
   return (
     <div className="app-shell" style={rootStyle} data-theme={themeMode.toLowerCase()}>
       <h1 className="sr-only">SubhuMusic Web — Free Online Music Player</h1>
-      <audio
-        ref={audioRef}
-        preload="auto"
-        crossOrigin="anonymous"
-        loop={false}
-        onEmptied={() => {
-          // Emptied fires asynchronously after every src/load() change —
-          // exactly when the capture graph needs rebuilding. Resetting
-          // alone cancelled the pending capture-retry timer with nothing
-          // rescheduling it, leaving the visualizer flat until refresh.
-          resetMobileCapture();
-          if (!embedModeRef.current) ensureAnalyserRef.current();
-        }}
-        onPlay={(e) => { if (!embedModeRef.current && !e.currentTarget.paused) { setPlaybackUi(true); ensureAnalyser(); } }}
-        onPlaying={onPlaying}
-        onLoadedData={() => { if (!embedModeRef.current) ensureAnalyser(); }}
-        onCanPlay={() => { if (!embedModeRef.current) ensureAnalyser(); }}
-        onPause={(e) => {
-          // Keep Android's lock-screen media controls in sync even when Chrome
-          // or the operating system pauses the native audio element.
-          if (!embedModeRef.current && e.currentTarget.paused) {
-            try {
-              if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
-            } catch { /* Media Session is optional */ }
-            // User/OS pause actions clear playIntentRef before calling pause().
-            // A delayed pause event during a track handoff must not cancel the
-            // new track's playback intent.
-            if (!playIntentRef.current) setPlaybackUi(false);
-          }
-        }}
-        onTimeUpdate={(e) => {
-          if (embedModeRef.current) return;
-          // Seed the next track early — once the current song has a safe
-          // buffer cushion (>=20s buffered ahead), or always in its last
-          // 45s — so manual skips and auto-transitions start instantly
-          // instead of paying a cold stream-resolve at the switch.
-          {
-            const a = e.currentTarget;
-            const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
-            const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
-            if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
-          }
-          const now = performance.now();
-          if (now - lastProgressUiAtRef.current < 300) return;
-          lastProgressUiAtRef.current = now;
-          const audio = e.currentTarget;
-          setCurTime(audio.currentTime);
-          if (videoModeRef.current && !embedModeRef.current) {
-            const now = performance.now();
-            if (Math.abs(embedTimeRef.current - audio.currentTime) > 1.25 && now - lastVideoSyncAtRef.current > 1200) {
-              lastVideoSyncAtRef.current = now;
-              embedSend("seekTo", [audio.currentTime, true]);
-            }
-          }
-        }}
-        onLoadedMetadata={(e) => {
-          if (embedModeRef.current) return;
-          const d = e.currentTarget.duration;
-          if (isFinite(d) && d > 0) {
-            setDuration(d);
-            const cur = currentRef.current;
-            if (cur && !cur.duration) setQueue((q) => q.map((x, i) => (i === qIndexRef.current ? { ...x, duration: d, durationLabel: fmtTime(d) } : x)));
-          }
-        }}
-        onEnded={() => {
-          if (embedModeRef.current) return;
-          const generation = playbackGenerationRef.current;
-          if (lastAutoAdvanceGenerationRef.current === generation) return;
-          lastAutoAdvanceGenerationRef.current = generation;
-          void advance("auto");
-        }}
-        onError={() => void onError()}
-      />
+      <audio ref={attachPrimaryAudio} {...audioDeckProps} />
+      <audio ref={secondaryAudioRef} {...audioDeckProps} />
+      <audio ref={tertiaryAudioRef} {...audioDeckProps} />
       {embedSrc && (
         <iframe
           ref={embedIframeRef}
