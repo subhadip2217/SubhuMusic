@@ -31,6 +31,10 @@ object InnerTubeClient {
     private const val YOUTUBE_BASE_URL = "https://www.youtube.com/youtubei/v1"
     private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
+    // A player request must never hold the tap-to-play path for long. The OkHttp read timeout is
+    // shorter than this so a hung client reports "miss" on its own and the other client wins.
+    private const val PLAYER_RACE_DEADLINE_MS = 9_000L
+
 
     private val gson = Gson()
 
@@ -56,8 +60,23 @@ object InnerTubeClient {
         return builder.build()
     }
 
+    /**
+     * Short-deadline clone of the shared client, used only by the playback fast path. A hung
+     * InnerTube client has to report a miss quickly so the concurrent race can hand back the
+     * client that actually answered instead of keeping the player buffering.
+     */
+    private fun derivePlayerClient(source: OkHttpClient): OkHttpClient = source.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
     var httpClient = buildClient()
-        private set
+        private set(value) {
+            field = value
+            playerHttpClient = derivePlayerClient(value)
+        }
+
+    private var playerHttpClient: OkHttpClient = derivePlayerClient(httpClient)
 
     /**
      * Binds runtime context to initialize core HTTP disk caching and shared state hooks.
@@ -305,13 +324,11 @@ object InnerTubeClient {
             add("context", webRemixContext())
             addProperty("videoId", videoId)
             
-            // Add playbackContext containing signatureTimestamp to prevent HTTP 400/403
-            val sigTimestamp = try {
-                org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
-            } catch (_: Exception) {
-                null
-            }
-            sigTimestamp?.let { timestamp ->
+            // Add playbackContext containing signatureTimestamp to prevent HTTP 400/403.
+            // Only a value that is already cached may be used here: computing it costs a separate
+            // multi-second download and this call sits on the playback recovery path.
+            warmSignatureTimestamp(videoId)
+            cachedSignatureTimestamp?.let { timestamp ->
                 val contentContext = JsonObject().apply {
                     addProperty("signatureTimestamp", timestamp)
                 }
@@ -324,64 +341,134 @@ object InnerTubeClient {
         post("$BASE_URL/player", body, ClientType.WEB_REMIX)
     }
 
+    // ========== Playback fast path: InnerTube client race ==========
+
+    private val signatureTimestampLock = Any()
+
+    @Volatile
+    private var cachedSignatureTimestamp: Int? = null
+
+    @Volatile
+    private var signatureTimestampFetchedAtMs = 0L
+
+    @Volatile
+    private var signatureTimestampWarming = false
+
+    private const val SIGNATURE_TIMESTAMP_TTL_MS = 6L * 60L * 60L * 1_000L
+
+    /**
+     * YouTube's cipher timestamp belongs to the current player build, not to one video, and
+     * computing it means downloading and evaluating YouTube's player script. That used to run
+     * synchronously in front of every player request, so the first tap on a song paid for two
+     * serial network round trips before a stream URL even existed.
+     *
+     * Playback therefore only ever reads a value that is already warm, exactly like the web player
+     * (which sends no timestamp at all for these clients) — and the value is refreshed in the
+     * background for the requests that do want it.
+     */
+    private fun warmSignatureTimestamp(videoId: String) {
+        val now = System.currentTimeMillis()
+        synchronized(signatureTimestampLock) {
+            val fresh = cachedSignatureTimestamp != null &&
+                now - signatureTimestampFetchedAtMs < SIGNATURE_TIMESTAMP_TTL_MS
+            if (fresh || signatureTimestampWarming) return
+            signatureTimestampWarming = true
+        }
+
+        GlobalScope.launch(Dispatchers.IO) {
+            try {
+                val timestamp = org.schabi.newpipe.extractor.services.youtube
+                    .YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
+                cachedSignatureTimestamp = timestamp
+                signatureTimestampFetchedAtMs = System.currentTimeMillis()
+                Log.d(TAG, "Signature timestamp warmed for player requests: $timestamp")
+            } catch (_: Exception) {
+                // Player requests continue without contentPlaybackContext.
+            } finally {
+                synchronized(signatureTimestampLock) { signatureTimestampWarming = false }
+            }
+        }
+    }
+
     /**
      * Player endpoint — get streaming data for a video.
-     * Optimized sequence derived from ViMusic: pure ANDROID core -> IOS core fallback.
+     *
+     * Every client is asked at the same time and the first playable response wins, mirroring the
+     * SubhuMusic Web Player resolver. The previous ANDROID -> IOS chain added each client's full
+     * network timeout to the tap-to-play delay, so one slow or bot-checked client alone could keep
+     * the player buffering for 20+ seconds.
      * Fully authenticated via Zion headers to prevent HTTP 400 / LOGIN_REQUIRED cascades.
      */
     suspend fun player(videoId: String?, playlistId: String? = null): JsonObject = withContext(Dispatchers.IO) {
-        if (videoId == null) return@withContext JsonObject()
+        val id = videoId ?: return@withContext JsonObject()
 
-        // Attempt 1: Standard YouTube ANDROID Client (Bypasses "Music" sign-in blocks)
-        // CRITICAL: Dynamically fetch matching signature timestamp to pair with the cipher engine!
-        val sigTimestamp = try {
-            org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
-        } catch (_: Exception) { null }
+        warmSignatureTimestamp(id)
+        val sigTimestamp = cachedSignatureTimestamp
 
-        val androidResult = playerWithClient(
-            videoId, playlistId,
-            clientType = ClientType.ANDROID,
-            clientName = "ANDROID", clientVersion = "20.10.38",
-            userAgent = ANDROID_UA,
-            baseUrl = YOUTUBE_BASE_URL,
-            signatureTimestamp = sigTimestamp,
-            extraContext = { ctx ->
-                ctx.addProperty("androidSdkVersion", 30)
-                ctx.addProperty("osName", "Android")
-                ctx.addProperty("osVersion", "11")
-                ctx.addProperty("platform", "MOBILE")
-            }
-        )
-        if (isPlayerResponseValid(androidResult)) {
-            Log.d(TAG, "Player success with native ANDROID core client")
-            return@withContext androidResult
+        // Keep the first non-empty failure around: NewPipe still wants the real playability
+        // status when every native client refuses the track.
+        val firstResponse = java.util.concurrent.atomic.AtomicReference<JsonObject?>()
+        fun rememberResponse(response: JsonObject) {
+            if (response.entrySet().isEmpty()) return
+            firstResponse.compareAndSet(null, response)
         }
-        logPlayerFailure("ANDROID", androidResult)
 
-        // Attempt 2: Modern IOS core fallback
-        val iosResult = playerWithClient(
-            videoId, playlistId,
-            clientType = ClientType.IOS,
-            clientName = "IOS", clientVersion = "20.10.4",
-            userAgent = IOS_UA,
-            baseUrl = YOUTUBE_BASE_URL,
-            signatureTimestamp = sigTimestamp, // Pass to iOS too for resilience
-            extraContext = { ctx ->
-                ctx.addProperty("deviceMake", "Apple")
-                ctx.addProperty("deviceModel", "iPhone16,2")
-                ctx.addProperty("osName", "iPhone")
-                ctx.addProperty("osVersion", "18.3.2.22D82")
-                ctx.addProperty("platform", "MOBILE")
-            }
-        )
-        if (isPlayerResponseValid(iosResult)) {
-            Log.d(TAG, "Player success with native IOS core client")
-            return@withContext iosResult
+        val androidAttempt: suspend () -> JsonObject? = {
+            // Standard YouTube ANDROID client (bypasses "Music" sign-in blocks).
+            val result = playerWithClient(
+                id, playlistId,
+                clientType = ClientType.ANDROID,
+                clientName = "ANDROID", clientVersion = "20.10.38",
+                userAgent = ANDROID_UA,
+                baseUrl = YOUTUBE_BASE_URL,
+                signatureTimestamp = sigTimestamp,
+                extraContext = { ctx ->
+                    ctx.addProperty("androidSdkVersion", 30)
+                    ctx.addProperty("osName", "Android")
+                    ctx.addProperty("osVersion", "11")
+                    ctx.addProperty("platform", "MOBILE")
+                }
+            )
+            rememberResponse(result)
+            if (isPlayerResponseValid(result)) result else null
         }
-        logPlayerFailure("IOS", iosResult)
 
+        val iosAttempt: suspend () -> JsonObject? = {
+            val result = playerWithClient(
+                id, playlistId,
+                clientType = ClientType.IOS,
+                clientName = "IOS", clientVersion = "20.10.4",
+                userAgent = IOS_UA,
+                baseUrl = YOUTUBE_BASE_URL,
+                signatureTimestamp = sigTimestamp, // Pass to iOS too for resilience
+                extraContext = { ctx ->
+                    ctx.addProperty("deviceMake", "Apple")
+                    ctx.addProperty("deviceModel", "iPhone16,2")
+                    ctx.addProperty("osName", "iPhone")
+                    ctx.addProperty("osVersion", "18.3.2.22D82")
+                    ctx.addProperty("platform", "MOBILE")
+                }
+            )
+            rememberResponse(result)
+            if (isPlayerResponseValid(result)) result else null
+        }
+
+        val winner = StreamRace.firstSuccess(
+            attempts = listOf(androidAttempt, iosAttempt),
+            deadlineMs = PLAYER_RACE_DEADLINE_MS
+        )
+        if (winner != null) {
+            return@withContext winner
+        }
+
+        val fallbackResponse = firstResponse.get() ?: JsonObject()
+        if (fallbackResponse.entrySet().isEmpty()) {
+            Log.w(TAG, "Both native player clients returned no response payload at all for $id")
+        } else {
+            logPlayerFailure("ANDROID/IOS race", fallbackResponse)
+        }
         Log.w(TAG, "Native InnerTube direct streams failing. Returning original payload for ultimate NewPipe fallback handling.")
-        return@withContext if (androidResult.entrySet().isNotEmpty()) androidResult else iosResult
+        return@withContext fallbackResponse
     }
 
     private suspend fun OkHttpClient.executeSuspended(request: Request): okhttp3.Response =
@@ -471,7 +558,7 @@ object InnerTubeClient {
             .build()
 
         return@withContext try {
-            val response = httpClient.executeSuspended(request)
+            val response = playerHttpClient.executeSuspended(request)
             val responseBody = response.body.string()
             if (!response.isSuccessful) {
                 Log.w(TAG, "Player $clientName HTTP ${response.code}")

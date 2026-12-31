@@ -1688,13 +1688,17 @@ class PlayerSharedViewModel @Inject constructor(
     }
 
     private fun prefetchNextPredictedSongs() {
+        val songs = _songList.value
         val nextIdx = getNextSongIndex()
-        if (nextIdx >= 0) {
-            val songs = _songList.value
-            if (nextIdx < songs.size) {
-                songs[nextIdx].videoId?.let { YouTubeMusic.prefetchStream(it) }
-            }
+        if (nextIdx !in songs.indices) return
+
+        // Keep the next track — and, in a fixed queue, the one behind it — resolvable before the
+        // listener asks for it. The web player stays instant between tracks the same way.
+        val upcoming: MutableList<String?> = mutableListOf(songs[nextIdx].videoId)
+        if (!isShuffleEnabled.value) {
+            songs.getOrNull(nextIdx + 1)?.videoId?.let { upcoming.add(it) }
         }
+        YouTubeMusic.prewarmLikelyTracks(upcoming)
     }
 
     private var specJob: kotlinx.coroutines.Job? = null

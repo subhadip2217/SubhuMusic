@@ -130,8 +130,10 @@ class AudioPlaybackService : MediaSessionService() {
         private const val CACHE_MIN_BUFFER_AHEAD_MS = 10_000L
 
         // Recover a remote song when Media3 stays buffering without making forward progress.
-        private const val BUFFER_STALL_TIMEOUT_MS = 22_000L
-        private const val BUFFER_STALL_NO_PROGRESS_MS = 14_000L
+        // Stream resolution and re-resolution are now concurrent, so the watchdog can act sooner
+        // without risking a recovery storm on a genuinely slow connection.
+        private const val BUFFER_STALL_TIMEOUT_MS = 18_000L
+        private const val BUFFER_STALL_NO_PROGRESS_MS = 10_000L
         private const val BUFFER_RECOVERY_COOLDOWN_MS = 30_000L
         private const val PREF_MEDIA_CACHE_METADATA = "media_cache_song_metadata"
         private const val CACHE_METADATA_ENTRY_PREFIX = "entry_"
@@ -523,6 +525,9 @@ class AudioPlaybackService : MediaSessionService() {
     private var forceCompatibleFallbackOnNextResolveVideoId: String? = null
     private var playbackRecoveryStage = 0
     private var isRecoveringPlaybackError = false
+    // One free in-place reopen per track, so a transient network error does not immediately cost
+    // the listener a full re-resolution onto another stream.
+    private var quickStreamRetryVideoId: String? = null
     private var isResolvingVideoMode = false
 
     // Buffer health is sampled on the main playback heartbeat and shared with the cache worker.
@@ -543,9 +548,12 @@ class AudioPlaybackService : MediaSessionService() {
     private var audioFocusEnabled = true
 
     private val streamHttpClient: okhttp3.OkHttpClient by lazy {
+        // A wedged CDN socket used to sit on the read timeout for a full minute, which is what the
+        // listener experienced as "the song just stopped". Reporting a dead read within 20 seconds
+        // lets the playback recovery paths below act while the buffered audio is still playing out.
         com.dsann.music.data.innertube.InnerTubeClient.httpClient.newBuilder()
-            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
             .addInterceptor(com.dsann.music.data.stream.YouTubeStreamInterceptor())
             .build()
     }
@@ -671,6 +679,40 @@ class AudioPlaybackService : MediaSessionService() {
                 return
             }
             viewModel?.setLoading(videoId != null && playbackRecoveryStage < 2)
+
+            // A dropped CDN socket mid-song is the failure the listener described as "the song
+            // stops and starts trying another stream". Media3 still holds this item, its timeline
+            // and the buffer already downloaded, so the cheap fix is to reopen the same stream and
+            // carry on from the same position. That resumes in a fraction of a second and keeps a
+            // momentary network blip from becoming a slow alternate-stream re-resolution.
+            if (videoId != null && shouldRetryStreamInPlace(error, sourceUri)) {
+                val resumePosition = player.currentPosition.coerceAtLeast(0L)
+                if (resumePosition > 0L && quickStreamRetryVideoId != videoId) {
+                    quickStreamRetryVideoId = videoId
+                    val wasWantsPlayback = player.playWhenReady
+                    Log.w(
+                        TAG,
+                        "Transient stream failure for $videoId at ${resumePosition}ms; " +
+                            "reopening the same stream instead of switching source",
+                        error
+                    )
+                    handler.postDelayed({
+                        if (viewModel?.currentSong?.value?.videoId != videoId) return@postDelayed
+                        try {
+                            // Keep the resume point in the source transition itself; a plain seek on
+                            // some devices is dropped while the source is being rebuilt.
+                            pendingSeekPos = resumePosition
+                            player.prepare()
+                            if (wasWantsPlayback) player.play()
+                        } catch (error2: Exception) {
+                            Log.w(TAG, "In-place stream reopen failed for $videoId", error2)
+                            viewModel?.setLoading(false)
+                        }
+                    }, 120L)
+                    return
+                }
+            }
+
             if (videoId != null && playbackRecoveryStage < 2) {
                 if (lastPlaybackRecoveryVideoId != videoId) {
                     lastPlaybackRecoveryVideoId = videoId
@@ -1048,11 +1090,25 @@ class AudioPlaybackService : MediaSessionService() {
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(this)
             .setDataSourceFactory(cacheDataSourceFactory)
 
-        // Leave load control at Media3's tested defaults instead of forcing unusually long
-        // buffers for local files and short tracks.
+        // Media3's default waits for 2.5 seconds of buffered audio before it lets a song start.
+        // That is the single biggest reason a tap felt slow compared with the web player, which
+        // starts as soon as a fraction of a second of audio is available and keeps filling ahead.
+        // Start after ~1 second, resume sooner after a rebuffer, and keep a generous forward buffer
+        // so the sooner start does not turn into mid-song stalls.
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 500
+            )
+            .build()
+
         return ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
     }
 
@@ -1164,6 +1220,7 @@ class AudioPlaybackService : MediaSessionService() {
             playbackRecoveryStage = 0
             forceWebRemixOnNextResolveVideoId = null
             forceCompatibleFallbackOnNextResolveVideoId = null
+            quickStreamRetryVideoId = null
         }
         shouldAutoPlay = true
         pendingSeekPos = startPosition
@@ -1421,8 +1478,15 @@ class AudioPlaybackService : MediaSessionService() {
                     // First-chunk byte pre-caching: download first 512KB into SimpleCache
                     preCacheFirstChunk(resolvedUrl)
                 }
+
+                // Warm the track after the next one as well. Resolving its URL costs one small
+                // request, so two skips in a row never wait on a resolver — the same trick the web
+                // player uses by keeping the next tracks prewarmed.
+                if (!vm.isShuffleEnabled.value) {
+                    songs.getOrNull(nextIndex + 1)?.videoId?.let { YouTubeMusic.prefetchStream(it) }
+                }
             }
-            
+
             // 2. Warm-inject into ExoPlayer Natively with mediaId for accurate resync
             withContext(Dispatchers.Main) {
                 if (crossfadeDurationMs > 0) {
@@ -2170,6 +2234,23 @@ class AudioPlaybackService : MediaSessionService() {
         } catch (e: Exception) {
             viewModel?.setLoading(false)
             Log.e(TAG, "Failed to load audio: ${e.message}")
+        }
+    }
+
+    /**
+     * Decides whether a failed remote stream is worth reopening in place before the player starts
+     * hunting for another source. A URL the CDN explicitly rejected (bad HTTP status) or a local
+     * file must not be reopened, so both keep the existing recovery ladder.
+     */
+    @OptIn(UnstableApi::class)
+    private fun shouldRetryStreamInPlace(error: PlaybackException, sourceUri: Uri?): Boolean {
+        val scheme = sourceUri?.scheme
+        if (scheme != "http" && scheme != "https") return false
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> true
+            else -> false
         }
     }
 
