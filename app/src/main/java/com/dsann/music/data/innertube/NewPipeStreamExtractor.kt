@@ -48,6 +48,7 @@ object NewPipeStreamExtractor {
     // Tier 1: Fastest. Just the URL.
     private data class CachedStreamUrl(val url: String, val expiresAtMs: Long)
     private data class CachedStreamInfo(val info: StreamInfo, val expiresAtMs: Long)
+    private data class CachedPlayerResult(val result: PlayerResult, val expiresAtMs: Long)
 
     private val streamUrlCache = LruCache<String, CachedStreamUrl>(500)
     // Extracted StreamInfo contains signed CDN URLs too, so its lifetime must be short.
@@ -55,7 +56,7 @@ object NewPipeStreamExtractor {
     // Tier 2: Slowest to fetch, but fast to re-parse.
     private val streamInfoCache = LruCache<String, CachedStreamInfo>(200)
     // Tier 3: Parsed UI data.
-    private val playerResultCache = LruCache<String, PlayerResult>(200)
+    private val playerResultCache = LruCache<String, CachedPlayerResult>(200)
 
     private val cacheLock = Any()
 
@@ -744,10 +745,11 @@ object NewPipeStreamExtractor {
         val requestKey = "$videoId#metadata=$metadataOnly"
         if (!metadataOnly) {
             val cachedResult = synchronized(cacheLock) { playerResultCache.get(videoId) }
-            if (cachedResult != null) {
-                Log.d(TAG, "Cache HIT (PlayerResult) for $videoId")
-                return@coroutineScope cachedResult
+            if (cachedResult != null && StreamUrlCachePolicy.isFresh(cachedResult.expiresAtMs)) {
+                Log.d(TAG, "Cache HIT (fresh PlayerResult) for $videoId")
+                return@coroutineScope cachedResult.result
             }
+            if (cachedResult != null) synchronized(cacheLock) { playerResultCache.remove(videoId) }
         }
 
         val deferred = synchronized(inFlightPlayerResults) {
@@ -802,7 +804,15 @@ object NewPipeStreamExtractor {
                     )
                     if (!metadataOnly) {
                         synchronized(cacheLock) {
-                            playerResultCache.put(videoId, result)
+                            val resultExpiry = streams
+                                .mapNotNull { stream ->
+                                    stream.url.takeIf { it.startsWith("https://", ignoreCase = true) }
+                                        ?.let { url -> StreamUrlCachePolicy.expiryFor(url) }
+                                }
+                                .minOrNull() ?: (System.currentTimeMillis() + STREAM_INFO_MAX_TTL_MS)
+                            if (StreamUrlCachePolicy.isFresh(resultExpiry)) {
+                                playerResultCache.put(videoId, CachedPlayerResult(result, resultExpiry))
+                            }
                             // Only this strict, preference-matching path can seed playback URLs.
                             bestStream?.let { stream ->
                                 val expiry = StreamUrlCachePolicy.expiryFor(stream.content)
