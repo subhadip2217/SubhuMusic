@@ -276,7 +276,17 @@ function EmbedDiag() {
 }
 
 function AppMain() {
+  // audioRef always points to the deck that is currently audible. The other
+  // mounted decks are filled ahead of time and promoted on a song tap, so
+  // playback does not throw away the already-buffered media request.
   const audioRef = useRef<HTMLAudioElement>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement>(null);
+  const secondaryAudioRef = useRef<HTMLAudioElement>(null);
+  const tertiaryAudioRef = useRef<HTMLAudioElement>(null);
+  const attachPrimaryAudio = useCallback((element: HTMLAudioElement | null) => {
+    primaryAudioRef.current = element;
+    if (element && !audioRef.current) audioRef.current = element;
+  }, []);
   const playbackGenerationRef = useRef(0);
   const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
   const gestureStartedTrackRef = useRef<string | null>(null);
@@ -461,6 +471,8 @@ function AppMain() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<AudioNode | null>(null);
+  const mediaSourceElementRef = useRef<HTMLAudioElement | null>(null);
+  const mediaElementSourcesRef = useRef<WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>>(new WeakMap());
   // Mobile audio always stays on the native HTMLMediaElement output. Its
   // captureStream is used only as a read-only tap for the visualizer. Desktop
   // can safely route the media element through Web Audio.
@@ -484,9 +496,9 @@ function AppMain() {
   // Next-track preload (instant skip/transition): id of the track already
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
-  // Keep a tiny browser-side media buffer for likely first-play choices.
-  // The same-origin audio URL is reused by the main player, so the browser
-  // can serve its already-fetched opening data from its media/HTTP cache.
+  // Keep likely first-play choices in the two inactive, mounted audio decks.
+  // Selecting a prepared song promotes that exact element instead of issuing
+  // a second request and discarding its existing media buffer.
   const playbackPreloadAudioRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   // Track/quality pairs warmed on pointer intent or as the queue advances.
   // A short TTL avoids stale session entries while keeping repeat clicks fast.
@@ -656,6 +668,8 @@ function AppMain() {
       mediaSourceRef.current = null;
       mediaSourceKindRef.current = null;
       visualizerGainRef.current = null;
+      mediaSourceElementRef.current = null;
+      mediaElementSourcesRef.current = new WeakMap();
       mobileCaptureStreamRef.current = null;
       mobileCaptureTrackIdRef.current = null;
     }
@@ -725,6 +739,7 @@ function AppMain() {
       try { mediaSourceRef.current?.disconnect(); } catch { /* old capture track may already be ended */ }
       mediaSourceRef.current = null;
       mediaSourceKindRef.current = null;
+      mediaSourceElementRef.current = null;
     }
     visualizerSignalRef.current = false;
     lastVisualizerSignalAtRef.current = 0;
@@ -885,25 +900,35 @@ function AppMain() {
             liveTrack.removeEventListener("ended", recoverCaptureTrack);
           };
         }
-      } else if (!source || mediaSourceKindRef.current !== "element") {
+      } else {
         if (mediaSourceKindRef.current === "capture") {
           try { source?.disconnect(); } catch { /* replaced capture source */ }
           source = null;
           mediaSourceRef.current = null;
           mediaSourceKindRef.current = null;
+          mediaSourceElementRef.current = null;
         }
-        if (!source) {
-          // Browsers allow exactly one MediaElementAudioSourceNode per
-          // element; if it somehow already exists without our ref, this
-          // throws and we degrade to no visualizer instead of breaking audio.
+        // A prepared deck becomes the active media element on a song tap.
+        // Keep one MediaElementAudioSourceNode per deck (the browser forbids
+        // creating a second node for the same element) and reconnect only the
+        // newly active deck to the existing analyser.
+        if (mediaSourceElementRef.current !== audio) {
+          try { source?.disconnect(); } catch { /* previous deck is inactive */ }
+          source = null;
+          mediaSourceRef.current = null;
+          mediaSourceKindRef.current = null;
+        }
+        if (!source || mediaSourceKindRef.current !== "element") {
           try {
-            source = ctx.createMediaElementSource(audio);
+            source = mediaElementSourcesRef.current.get(audio) || ctx.createMediaElementSource(audio);
+            mediaElementSourcesRef.current.set(audio, source as MediaElementAudioSourceNode);
           } catch {
             setVisualizerLive(false);
             return;
           }
           mediaSourceRef.current = source;
           mediaSourceKindRef.current = "element";
+          mediaSourceElementRef.current = audio;
         }
       }
 
