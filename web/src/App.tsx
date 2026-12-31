@@ -284,8 +284,10 @@ function AppMain() {
   const secondaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const tertiaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const attachPrimaryAudio = useCallback((element: HTMLAudioElement | null) => {
+    const previousPrimary = primaryAudioRef.current;
     primaryAudioRef.current = element;
-    if (element && !audioRef.current) audioRef.current = element;
+    if (element && (!audioRef.current || audioRef.current === previousPrimary)) audioRef.current = element;
+    if (!element && audioRef.current === previousPrimary) audioRef.current = null;
   }, []);
   const playbackGenerationRef = useRef(0);
   const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
