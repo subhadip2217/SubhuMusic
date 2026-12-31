@@ -124,6 +124,15 @@ class AudioPlaybackService : MediaSessionService() {
         private const val KEY_MEDIA_CACHE_LIMIT_GB = "media_cache_limit_gb"
         private const val DEFAULT_MEDIA_CACHE_LIMIT_GB = 1
         private const val BYTES_PER_GB = 1024L * 1024L * 1024L
+
+        // Do not let background full-track caching consume bandwidth needed by the live player.
+        private const val CACHE_START_BUFFER_AHEAD_MS = 24_000L
+        private const val CACHE_MIN_BUFFER_AHEAD_MS = 10_000L
+
+        // Recover a remote song when Media3 stays buffering without making forward progress.
+        private const val BUFFER_STALL_TIMEOUT_MS = 22_000L
+        private const val BUFFER_STALL_NO_PROGRESS_MS = 14_000L
+        private const val BUFFER_RECOVERY_COOLDOWN_MS = 30_000L
         private const val PREF_MEDIA_CACHE_METADATA = "media_cache_song_metadata"
         private const val CACHE_METADATA_ENTRY_PREFIX = "entry_"
 
@@ -516,6 +525,16 @@ class AudioPlaybackService : MediaSessionService() {
     private var isRecoveringPlaybackError = false
     private var isResolvingVideoMode = false
 
+    // Buffer health is sampled on the main playback heartbeat and shared with the cache worker.
+    @Volatile private var playbackBufferAheadMs = 0L
+    @Volatile private var playbackNeedsPriority = false
+    @Volatile private var cachePausedForPlaybackKey: String? = null
+    private var bufferingStartedAtMs = 0L
+    private var lastBufferProgressAtMs = 0L
+    private var lastObservedBufferedPositionMs = 0L
+    private var lastBufferRecoveryAtMs = 0L
+    private var bufferingRecoveryPending = false
+
     private lateinit var telemetryManager: com.dsann.music.data.innertube.YouTubeTelemetryManager
 
     private var audioManager: AudioManager? = null
@@ -525,8 +544,8 @@ class AudioPlaybackService : MediaSessionService() {
 
     private val streamHttpClient: okhttp3.OkHttpClient by lazy {
         com.dsann.music.data.innertube.InnerTubeClient.httpClient.newBuilder()
-            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .addInterceptor(com.dsann.music.data.stream.YouTubeStreamInterceptor())
             .build()
     }
@@ -548,6 +567,8 @@ class AudioPlaybackService : MediaSessionService() {
             viewModel?.postIsPlaying(isPlaying)
             PlaybackAudioVisualizer.setPlaying(isPlaying)
             telemetryManager.onPlaybackStateChanged(isPlaying)
+            playbackNeedsPriority = isPlaying || player.playWhenReady &&
+                player.playbackState == Player.STATE_BUFFERING
             if (isPlaying) {
                 handler.removeCallbacks(progressUpdateRunnable)
                 handler.post(progressUpdateRunnable)
@@ -575,8 +596,22 @@ class AudioPlaybackService : MediaSessionService() {
             val isPlayingState = player.playWhenReady && state == Player.STATE_READY
             viewModel?.postIsPlaying(isPlayingState)
 
-            if (state == Player.STATE_BUFFERING) viewModel?.setLoading(true)
+            if (state == Player.STATE_BUFFERING) {
+                viewModel?.setLoading(true)
+                playbackNeedsPriority = player.playWhenReady
+                val now = System.currentTimeMillis()
+                if (bufferingStartedAtMs == 0L) {
+                    bufferingStartedAtMs = now
+                    lastBufferProgressAtMs = now
+                    lastObservedBufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
+                }
+            }
             if (state == Player.STATE_READY) {
+                bufferingStartedAtMs = 0L
+                lastBufferProgressAtMs = 0L
+                lastObservedBufferedPositionMs = 0L
+                bufferingRecoveryPending = false
+                playbackNeedsPriority = false
                 viewModel?.setLoading(false)
                 viewModel?.setPlaybackReady(true)
                 persistCurrentCacheMimeType()
@@ -604,6 +639,7 @@ class AudioPlaybackService : MediaSessionService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            bufferingRecoveryPending = false
             val sourceUri = player.currentMediaItem?.localConfiguration?.uri ?: currentSourceUri
             Log.e(
                 TAG,
@@ -1113,6 +1149,10 @@ class AudioPlaybackService : MediaSessionService() {
         // A user-initiated track load permits one new recovery attempt. The automatic
         // recovery itself must not reset its guard, or a broken URL can retry forever.
         if (!isRecoveringPlaybackError) {
+            bufferingRecoveryPending = false
+            bufferingStartedAtMs = 0L
+            lastBufferProgressAtMs = 0L
+            lastBufferRecoveryAtMs = 0L
             lastPlaybackRecoveryVideoId = null
             playbackRecoveryStage = 0
             forceWebRemixOnNextResolveVideoId = null
@@ -1464,6 +1504,7 @@ class AudioPlaybackService : MediaSessionService() {
         fullTrackCacheJob?.cancel()
         fullTrackCacheJob = null
         fullTrackCacheKey = null
+        cachePausedForPlaybackKey = null
     }
 
     /**
@@ -1521,7 +1562,7 @@ class AudioPlaybackService : MediaSessionService() {
                         val bufferedAhead = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
                         val remaining = (player.duration.takeIf { it > 0L && it != C.TIME_UNSET }
                             ?: durationMs).minus(player.currentPosition).coerceAtLeast(0L)
-                        bufferedAhead >= 8_000L || remaining <= 8_000L
+                        bufferedAhead >= CACHE_START_BUFFER_AHEAD_MS || remaining <= 8_000L
                     }
                 }
                 if (!canCacheNow) {
@@ -1562,7 +1603,14 @@ class AudioPlaybackService : MediaSessionService() {
                     createCacheDataSourceFactory(applicationContext).createDataSourceForDownloading(),
                     DataSpec.Builder().setUri(uri).setKey(cacheKey).build(),
                     null,
-                    null
+                    CacheWriter.ProgressListener { _, _, _ ->
+                        // The background reader is optional; cancel it as soon as playback needs
+                        // bandwidth so the primary Media3 source can refill without competition.
+                        if (playbackNeedsPriority && playbackBufferAheadMs < CACHE_MIN_BUFFER_AHEAD_MS) {
+                            cachePausedForPlaybackKey = cacheKey
+                            activeFullTrackCacheWriter?.cancel()
+                        }
+                    }
                 )
 
                 synchronized(this@AudioPlaybackService) {
@@ -1595,7 +1643,21 @@ class AudioPlaybackService : MediaSessionService() {
                     }
                 }
             } catch (error: Exception) {
-                if (fullTrackCacheKey == cacheKey) {
+                if (cachePausedForPlaybackKey == cacheKey) {
+                    cachePausedForPlaybackKey = null
+                    withContext(Dispatchers.Main) {
+                        if (fullTrackCacheKey == cacheKey) {
+                            // Resume optional offline filling only after playback has recovered.
+                            fullTrackCacheKey = null
+                            handler.postDelayed({
+                                if (player.isPlaying && player.currentMediaItem?.mediaId == songId) {
+                                    startCurrentTrackCache()
+                                }
+                            }, 8_000L)
+                        }
+                    }
+                    Log.d(TAG, "Paused full-track caching to prioritize playback for '$title'")
+                } else if (fullTrackCacheKey == cacheKey) {
                     Log.w(TAG, "Full-track cache failed for '$title': ${error.message}", error)
                 }
             }
@@ -2088,9 +2150,105 @@ class AudioPlaybackService : MediaSessionService() {
         }
     }
 
+    /**
+     * Detects a remote stream that has stopped making buffer progress even though playback is
+     * still requested. Media3 normally reports errors for failed requests, but some CDN/network
+     * stalls can remain in STATE_BUFFERING; in that case force a fresh signed URL and use the
+     * same two compatible resolver paths as onPlayerError().
+     */
+    private fun updateBufferingHealth(nowMs: Long) {
+        if (!isPlayerInitialized) return
+        val wantsPlayback = player.playWhenReady
+        val state = player.playbackState
+        val bufferedPosition = player.bufferedPosition.coerceAtLeast(0L)
+        playbackBufferAheadMs = (bufferedPosition - player.currentPosition.coerceAtLeast(0L))
+            .coerceAtLeast(0L)
+        playbackNeedsPriority = wantsPlayback &&
+            (player.isPlaying || state == Player.STATE_BUFFERING)
+
+        if (!wantsPlayback || state != Player.STATE_BUFFERING) {
+            bufferingStartedAtMs = 0L
+            lastBufferProgressAtMs = 0L
+            lastObservedBufferedPositionMs = 0L
+            if (!wantsPlayback) bufferingRecoveryPending = false
+            return
+        }
+
+        if (bufferingStartedAtMs == 0L) {
+            bufferingStartedAtMs = nowMs
+            lastBufferProgressAtMs = nowMs
+            lastObservedBufferedPositionMs = bufferedPosition
+            return
+        }
+
+        if (bufferedPosition >= lastObservedBufferedPositionMs + 750L) {
+            lastObservedBufferedPositionMs = bufferedPosition
+            lastBufferProgressAtMs = nowMs
+        }
+
+        val stalledLongEnough = nowMs - bufferingStartedAtMs >= BUFFER_STALL_TIMEOUT_MS &&
+            nowMs - lastBufferProgressAtMs >= BUFFER_STALL_NO_PROGRESS_MS
+        val cooldownComplete = nowMs - lastBufferRecoveryAtMs >= BUFFER_RECOVERY_COOLDOWN_MS
+        if (!stalledLongEnough || !cooldownComplete || bufferingRecoveryPending) return
+
+        val videoId = viewModel?.currentSong?.value?.videoId?.takeIf { it.isNotBlank() }
+        if (videoId == null) {
+            Log.w(TAG, "Local media remains buffering without progress; leaving its source untouched")
+            return
+        }
+
+        bufferingRecoveryPending = true
+        lastBufferRecoveryAtMs = nowMs
+        val resumePosition = player.currentPosition.coerceAtLeast(0L)
+        val nextStage = when {
+            lastPlaybackRecoveryVideoId != videoId -> 1
+            playbackRecoveryStage < 2 -> 2
+            else -> 0
+        }
+
+        if (nextStage == 0) {
+            bufferingRecoveryPending = false
+            viewModel?.setLoading(false)
+            com.dsann.music.ui.SnackbarController.showMessage(
+                "Playback is still stuck. Check your connection and tap Play to retry."
+            )
+            Log.e(TAG, "Buffering watchdog exhausted recovery for $videoId")
+            return
+        }
+
+        lastPlaybackRecoveryVideoId = videoId
+        playbackRecoveryStage = nextStage
+        if (nextStage == 1) {
+            forceWebRemixOnNextResolveVideoId = videoId
+            Log.w(TAG, "Buffering watchdog recovery 1/2: requesting a fresh WEB_REMIX URL for $videoId")
+            com.dsann.music.ui.SnackbarController.showMessage("Refreshing the song stream…")
+        } else {
+            forceCompatibleFallbackOnNextResolveVideoId = videoId
+            Log.w(TAG, "Buffering watchdog recovery 2/2: switching to a compatible AAC stream for $videoId")
+            com.dsann.music.ui.SnackbarController.showMessage("Trying a more reliable audio stream…")
+        }
+
+        YouTubeMusic.invalidateStreamUrl(videoId)
+        handler.postDelayed({
+            if (viewModel?.currentSong?.value?.videoId == videoId && player.playWhenReady) {
+                isRecoveringPlaybackError = true
+                try {
+                    loadAndPlay("innertube://$videoId".toUri(), resumePosition)
+                } finally {
+                    isRecoveringPlaybackError = false
+                }
+            }
+            bufferingRecoveryPending = false
+            bufferingStartedAtMs = System.currentTimeMillis()
+            lastBufferProgressAtMs = bufferingStartedAtMs
+            lastObservedBufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
+        }, 200L)
+    }
+
     private fun setupProgressTracking() {
         progressUpdateRunnable = object : Runnable {
             override fun run() {
+                updateBufferingHealth(System.currentTimeMillis())
                 if (player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED) {
                     val pos = player.currentPosition
                     val dur = player.duration
