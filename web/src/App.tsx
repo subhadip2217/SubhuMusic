@@ -2430,8 +2430,8 @@ function AppMain() {
   }, [togglePlay, handleNext, handlePrev, toggleShuffle, cycleRepeat, toggleFav, resolveLocal, showToast]);
 
   /* audio events */
-  const onPlaying = () => {
-    if (embedModeRef.current) return;
+  const onPlaying = (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
+    if ((event && event.currentTarget !== audioRef.current) || embedModeRef.current) return;
     if (audioPlaybackRetryRef.current != null) {
       window.clearInterval(audioPlaybackRetryRef.current);
       audioPlaybackRetryRef.current = null;
@@ -2454,9 +2454,18 @@ function AppMain() {
       setSleep((s) => (s.mode === "off" ? { mode: "minutes", minutes: settings.sleepDefault, endsAt: Date.now() + settings.sleepDefault * 60000 } : s));
     }
   };
-  const onError = async () => {
-    const cur = currentRef.current; const a = audioRef.current;
-    if (!cur || !a) return;
+  const onError = async (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
+    const eventAudio = event?.currentTarget;
+    if (eventAudio && eventAudio !== audioRef.current) {
+      const preloadKey = eventAudio.dataset.smPreloadKey;
+      if (preloadKey && playbackPreloadAudioRef.current.get(preloadKey) === eventAudio) {
+        playbackPreloadAudioRef.current.delete(preloadKey);
+      }
+      delete eventAudio.dataset.smPreloadKey;
+      return;
+    }
+    const cur = currentRef.current; const a = eventAudio || audioRef.current;
+    if (!cur || !a || a !== audioRef.current) return;
     const generation = playbackGenerationRef.current;
     const stillCurrent = () => generation === playbackGenerationRef.current && currentRef.current?.id === cur.id;
     // Once the embed owns playback, element errors (aborted fetches etc.)
