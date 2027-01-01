@@ -35,9 +35,15 @@ export default async function handler(req, res) {
     }
 
     const range = req.headers.range;
+    // Always ask googlevideo for a range. A full-body request from a datacenter
+    // IP is answered with 403 (empty body) — which is why every proxy-backed
+    // preload failed and playback fell back to tainted CDN URLs; the same URL
+    // served `Range: bytes=0-2047` returns 206 with real bytes. The browser only
+    // sends Range on some media requests, and fetch() never does, so the proxy
+    // must add one itself.
+    const upstreamRange = range || "bytes=0-";
     const fetchUpstream = (s) => {
-      const headers = { "User-Agent": s.ua, Referer: "https://music.youtube.com/" };
-      if (range) headers.Range = range;
+      const headers = { "User-Agent": s.ua, Referer: "https://music.youtube.com/", Range: upstreamRange };
       return fetch(s.url, { headers, redirect: "follow" });
     };
 
@@ -55,12 +61,17 @@ export default async function handler(req, res) {
           return { status: r.status, len: r.headers.get("content-length"), bytesRead: got, readError };
         } catch (e) { return { fetchError: String(e.message || e) }; }
       };
-      const withHeaders = await describe({ "User-Agent": s.ua, Referer: "https://music.youtube.com/" });
+      const playerHeaders = { "User-Agent": s.ua, Referer: "https://music.youtube.com/" };
+      const withHeaders = await describe(playerHeaders);
+      const ranged = await describe({ ...playerHeaders, Range: "bytes=0-2047" });
+      const rangedPlain = await describe({ Range: "bytes=0-2047" });
       return sendJson(res, 200, {
         host: (() => { try { return new URL(s.url).host; } catch { return null; } })(),
         mimeType: s.mimeType,
         bitrate: s.bitrate,
         withHeaders,
+        ranged,
+        rangedPlain,
         plain: await describe({}),
       }, "private, no-store");
     }
@@ -79,7 +90,7 @@ export default async function handler(req, res) {
       return sendJson(res, 502, { error: `upstream HTTP ${upstream.status}`, host, range: range || null });
     }
 
-    res.statusCode = upstream.status;
+    res.statusCode = range ? upstream.status : 200;
     res.setHeader("Content-Type", upstream.headers.get("content-type") || stream.mimeType || "audio/webm");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Range");
@@ -88,7 +99,10 @@ export default async function handler(req, res) {
     const len = upstream.headers.get("content-length");
     const cr = upstream.headers.get("content-range");
     if (len) res.setHeader("Content-Length", len);
-    if (cr) res.setHeader("Content-Range", cr);
+    // Content-Range only belongs on a response to a ranged request: the proxy
+    // asks for bytes=0- itself, and forwarding that header on a 200 confuses
+    // the media element.
+    if (cr && range) res.setHeader("Content-Range", cr);
     res.setHeader("Cache-Control", "private, max-age=3600");
 
     if (req.method === "HEAD" || !upstream.body) return res.end();
