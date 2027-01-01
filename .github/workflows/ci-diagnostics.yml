@@ -1,0 +1,49 @@
+name: Temporary CI diagnostics
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK
+        run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Run tests and capture the complete log
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest 2>&1 | tee /tmp/subhumusic-tests.log
+      - name: Publish failure log for the maintainer
+        if: steps.tests.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          {
+            echo '## Temporary Android CI diagnostic'
+            echo '```text'
+            tail -n 400 /tmp/subhumusic-tests.log
+            echo '```'
+          } > /tmp/subhumusic-diagnostic.md
+          gh issue create --repo subhadip2217/SubhuMusic \
+            --title 'Temporary CI diagnostics: Android unit tests' \
+            --body-file /tmp/subhumusic-diagnostic.md
+      - name: Preserve the test failure
+        if: steps.tests.outcome == 'failure'
+        run: exit 1
