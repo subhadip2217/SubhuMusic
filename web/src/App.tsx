@@ -518,6 +518,9 @@ function AppMain() {
   // Next-track preload (instant skip/transition): id of the track already
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
+  // Timer for the pre-roll handoff: swaps a prepared deck in a fraction of a
+  // second before the media element would report "ended".
+  const preRollTimerRef = useRef<number | null>(null);
   // Opt-in transition timing (?perf=1 or localStorage.smPerf = "1"): prints
   // "track switch → sound: Nms" so a slow handoff can be attributed instead
   // of guessed at.
@@ -1287,7 +1290,7 @@ function AppMain() {
     // rows only fall back to this when their stream is not buffering.
     preloadTrackBytes(track.videoId, qualityRef.current, eagerBytes
       ? {
-        delayMs: 1200,
+        delayMs: 250,
         shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 3,
       }
       : {
@@ -1492,6 +1495,7 @@ function AppMain() {
     }
 
     preloadedNextIdRef.current = null;
+    if (preRollTimerRef.current != null) { window.clearTimeout(preRollTimerRef.current); preRollTimerRef.current = null; }
     currentRef.current = selected;
     qIndexRef.current = index;
     setPlaybackUi(true);
@@ -2588,6 +2592,54 @@ function AppMain() {
     warmTrackStream(resolved, true, true);
   };
   preloadNextRef.current = preloadNextTrack;
+
+  // Autoplay handoff, ahead of the end of the track.
+  //
+  // The media element's "ended" event only fires after the pipeline flushes the
+  // tail, and the queue/radio work in advance() then runs before the next
+  // element is told to play. Swapping a *prepared* deck ~150ms early skips both
+  // steps, so the next song is already producing sound when this one stops.
+  //
+  // The timer is only an alarm clock: the callback re-checks the real position
+  // (and re-arms if playback was seeked), so a stale timer can never cut a song
+  // short.
+  const tryPreRoll = () => {
+    const a = audioRef.current;
+    if (!a || embedModeRef.current || a.paused || !playIntentRef.current) return;
+    const cur = currentRef.current;
+    if (!cur) return;
+    if (repeatRef.current === "one" || sleep.mode === "track") return;
+    const d = a.duration;
+    if (!Number.isFinite(d) || d < 2) return;
+    const remaining = d - a.currentTime;
+    if (remaining > 0.5) { armPreRoll(a); return; }
+    if (remaining <= 0) return;
+    const q = queueRef.current, idx = qIndexRef.current;
+    let nextIndex = idx + 1;
+    while (nextIndex < q.length && q[nextIndex]?.id === cur.id) nextIndex++;
+    // Only a track that is already in the queue can be swapped in this early;
+    // a fresh radio pick is appended by advance() at the real end.
+    if (nextIndex >= q.length) return;
+    const next = q[nextIndex];
+    if (!next || next.id === cur.id || !preparedAudioFor(next)) return;
+    switchTriggerRef.current = "pre-roll";
+    switchStartedAtRef.current = performance.now();
+    a.pause();
+    startTrackImmediately(next, nextIndex);
+  };
+
+  const armPreRoll = (a: HTMLAudioElement) => {
+    if (preRollTimerRef.current != null) return;
+    const d = a.duration;
+    if (!Number.isFinite(d) || d < 2) return;
+    const remaining = d - a.currentTime;
+    if (remaining > 4 || remaining < 0.05) return;
+    // Aim 150ms before the end; the callback corrects for a seek.
+    preRollTimerRef.current = window.setTimeout(() => {
+      preRollTimerRef.current = null;
+      tryPreRoll();
+    }, Math.max(30, (remaining - 0.15) * 1000));
+  };
 
   // Prime the next queue item immediately after a song is selected. This
   // covers the opening seconds of a track and newly-appended Autoplay picks;
@@ -5170,6 +5222,8 @@ npm start`}</pre>
       const a = e.currentTarget;
       const remaining = Number.isFinite(a.duration) && a.duration > 0 ? a.duration - a.currentTime : Infinity;
       const bufferedEnd = a.buffered.length ? a.buffered.end(a.buffered.length - 1) : 0;
+      // Arm the end-of-track handoff a few seconds out, once per track.
+      if (remaining < 4) armPreRoll(a);
       if (remaining < 45 || (a.currentTime >= 20 && bufferedEnd >= a.currentTime + 20)) preloadNextTrack();
       const now = performance.now();
       if (now - lastProgressUiAtRef.current < 300) return;
