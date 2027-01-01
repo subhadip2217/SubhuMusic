@@ -1297,6 +1297,19 @@ function AppMain() {
     return true;
   }, [deckIsWebAudioRouted]);
 
+  // A deck that is already buffering belongs to this track: leave its load mode
+  // exactly as the preload set it. Flipping crossOrigin (which the cache-driven
+  // CORS decision below can try to do when the prefetched CDN URL arrives after
+  // the preload started) makes the browser restart the media load, so the
+  // handoff would stall for no reason.
+  const adoptPreparedDeckSource = useCallback((audio: HTMLAudioElement) => {
+    const src = audio.currentSrc || audio.src || "";
+    const external = !!src && !src.startsWith(location.origin) && !src.startsWith("blob:");
+    directAudioUrlRef.current = external ? src : null;
+    directCorsAttemptRef.current = external && audio.crossOrigin === "anonymous";
+    directNoCorsTriedRef.current = external && !audio.crossOrigin;
+  }, []);
+
   // On browsers where media preload is explicitly disabled, keep the small
   // Range warm-up as a best-effort fallback.
   /* ---------- playback core ---------- */
@@ -1367,7 +1380,9 @@ function AppMain() {
         const sourceUrl = resolvedSource.url;
         // Direct CDN URLs without CORS play without CORS for instant music;
         // everything else (proxy, local, CORS-capable mirrors) uses CORS.
-        if (resolvedSource.direct && !resolvedSource.cors) {
+        if (deck?.preloaded) {
+          adoptPreparedDeckSource(audio);
+        } else if (resolvedSource.direct && !resolvedSource.cors) {
           audio.removeAttribute("crossorigin");
           directAudioUrlRef.current = sourceUrl;
           directCorsAttemptRef.current = false;
@@ -1510,7 +1525,9 @@ function AppMain() {
     audio.playbackRate = speedRef.current;
     const resolvedSource = sourceUrlForTrack(selected, audio);
     const sourceUrl = resolvedSource.url;
-    if (resolvedSource.direct && !resolvedSource.cors) {
+    if (deck?.preloaded) {
+      adoptPreparedDeckSource(audio);
+    } else if (resolvedSource.direct && !resolvedSource.cors) {
       audio.removeAttribute("crossorigin");
       directAudioUrlRef.current = sourceUrl;
       directCorsAttemptRef.current = false;
