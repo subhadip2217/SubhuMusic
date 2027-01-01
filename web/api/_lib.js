@@ -52,12 +52,44 @@ export async function innertube(path, payload, { host = "music.youtube.com", hea
   return res.json();
 }
 
-export function sendJson(res, status, data) {
+export function sendJson(res, status, data, cacheControl) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Access-Control-Allow-Origin", "*");
+  // Metadata endpoints are safe to cache at the CDN edge: the same videoId
+  // always yields the same recommendation list / stream descriptor, and an
+  // edge hit answers in ~30ms instead of paying a function cold start plus
+  // an InnerTube round trip. This is what keeps the play path instant.
+  if (cacheControl) res.setHeader("Cache-Control", cacheControl);
   res.end(JSON.stringify(data));
 }
+
+// Tiny per-instance LRU so repeat requests for the same videoId never re-run
+// the InnerTube work even when the edge cache is cold.
+export function makeLru(limit) {
+  const map = new Map();
+  return {
+    get(key) {
+      const hit = map.get(key);
+      if (hit === undefined) return undefined;
+      map.delete(key);
+      map.set(key, hit);
+      return hit;
+    },
+    set(key, value) {
+      map.set(key, value);
+      while (map.size > limit) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    },
+  };
+}
+
+// Cache timings used by the playback-critical endpoints.
+export const EDGE_CACHE_NEXT = "public, max-age=0, s-maxage=900, stale-while-revalidate=86400";
+export const EDGE_CACHE_STREAM = "public, max-age=0, s-maxage=240, stale-while-revalidate=600";
 export function q(req) {
   return new URL(req.url, "http://localhost").searchParams;
 }
