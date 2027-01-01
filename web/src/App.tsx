@@ -1210,9 +1210,13 @@ function AppMain() {
     if (!track.videoId) return proxy;
     const cached = getCachedStreamUrl(track.videoId, qualityRef.current);
     if (!cached?.direct) return proxy;
-    if (!cached.cors && deckIsWebAudioRouted(audio)) return proxy;
+    // A tainted CDN URL plays but the analyser reads silence from it. While the
+    // same-origin proxy is still considered usable, prefer it so the visualiser
+    // keeps working; once it has been refused twice this tab, take the fast
+    // direct URL instead (the spectrum is then reported as limited).
+    if (!cached.cors && (deckIsWebAudioRouted(audio) || (settings.visualizer && !proxyRefusedFor(track.videoId)))) return proxy;
     return { url: cached.url, direct: true, cors: cached.cors };
-  }, [deckIsWebAudioRouted]);
+  }, [deckIsWebAudioRouted, settings.visualizer]);
 
   // Cold tap: the proxy request above is already loading, but a cold server
   // resolve can take many seconds. Resolve in parallel and, if a direct CDN
@@ -1230,8 +1234,13 @@ function AppMain() {
     const resolve = (async () => {
       if (proxyUsable(videoId)) {
         const prefetched = await prefetchStreamUrl(videoId, qualityRef.current, { urgent: true }).catch(() => null);
-        if (prefetched?.direct) return prefetched;
+        if (prefetched?.direct && (prefetched.cors || !settings.visualizer)) return prefetched;
       }
+      // Analysable first so the visualiser keeps working, tainted second so the
+      // song still starts.
+      const analysed = await resolveDirectNow(videoId, qualityRef.current, { requireCors: settings.visualizer })
+        .catch(() => null);
+      if (analysed?.direct) return analysed;
       return resolveDirectNow(videoId, qualityRef.current).catch(() => null);
     })();
     void resolve.then((entry) => {
@@ -1276,11 +1285,11 @@ function AppMain() {
     // from that (this is what makes the next transition a deck swap again).
     if (!getCachedStreamUrl(track.videoId, qualityRef.current)?.direct && !proxyUsable(track.videoId)) {
       const videoId = track.videoId;
-      void resolveDirectNow(videoId, qualityRef.current).then((entry) => {
+      void resolveDirectNow(videoId, qualityRef.current, { requireCors: settings.visualizer }).then((entry) => {
         if (!entry?.direct) {
-          // Nothing resolved: fall back to the normal retry budget so the deck
-          // is not left empty for the whole song.
-          schedulePreloadRetry(key);
+          // Nothing analysable for this video: the play path still starts it
+          // fast, and retrying would only repeat the same refusal.
+          pushPerf(`no analysable source ${videoId.slice(0, 6)}…`);
           return;
         }
         warmedStreamAtRef.current.delete(key);
@@ -1307,7 +1316,7 @@ function AppMain() {
     const cached = getCachedStreamUrl(track.videoId, qualityRef.current);
     // Never buffer a raw CDN URL into a deck that Web Audio already owns —
     // that deck would play silence. Such decks keep the CORS proxy.
-    const useDirect = !!cached?.direct && (cached.cors || !deckIsWebAudioRouted(preloader));
+    const useDirect = !!cached?.direct && (cached.cors || (!settings.visualizer && !deckIsWebAudioRouted(preloader)));
     if (useDirect && cached && !cached.cors) preloader.removeAttribute("crossorigin");
     else preloader.crossOrigin = "anonymous";
     preloader.volume = volumeRef.current;
@@ -1353,7 +1362,7 @@ function AppMain() {
         shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 2,
       });
     return true;
-  }, [deckIsWebAudioRouted]);
+  }, [deckIsWebAudioRouted, settings.visualizer]);
 
   // A deck that is already buffering belongs to this track: leave its load mode
   // exactly as the preload set it. Flipping crossOrigin (which the cache-driven
@@ -2901,8 +2910,18 @@ function AppMain() {
     const [quality, videoId] = key.split(":");
     if (!videoId) return;
     markProxyRefused(videoId);
-    void resolveDirectNow(videoId, quality || qualityRef.current).then((entry) => {
-      if (!entry?.direct) { schedulePreloadRetry(key); return; }
+    // A deck is routed through Web Audio (that is what draws the spectrum), and
+    // a tainted cross-origin stream reads as pure silence there. So a prepared
+    // deck must hold an analysable URL — the same-origin proxy, a blob, or a
+    // CORS-readable mirror — otherwise the visualiser dies for that track.
+    void resolveDirectNow(videoId, quality || qualityRef.current, { requireCors: settings.visualizer }).then((entry) => {
+      if (!entry?.direct) {
+        // Nothing analysable exists for this video: leave the deck empty (the
+        // play path still starts it fast) instead of hammering the proxy.
+        preloadRetryRef.current.delete(key);
+        pushPerf(`no analysable source ${videoId.slice(0, 6)}…`);
+        return;
+      }
       if (deck === audioRef.current) return;
       if (!entry.cors && deckIsWebAudioRouted(deck)) { schedulePreloadRetry(key); return; }
       if (entry.cors) deck.crossOrigin = "anonymous";
@@ -3027,7 +3046,7 @@ function AppMain() {
         // Reuse a direct URL this tab already resolved (the preload path
         // resolves in the background), unless it is the URL that just failed.
         const known = getCachedStreamUrl(cur.videoId, settings.quality);
-        if (known?.direct && known.url !== directAudioUrlRef.current) {
+        if (known?.direct && (known.cors || !settings.visualizer) && known.url !== directAudioUrlRef.current) {
           resolveErrorRef.current = null;
           playDirect(known.url);
           armEmbedWatchdog(cur.videoId);
@@ -3035,7 +3054,10 @@ function AppMain() {
         }
         mirrorRacingRef.current = true;
         // Caches the result, so this device only pays the race once per video.
-        const mirrorEntry = await resolveDirectNow(cur.videoId, settings.quality).catch(() => null);
+        // Prefer a URL the analyser can read; fall back to one that merely plays.
+        let mirrorEntry = await resolveDirectNow(cur.videoId, settings.quality, { requireCors: settings.visualizer })
+          .catch(() => null);
+        if (!mirrorEntry?.direct) mirrorEntry = await resolveDirectNow(cur.videoId, settings.quality).catch(() => null);
         if (!stillCurrent()) { mirrorRacingRef.current = false; return; }
         mirrorRacingRef.current = false;
         if (mirrorEntry?.direct) { resolveErrorRef.current = null; playDirect(mirrorEntry.url); armEmbedWatchdog(cur.videoId); return; }
