@@ -1269,6 +1269,9 @@ class PlayerSharedViewModel @Inject constructor(
     fun pauseAudio() {
         audioService?.pause()
     }
+    fun toggleAudio() {
+        audioService?.togglePlayback()
+    }
     fun seekTo(position: Int) {
         val safePosition = if (_duration.value > 0) {
             position.coerceIn(0, _duration.value)

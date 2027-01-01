@@ -205,6 +205,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val currentSong by playerViewModel.currentSong.collectAsStateWithLifecycle()
+            val isVideoMode by playerViewModel.isVideoMode.collectAsStateWithLifecycle()
             val playerBackgroundColor by playerViewModel.playerBackgroundColor.collectAsStateWithLifecycle()
             val dynamicAlbumColor = if (currentSong != null) playerBackgroundColor else null
             val isPlaying by playerViewModel.isPlaying.collectAsStateWithLifecycle()
@@ -720,6 +721,7 @@ class MainActivity : AppCompatActivity() {
 
                         AnimatedVisibility(
                             visible = topVisualizerEnabled && currentSong != null &&
+                                !(isVideoMode && isPlayerExpanded) &&
                                 (!topVisualizerHideOnSearch || !topVisualizerSearchActive),
                             enter = fadeIn(),
                             exit = fadeOut(),

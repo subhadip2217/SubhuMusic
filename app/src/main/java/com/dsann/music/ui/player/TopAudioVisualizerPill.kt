@@ -149,9 +149,9 @@ fun TopAudioVisualizerPill(
                     Brush.horizontalGradient(
                         if (transparentBackground) {
                             listOf(
-                                capsuleBackground.copy(alpha = 0.80f),
-                                capsuleBackground.copy(alpha = 0.56f),
-                                capsuleBackground.copy(alpha = 0.78f)
+                                capsuleBackground,
+                                capsuleBackground.copy(alpha = capsuleBackground.alpha * 0.72f),
+                                capsuleBackground.copy(alpha = capsuleBackground.alpha * 0.90f)
                             )
                         } else {
                             listOf(
@@ -229,9 +229,9 @@ fun TopAudioVisualizerPill(
                         Brush.linearGradient(
                             if (transparentBackground) {
                                 listOf(
-                                    glassTint.copy(alpha = 0.76f),
-                                    Color(0xA51A2030),
-                                    Color(0x82101623)
+                                    glassTint,
+                                    glassTint.copy(alpha = glassTint.alpha * 0.72f),
+                                    Color(0x3210161F)
                                 )
                             } else {
                                 listOf(
@@ -503,13 +503,19 @@ private fun CompactSpectrumCanvas(
                 }
             } else {
                 drawRoundRect(
-                    color.copy(alpha = 0.18f),
-                    topLeft = Offset(x - barWidth * 0.18f, y - 2.dp.toPx()),
-                    size = Size(barWidth * 1.36f, barHeight + 4.dp.toPx()),
+                    color.copy(alpha = 0.10f),
+                    topLeft = Offset(x - barWidth * 0.30f, y - 3.dp.toPx()),
+                    size = Size(barWidth * 1.60f, barHeight + 6.dp.toPx()),
                     cornerRadius = CornerRadius(barWidth)
                 )
                 drawRoundRect(
-                    color.copy(alpha = 0.98f),
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.88f),
+                            color,
+                            color.copy(alpha = 0.68f)
+                        )
+                    ),
                     topLeft = Offset(x, y),
                     size = Size(barWidth, barHeight),
                     cornerRadius = CornerRadius(barWidth)
@@ -584,10 +590,35 @@ private fun FloatingSpectrumCanvas(
                     reflectionPath.lineTo(x, yBottom)
                 }
             }
+            val fillPath = Path().apply {
+                addPath(topPath)
+                lineTo(size.width - 8.dp.toPx(), centerY)
+                lineTo(8.dp.toPx(), centerY)
+                close()
+            }
+            drawPath(
+                fillPath,
+                brush = Brush.verticalGradient(
+                    listOf(accent.copy(alpha = 0.24f), accent.copy(alpha = 0.025f), Color.Transparent)
+                )
+            )
+            drawPath(
+                topPath,
+                brush = Brush.horizontalGradient(
+                    List(count) { barColor(it).copy(alpha = 0.16f) }
+                ),
+                style = Stroke(
+                    width = 8.dp.toPx(),
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round
+                )
+            )
             drawPath(
                 topPath,
                 brush = Brush.horizontalGradient(List(count) { barColor(it) }),
-                style = Stroke(width = 3.2.dp.toPx())
+                style = Stroke(
+                    width = 3.2.dp.toPx(),
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round
+                )
             )
             drawPath(
                 reflectionPath,
@@ -621,6 +652,12 @@ private fun FloatingSpectrumCanvas(
                     )
                 }
             } else {
+                drawRoundRect(
+                    color.copy(alpha = 0.07f),
+                    topLeft = Offset(x - barWidth * 0.48f, centerY - barHeight - 9.dp.toPx()),
+                    size = Size(barWidth * 1.96f, barHeight + 18.dp.toPx()),
+                    cornerRadius = CornerRadius(barWidth)
+                )
                 drawRoundRect(
                     color.copy(alpha = 0.18f),
                     topLeft = Offset(x - barWidth * 0.22f, centerY - barHeight - 4.dp.toPx()),

@@ -176,10 +176,27 @@ private fun PlayerVisualizer(
                         spectrumColor(fraction)
                     } else color
                     drawRoundRect(
-                        barColor.copy(alpha = 0.28f + activity * 0.70f),
+                        barColor.copy(alpha = 0.07f + activity * 0.09f),
+                        topLeft = androidx.compose.ui.geometry.Offset(x - gap * 0.65f, centerY - height / 2f - 2.dp.toPx()),
+                        size = androidx.compose.ui.geometry.Size(barWidth + gap * 1.3f, height + 4.dp.toPx()),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth)
+                    )
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.82f),
+                                barColor,
+                                barColor.copy(alpha = 0.58f)
+                            )
+                        ),
                         topLeft = androidx.compose.ui.geometry.Offset(x, centerY - height / 2f),
                         size = androidx.compose.ui.geometry.Size(barWidth, height),
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f)
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.42f + activity * 0.42f),
+                        radius = (barWidth * 0.30f).coerceAtLeast(0.8.dp.toPx()),
+                        center = androidx.compose.ui.geometry.Offset(x + barWidth / 2f, centerY - height / 2f)
                     )
                 }
             }
@@ -205,11 +222,41 @@ private fun PlayerVisualizer(
                         val y = centerY + signal * size.height * (0.035f + activity * 0.43f) * layerScale
                         if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
                     }
+                    if (layer == 0) {
+                        val fillPath = androidx.compose.ui.graphics.Path().apply {
+                            addPath(path)
+                            lineTo(size.width, centerY)
+                            lineTo(0f, centerY)
+                            close()
+                        }
+                        drawPath(
+                            path = fillPath,
+                            brush = Brush.verticalGradient(
+                                listOf(
+                                    spectrumColor(0.5f).copy(alpha = 0.20f),
+                                    spectrumColor(0.5f).copy(alpha = 0.025f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                    }
                     drawPath(
                         path = path,
                         brush = Brush.horizontalGradient(
                             colors = List(13) { index ->
-                                spectrumColor(index / 12f).copy(alpha = if (layer == 0) 0.92f else 0.30f)
+                                spectrumColor(index / 12f).copy(alpha = if (layer == 0) 0.13f else 0.08f)
+                            }
+                        ),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                            width = if (layer == 0) 6.dp.toPx() else 3.dp.toPx(),
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                    )
+                    drawPath(
+                        path = path,
+                        brush = Brush.horizontalGradient(
+                            colors = List(13) { index ->
+                                spectrumColor(index / 12f).copy(alpha = if (layer == 0) 0.94f else 0.30f)
                             }
                         ),
                         style = androidx.compose.ui.graphics.drawscope.Stroke(
