@@ -230,42 +230,26 @@ fun ExploreScreen(
     }
 
     LaunchedEffect(Unit) {
-        viewModel.playbackTriggerEvent.collect {
-            val song = viewModel.currentOnlineSong.value
-            if (song != null) {
-                val videoId = song.videoId
-                val durationMs = song.durationMs
-                val onlineQueue = viewModel.onlineQueue.value
-                if (onlineQueue.isNotEmpty()) {
-                    val songItems = onlineQueue.map { os ->
-                        SongItem.createOnlineSong(
-                            os.videoId,
-                            os.title,
-                            os.artist,
-                            "", // Empty streamUrl permits automatic resolving pipeline promotion
-                            os.durationMs,
-                            os.thumbnailUrl,
-                            os.artistId,
-                            os.albumName
-                        )
-                    }
-                    playerSharedViewModel.setSongList(songItems)
-                    val currentIdx = viewModel.currentOnlineIndex.value
-                    playerSharedViewModel.playSongAtIndex(currentIdx)
-                } else {
-                    val songItem = SongItem.createOnlineSong(
-                        videoId,
-                        song.title,
-                        song.artist,
-                        "",
-                        durationMs,
-                        song.thumbnailUrl,
-                        song.artistId,
-                        song.albumName
-                    )
-                    playerSharedViewModel.playSong(songItem)
-                }
+        viewModel.playbackTriggerEvent.collect { request ->
+            val songItems = request.queue.map { onlineSong ->
+                SongItem.createOnlineSong(
+                    onlineSong.videoId,
+                    onlineSong.title,
+                    onlineSong.artist,
+                    "", // Empty streamUrl lets the service resolve the stream asynchronously.
+                    onlineSong.durationMs,
+                    onlineSong.thumbnailUrl,
+                    onlineSong.artistId,
+                    onlineSong.albumName
+                )
             }
+            if (songItems.isEmpty() || request.index !in songItems.indices) {
+                android.util.Log.w("ExploreScreen", "Dropped invalid search playback request")
+                return@collect
+            }
+
+            playerSharedViewModel.setSongList(songItems)
+            playerSharedViewModel.playSongAtIndex(request.index)
         }
     }
 
