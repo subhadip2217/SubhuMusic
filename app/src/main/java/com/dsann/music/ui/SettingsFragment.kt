@@ -630,6 +630,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         prefs.edit { putBoolean("top_audio_visualizer_artwork_background", value) }
     }
 
+    private val _topVisualizerTransparent = MutableStateFlow(
+        prefs.getBoolean("top_audio_visualizer_transparent", true)
+    )
+    val topVisualizerTransparent: StateFlow<Boolean> = _topVisualizerTransparent.asStateFlow()
+    fun setTopVisualizerTransparent(value: Boolean) {
+        _topVisualizerTransparent.value = value
+        prefs.edit { putBoolean("top_audio_visualizer_transparent", value) }
+    }
+
     private val _topVisualizerShowLyrics = MutableStateFlow(
         prefs.getBoolean("top_audio_visualizer_show_lyrics", true)
     )
@@ -1189,6 +1198,7 @@ fun SettingsScreenContent(
     val topVisualizerAnimateColors by viewModel.topVisualizerAnimateColors.collectAsStateWithLifecycle()
     val topVisualizerAnimationSpeed by viewModel.topVisualizerAnimationSpeed.collectAsStateWithLifecycle()
     val topVisualizerArtworkBackground by viewModel.topVisualizerArtworkBackground.collectAsStateWithLifecycle()
+    val topVisualizerTransparent by viewModel.topVisualizerTransparent.collectAsStateWithLifecycle()
     val topVisualizerShowLyrics by viewModel.topVisualizerShowLyrics.collectAsStateWithLifecycle()
     val lyricsTextSize by viewModel.lyricsTextSize.collectAsStateWithLifecycle()
     val lyricsAlignment by viewModel.lyricsAlignment.collectAsStateWithLifecycle()
@@ -1442,6 +1452,8 @@ fun SettingsScreenContent(
                 onTopVisualizerAnimationSpeedChange = { viewModel.setTopVisualizerAnimationSpeed(it) },
                 topVisualizerArtworkBackground = topVisualizerArtworkBackground,
                 onTopVisualizerArtworkBackgroundChange = { viewModel.setTopVisualizerArtworkBackground(it) },
+                topVisualizerTransparent = topVisualizerTransparent,
+                onTopVisualizerTransparentChange = { viewModel.setTopVisualizerTransparent(it) },
                 topVisualizerShowLyrics = topVisualizerShowLyrics,
                 onTopVisualizerShowLyricsChange = { viewModel.setTopVisualizerShowLyrics(it) }
             )
@@ -2496,6 +2508,8 @@ private fun AppearanceScreen(
     onTopVisualizerAnimationSpeedChange: (Float) -> Unit,
     topVisualizerArtworkBackground: Boolean,
     onTopVisualizerArtworkBackgroundChange: (Boolean) -> Unit,
+    topVisualizerTransparent: Boolean,
+    onTopVisualizerTransparentChange: (Boolean) -> Unit,
     topVisualizerShowLyrics: Boolean,
     onTopVisualizerShowLyricsChange: (Boolean) -> Unit
 ) {
@@ -2740,9 +2754,23 @@ private fun AppearanceScreen(
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Artwork glass tint", fontWeight = FontWeight.SemiBold)
-                            Text("Blend a subtle tint from the current cover into the translucent visualizer surface.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Blend a subtle tint from the current cover into the visualizer surface.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = topVisualizerArtworkBackground, onCheckedChange = onTopVisualizerArtworkBackgroundChange)
+                    }
+                },
+                {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Transparent background", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (topVisualizerTransparent) "Use the translucent glass look so the screen behind the card remains visible."
+                                else "Use a more solid surface for stronger contrast behind the visualizer and lyrics.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(checked = topVisualizerTransparent, onCheckedChange = onTopVisualizerTransparentChange)
                     }
                 },
                 {
