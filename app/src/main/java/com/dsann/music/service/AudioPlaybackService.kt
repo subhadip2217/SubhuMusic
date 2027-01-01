@@ -629,6 +629,8 @@ class AudioPlaybackService : MediaSessionService() {
     private fun syncVideoPlayerPlaybackState() {
         val preview = videoPlayer ?: return
         if (viewModel?.isVideoMode?.value != true) return
+        // Follow app-wide playback speed while the audio player remains the source of truth.
+        preview.playbackParameters = player.playbackParameters
         val audioWantsPlayback = player.playWhenReady && player.playbackState != Player.STATE_ENDED
         if (audioWantsPlayback && !preview.playWhenReady) {
             preview.play()
@@ -659,6 +661,12 @@ class AudioPlaybackService : MediaSessionService() {
             .setLoadControl(loadControl)
             .build()
         created.volume = 0f
+        // Muxed sources may contain audio, but the primary player already supplies it.
+        // Disable the preview player's audio renderer to avoid duplicate decoding/bandwidth.
+        created.trackSelectionParameters = created.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
         created.addListener(videoPlayerListener)
         videoPlayer = created
         return created
