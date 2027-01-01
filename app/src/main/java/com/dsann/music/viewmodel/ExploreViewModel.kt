@@ -843,7 +843,10 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
         val stableQueue = (queue + song)
             .filter { it.videoId.isNotBlank() }
             .distinctBy { it.videoId }
-        val selectedIndex = stableQueue.indexOfFirst { it.videoId == song.videoId }
+        val selectedIndex = stableQueue.getOrNull(index)
+            ?.takeIf { it.videoId == song.videoId }
+            ?.let { index }
+            ?: stableQueue.indexOfFirst { it.videoId == song.videoId }
         if (selectedIndex !in stableQueue.indices) {
             Log.w(TAG, "Selected search result is missing from its playback queue")
             return
