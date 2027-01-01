@@ -506,6 +506,9 @@ function AppMain() {
   const mobileCaptureStreamCleanupRef = useRef<(() => void) | null>(null);
   const mobileCaptureTrackCleanupRef = useRef<(() => void) | null>(null);
   const ensureAnalyserRef = useRef<() => void>(() => {});
+  // Latest next-track preloader, callable from the embed message listener that
+  // is bound once (stale closures otherwise).
+  const preloadNextRef = useRef<() => void>(() => {});
   const recoverAnalyserRef = useRef<() => void>(() => {});
   // Last time the draw-loop watchdog rebuilt the analyser graph, so a
   // genuinely silent intro/outro can't trigger rebuild churn.
@@ -519,12 +522,24 @@ function AppMain() {
   // "track switch → sound: Nms" so a slow handoff can be attributed instead
   // of guessed at.
   const switchStartedAtRef = useRef(0);
+  const switchTriggerRef = useRef("tap");
+  // Preload attempts that failed ('quality:videoId' -> attempts). A failed
+  // preload used to be final, so the transition fell back to a cold resolve;
+  // these are retried while the current song is still playing.
+  const preloadRetryRef = useRef<Map<string, number>>(new Map());
+  const [perfLines, setPerfLines] = useState<string[]>([]);
   const perfDebug = useMemo(() => {
     try {
       return new URLSearchParams(window.location.search).has("perf")
         || window.localStorage.getItem("smPerf") === "1";
     } catch { return false; }
   }, []);
+  // On-screen transition timeline (`?perf=1`): readable straight off a screen
+  // recording, unlike a console that is awkward to reach on a phone.
+  const pushPerf = (line: string) => {
+    if (!perfDebug) return;
+    setPerfLines((lines) => [...lines.slice(-6), line]);
+  };
   // Keep likely first-play choices in the two inactive, mounted audio decks.
   // Selecting a prepared song promotes that exact element instead of issuing
   // a second request and discarding its existing media buffer.
@@ -1130,7 +1145,7 @@ function AppMain() {
     // the deck has no playable data of its own yet.
     // readyState only describes the deck's *current* content, so it is only
     // meaningful when that content is this track's preload.
-    const deckReady = preloaded && audio.readyState >= 2;
+    const deckReady = preloaded && audio.readyState >= 3;
     if (track.videoId && !deckReady) {
       const blobUrl = getPreloadedBlob(track.videoId, qualityRef.current);
       if (blobUrl) {
@@ -1200,8 +1215,21 @@ function AppMain() {
     }).catch(() => null);
   }, [deckIsWebAudioRouted]);
 
-  const primeTrackAudio = useCallback((track: Track): boolean => {
-    if (embedModeRef.current || track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
+  // Is the audio path already prepared for this track (a downloaded blob, or a
+  // deck that can start immediately)? Used to break out of the YouTube-iframe
+  // fallback, which costs 5-8s per track change.
+  const preparedAudioFor = useCallback((track: Track): boolean => {
+    if (track.source !== "online" || !track.videoId) return false;
+    if (getPreloadedBlob(track.videoId, qualityRef.current)) return true;
+    const key = qualityRef.current + ":" + track.videoId;
+    const deck = playbackPreloadAudioRef.current.get(key);
+    return !!deck && deck.dataset.smPreloadKey === key && !deck.error && deck.readyState >= 3;
+  }, []);
+
+  const primeTrackAudio = useCallback((track: Track, eagerBytes = false): boolean => {
+    // Deliberately allowed while the YouTube embed owns playback: preparing the
+    // next track is what lets the player leave that slow path again.
+    if (track.source !== "online" || !track.videoId || track.id === currentRef.current?.id) return false;
     const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
     if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
     const key = qualityRef.current + ":" + track.videoId;
@@ -1254,10 +1282,18 @@ function AppMain() {
     // Belt and braces for browsers that refuse to buffer an idle element
     // (Safari) or stop early (Chrome): if the deck still has no playable data
     // shortly after, download the whole track so the switch needs no network.
-    preloadTrackBytes(track.videoId, qualityRef.current, {
-      delayMs: 2500,
-      shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 2,
-    });
+    // The immediate next track is downloaded outright (a few MB): a blob
+    // cannot stall, so the autoplay handoff needs no network at all. Hovered
+    // rows only fall back to this when their stream is not buffering.
+    preloadTrackBytes(track.videoId, qualityRef.current, eagerBytes
+      ? {
+        delayMs: 1200,
+        shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 3,
+      }
+      : {
+        delayMs: 3000,
+        shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 2,
+      });
     return true;
   }, [deckIsWebAudioRouted]);
 
@@ -1318,6 +1354,8 @@ function AppMain() {
         mirrorRacingRef.current = false;
         consecErrorsRef.current = 0;
         playbackGenerationRef.current += 1;
+        switchTriggerRef.current = "tap";
+        switchStartedAtRef.current = performance.now();
         setPlaybackUi(true);
         setCurTime(0);
         setDuration(selected.duration);
@@ -1390,7 +1428,13 @@ function AppMain() {
   // current-track effect can lose transient user activation on mobile browsers.
   const startTrackImmediately = useCallback((track: Track, index: number) => {
     const selected = resolveLocal(track);
-    switchStartedAtRef.current = performance.now();
+    // Keep the timestamp set by the event that caused this transition (song
+    // ended / tap) so the measurement includes the whole handoff. Only start a
+    // fresh one for a transition that had none (or a stale, abandoned one).
+    if (!switchStartedAtRef.current || performance.now() - switchStartedAtRef.current > 30000) {
+      switchStartedAtRef.current = performance.now();
+      switchTriggerRef.current = "next";
+    }
     const previousId = currentRef.current?.id;
 
     // Keep a live YouTube fallback player alive across track changes. Recreating
@@ -1399,7 +1443,11 @@ function AppMain() {
     // loadVideoById changes the video inside the already-authorized player and
     // starts it immediately, matching the IFrame Player API's documented
     // queueing behavior.
-    if (embedModeRef.current && selected.source === "online" && selected.videoId && embedIframeRef.current?.contentWindow) {
+    // Stay on the iframe only when the audio path cannot serve this track
+    // immediately; otherwise take the instant deck/blob path instead of paying
+    // another loadVideoById round trip (the autoplay gap).
+    if (embedModeRef.current && selected.source === "online" && selected.videoId
+      && embedIframeRef.current?.contentWindow && !preparedAudioFor(selected)) {
       preloadedNextIdRef.current = null;
       currentRef.current = selected;
       qIndexRef.current = index;
@@ -1825,7 +1873,7 @@ function AppMain() {
       const upcoming = additions[0];
       if (upcoming && upcoming.id !== currentRef.current?.id) {
         preloadedNextIdRef.current = null;
-        warmTrackStream(upcoming, true);
+        warmTrackStream(upcoming, true, true);
       }
     });
     return () => { active = false; };
@@ -1903,7 +1951,11 @@ function AppMain() {
 
     // Match Android's playNextSong(): radio/Up Next is fetched proactively,
     // then awaited only when the current queue truly has no next item.
+    const autoNextStartedAt = performance.now();
     const extra = await fetchAutoNext(cur);
+    if (extra.length || performance.now() - autoNextStartedAt > 250) {
+      pushPerf(`/api/next ${Math.round(performance.now() - autoNextStartedAt)}ms (${extra.length} picks)`);
+    }
     if (requestId !== advanceRequestRef.current || currentRef.current?.id !== cur.id || qIndexRef.current !== idx) return;
     const liveQueue = queueRef.current;
     let liveNextIndex = idx + 1;
@@ -2382,13 +2434,26 @@ function AppMain() {
         }
         if (st === 1) {
           stopEmbedPlaybackRetry();
+          // Prepare the next song (and, if the audio path can serve it, leave
+          // the iframe on the next transition) while this one plays.
+          preloadNextRef.current();
+          if (switchStartedAtRef.current) {
+            const ms = Math.round(performance.now() - switchStartedAtRef.current);
+            switchStartedAtRef.current = 0;
+            pushPerf(`${switchTriggerRef.current} → sound ${ms}ms · embed (slow path)`);
+          }
           if (playIntentRef.current) setPlaybackUi(true);
           else embedSend("pauseVideo"); // Ignore a late PLAYING event after the user pressed pause.
         } else if (st === 2) {
           if (!playIntentRef.current) setPlaybackUi(false);
           else embedSend("playVideo"); // Ignore a late PAUSED event after the user pressed play.
         }
-        else if (st === 0) { embedStateRef.current = -1; void advanceRef.current("auto"); }
+        else if (st === 0) {
+          embedStateRef.current = -1;
+          switchTriggerRef.current = "song ended (embed)";
+          switchStartedAtRef.current = performance.now();
+          void advanceRef.current("auto");
+        }
       }
     };
     window.addEventListener("message", onMsg);
@@ -2470,8 +2535,8 @@ function AppMain() {
   //    rely on the warm URL cache, which is still instant.
   // `urgent` marks the interact/next-track warms (the ones a tap will need
   // right now); bulk screenful warms stay queued behind them.
-  const warmTrackStream = (track: Track, urgent = false) => {
-    if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
+  const warmTrackStream = (track: Track, urgent = false, eagerBytes = false) => {
+    if (track.source !== "online" || !track.videoId) return;
     const key = qualityRef.current + ":" + track.videoId;
     const now = Date.now();
     const warmedAt = warmedStreamAtRef.current.get(key);
@@ -2482,19 +2547,17 @@ function AppMain() {
       if (oldest) warmedStreamAtRef.current.delete(oldest);
     }
     void prefetchStreamUrl(track.videoId, qualityRef.current, { urgent }).catch(() => null);
-    primeTrackAudio(track);
+    primeTrackAudio(track, eagerBytes);
   };
 
   // Warm the upcoming track as soon as playback starts, not only after the
   // current song has accumulated a large buffer cushion.
   const warmNextResolve = () => {
-    if (embedModeRef.current) return;
     const next = findNextPlaybackTrack();
-    if (next) warmTrackStream(next, true);
+    if (next) warmTrackStream(next, true, true);
   };
 
   const preloadNextTrack = () => {
-    if (embedModeRef.current) return;
     const cur = currentRef.current;
     if (!cur) return;
     const next = findNextPlaybackTrack();
@@ -2505,8 +2568,9 @@ function AppMain() {
     preloadedNextIdRef.current = next.id;
     // warmTrackStream also starts a bounded browser-side media preload, so
     // the next track follows the exact same fast path as first-play choices.
-    warmTrackStream(resolved, true);
+    warmTrackStream(resolved, true, true);
   };
+  preloadNextRef.current = preloadNextTrack;
 
   // Prime the next queue item immediately after a song is selected. This
   // covers the opening seconds of a track and newly-appended Autoplay picks;
@@ -2515,7 +2579,7 @@ function AppMain() {
     if (!current || !playIntentRef.current) return;
     const next = findNextPlaybackTrack();
     if (!next) return;
-    warmTrackStream(next, true);
+    warmTrackStream(next, true, true);
     preloadNextTrack();
     // Also warm the URLs (not the bytes) of the next few queue entries.
     // URL resolution for an upcoming track costs one small fetch and is
@@ -2657,7 +2721,7 @@ function AppMain() {
     } catch { /* Media Session is optional */ }
     ensureAnalyser();
     void resumeAudioContext();
-    if (perfDebug && switchStartedAtRef.current) {
+    if (switchStartedAtRef.current) {
       const ms = Math.round(performance.now() - switchStartedAtRef.current);
       switchStartedAtRef.current = 0;
       let source = "proxy";
@@ -2666,9 +2730,14 @@ function AppMain() {
         if (src.startsWith("blob:")) source = "preloaded bytes";
         else if (!src.startsWith(location.origin)) source = "direct CDN";
         else if (src.includes("/api/audio")) source = "proxy";
+        else if (!src) source = "local";
       } catch { /* diagnostics only */ }
-      // eslint-disable-next-line no-console
-      console.info(`[SubhuMusic] track switch → sound: ${ms}ms (${source})`);
+      const line = `${switchTriggerRef.current} → sound ${ms}ms · ${source}`;
+      pushPerf(line);
+      if (perfDebug) {
+        // eslint-disable-next-line no-console
+        console.info(`[SubhuMusic] ${line}`);
+      }
     }
     warmNextResolve();
     if (settings.sleepDefault > 0 && !defaultSleepAppliedRef.current) {
@@ -2676,6 +2745,30 @@ function AppMain() {
       setSleep((s) => (s.mode === "off" ? { mode: "minutes", minutes: settings.sleepDefault, endsAt: Date.now() + settings.sleepDefault * 60000 } : s));
     }
   };
+  // A failed preload is not final any more: the warm throttle used to block a
+  // retry for 10 minutes, so one transient 502 meant the next transition paid a
+  // full cold resolve (seconds of silence). Retry behind the current song.
+  const schedulePreloadRetry = (key: string) => {
+    // Also runs while the YouTube embed owns playback: a prepared audio deck is
+    // what lets the next transition skip the iframe entirely.
+    const videoId = key.split(":")[1];
+    if (!videoId) return;
+    const attempts = preloadRetryRef.current.get(key) || 0;
+    if (attempts >= 3) return;
+    preloadRetryRef.current.set(key, attempts + 1);
+    warmedStreamAtRef.current.delete(key);
+    preloadedNextIdRef.current = null;
+    pushPerf(`preload failed ${videoId.slice(0, 6)}… retry ${attempts + 1}/3`);
+    window.setTimeout(() => {
+      if (embedModeRef.current || currentRef.current?.videoId === videoId) return;
+      const next = findNextPlaybackTrack();
+      const resolved = next && resolveLocal(next);
+      if (!resolved?.videoId || resolved.videoId !== videoId) return;
+      warmTrackStream(resolved, true, true);
+      preloadNextTrack();
+    }, 1500 + attempts * 2500);
+  };
+
   const onError = async (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
     const eventAudio = event?.currentTarget;
     if (eventAudio && eventAudio !== audioRef.current) {
@@ -2684,6 +2777,7 @@ function AppMain() {
         playbackPreloadAudioRef.current.delete(preloadKey);
       }
       delete eventAudio.dataset.smPreloadKey;
+      if (preloadKey) schedulePreloadRetry(preloadKey);
       return;
     }
     const cur = currentRef.current; const a = eventAudio || audioRef.current;
@@ -5083,6 +5177,8 @@ npm start`}</pre>
     },
     onEnded: (e) => {
       if (e.currentTarget !== audioRef.current || embedModeRef.current) return;
+      switchTriggerRef.current = "song ended";
+      switchStartedAtRef.current = performance.now();
       const generation = playbackGenerationRef.current;
       if (lastAutoAdvanceGenerationRef.current === generation) return;
       lastAutoAdvanceGenerationRef.current = generation;
@@ -5258,6 +5354,16 @@ npm start`}</pre>
         </div>
       )}
       {toast && <div className="toast">{toast}</div>}
+      {perfDebug && perfLines.length > 0 && (
+        <div style={{
+          position: "fixed", left: 8, bottom: 8, zIndex: 300, maxWidth: "min(92vw, 420px)",
+          background: "rgba(0,0,0,.82)", color: "#9be7ff", border: "1px solid rgba(155,231,255,.35)",
+          borderRadius: 10, padding: "7px 9px", pointerEvents: "none",
+          font: "11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap",
+        }}>
+          {perfLines.join("\n")}
+        </div>
+      )}
     </div>
   );
 }
