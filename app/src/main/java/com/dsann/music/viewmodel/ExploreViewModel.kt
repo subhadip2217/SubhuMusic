@@ -15,6 +15,7 @@ import com.dsann.music.data.innertube.PlaylistPage
 import com.dsann.music.data.innertube.SearchFilter
 import com.dsann.music.data.innertube.SearchItem
 import com.dsann.music.data.innertube.YouTubeMusic
+import com.dsann.music.util.CrashDiagnostics
 import coil.imageLoader
 import coil.request.ImageRequest
 import kotlinx.coroutines.Job
@@ -266,6 +267,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSearchFilter(filter: SearchFilter?) {
         if (_uiState.value.searchFilter == filter) return
+        CrashDiagnostics.recordEvent(getApplication(), "explore.filter.${filter?.name ?: "ALL"}")
         val query = _uiState.value.searchQuery
         _uiState.update { it.copy(searchFilter = filter) }
         if (query.isNotBlank()) {
@@ -290,6 +292,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
     fun search(query: String) {
         val trimmedQuery = query.trim()
+        CrashDiagnostics.recordEvent(getApplication(), "explore.search.submit")
         val requestGeneration = ++searchGeneration
         val activeFilter = _uiState.value.searchFilter
 
@@ -378,12 +381,14 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
                 result.onFailure { error ->
                     if (requestGeneration != searchGeneration) return@onFailure
+                    CrashDiagnostics.recordNonFatal(getApplication(), "search_result_error", error)
                     Log.e(TAG, "Search failed", error)
                     _uiState.update { it.copy(error = "Search failed: ${error.message}") }
                 }
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 if (requestGeneration == searchGeneration) {
+                    CrashDiagnostics.recordNonFatal(getApplication(), "search", error)
                     Log.e(TAG, "Search error", error)
                     _uiState.update { it.copy(error = error.message) }
                 }
@@ -399,6 +404,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
         val stateAtStart = _uiState.value
         if (!explorePageActive || stateAtStart.isSearching || stateAtStart.searchQuery.isBlank()) return
         val continuation = searchContinuation ?: return
+        CrashDiagnostics.recordEvent(getApplication(), "explore.search.pagination")
         val requestGeneration = searchGeneration
         val activeFilter = stateAtStart.searchFilter
 
@@ -437,12 +443,14 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
                 result.onFailure { error ->
                     if (requestGeneration == searchGeneration) {
+                        CrashDiagnostics.recordNonFatal(getApplication(), "search_page_error", error)
                         Log.e(TAG, "Load more failed", error)
                     }
                 }
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 if (requestGeneration == searchGeneration) {
+                    CrashDiagnostics.recordNonFatal(getApplication(), "search_pagination", error)
                     Log.e(TAG, "Load more failed", error)
                 }
             } finally {
@@ -834,6 +842,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
      * Play an online song and set queue context.
      */
     fun playOnlineSongWithQueue(song: OnlineSong, queue: List<OnlineSong>, index: Int) {
+        CrashDiagnostics.recordEvent(getApplication(), "explore.search_result.play")
         if (song.videoId.isBlank()) {
             Log.w(TAG, "Ignoring an online playback request without a video ID")
             return
