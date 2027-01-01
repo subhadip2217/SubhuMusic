@@ -268,7 +268,15 @@ internal object SearchRank {
         val sections = rankedSections + extraSections + (live.filterNot { key(it) == topKey }
             .takeIf { it.isNotEmpty() }?.let { listOf(SearchFilter.LIVE to it) }.orEmpty())
 
-        val visibleSections = sections.map { (filter, items) -> SearchResultSection(filter, items) }
+        // Compose LazyColumn item keys are unique across the whole list, not per section.
+        // A track can be returned by both Songs and Videos searches; keep its best-ranked
+        // appearance and omit later duplicates before they reach the UI.
+        val seenSectionKeys = mutableSetOf<String>()
+        val visibleSections = sections.mapNotNull { (filter, items) ->
+            val uniqueItems = items.filter { item -> seenSectionKeys.add(key(item)) }
+            uniqueItems.takeIf { it.isNotEmpty() }
+                ?.let { SearchResultSection(filter, it) }
+        }
         val allItems = visibleSections.flatMap { it.items }
         return SearchResult(
             items = allItems,
