@@ -231,25 +231,39 @@ fun ExploreScreen(
 
     LaunchedEffect(Unit) {
         viewModel.playbackTriggerEvent.collect { request ->
-            val songItems = request.queue.map { onlineSong ->
-                SongItem.createOnlineSong(
-                    onlineSong.videoId,
-                    onlineSong.title,
-                    onlineSong.artist,
-                    "", // Empty streamUrl lets the service resolve the stream asynchronously.
-                    onlineSong.durationMs,
-                    onlineSong.thumbnailUrl,
-                    onlineSong.artistId,
-                    onlineSong.albumName
+            try {
+                val selectedIndex = request.queue.indexOfFirst {
+                    it.videoId == request.song.videoId
+                }.takeIf { it >= 0 } ?: request.index
+                val songItems = request.queue.map { onlineSong ->
+                    SongItem.createOnlineSong(
+                        onlineSong.videoId,
+                        onlineSong.title,
+                        onlineSong.artist,
+                        "", // Empty streamUrl lets the service resolve the stream asynchronously.
+                        onlineSong.durationMs,
+                        onlineSong.thumbnailUrl,
+                        onlineSong.artistId,
+                        onlineSong.albumName
+                    )
+                }
+                if (songItems.isEmpty() || selectedIndex !in songItems.indices ||
+                    songItems[selectedIndex].videoId != request.song.videoId
+                ) {
+                    android.util.Log.w("ExploreScreen", "Dropped invalid search playback request")
+                    return@collect
+                }
+
+                playerSharedViewModel.setSongList(songItems)
+                playerSharedViewModel.playSongAtIndex(selectedIndex)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                android.util.Log.e("ExploreScreen", "Could not start selected search result", error)
+                com.dsann.music.ui.SnackbarController.showMessage(
+                    "Couldn't start this result. Please try again."
                 )
             }
-            if (songItems.isEmpty() || request.index !in songItems.indices) {
-                android.util.Log.w("ExploreScreen", "Dropped invalid search playback request")
-                return@collect
-            }
-
-            playerSharedViewModel.setSongList(songItems)
-            playerSharedViewModel.playSongAtIndex(request.index)
         }
     }
 
