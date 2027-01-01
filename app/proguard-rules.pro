@@ -81,6 +81,14 @@
 -dontwarn com.arthenica.ffmpegkit.**
 
 # ============ Rhino (org.mozilla.javascript) ============
+# NewPipe Extractor calls Rhino for YouTube player JavaScript. Rhino resolves its
+# VMBridge implementation by reflective class-name lookup (for example
+# org.mozilla.javascript.jdk15.VMBridge_jdk15). R8 cannot see those string-based
+# references, so a minified release can strip or rename every bridge candidate
+# and fail at startup with: Failed to create VMBridge instance.
+# Keep Rhino classes, interfaces, members, and their original names in release APKs.
+-keep class org.mozilla.javascript.** { *; }
+-keep interface org.mozilla.javascript.** { *; }
 -dontwarn java.beans.**
 -dontwarn org.mozilla.javascript.**
 -dontwarn javax.script.**
