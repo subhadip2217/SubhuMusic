@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, getCachedStreamUrl, discardPreloadedBlob, getPreloadedBlob, isCustomResolverConfigured, prefetchStreamUrl, preloadTrackBytes, resolveViaCustomResolver, takePreloadedBlob, RESOLVER_BUILD, setCustomResolver, warmPlaybackBackend,
+  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, getCachedStreamUrl, discardPreloadedBlob, getPreloadedBlob, isCustomResolverConfigured, prefetchStreamUrl, preloadTrackBytes, resolveDirectNow, resolveViaCustomResolver, takePreloadedBlob, RESOLVER_BUILD, setCustomResolver, warmPlaybackBackend,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, thumbProxyUrl, timeAgo, toTrack,
@@ -530,6 +530,14 @@ function AppMain() {
   // preload used to be final, so the transition fell back to a cold resolve;
   // these are retried while the current song is still playing.
   const preloadRetryRef = useRef<Map<string, number>>(new Map());
+  // Videos whose /api/audio stream failed in this tab. The proxy resolves from
+  // the function's IP, which YouTube refuses for some videos; those must go
+  // straight to a browser-resolved CDN URL instead of being retried.
+  const proxyFailedRef = useRef<Set<string>>(new Set());
+  // Once two separate videos have been refused by the proxy, stop offering it
+  // as the preload source: resolving in the background is cheap, but a failed
+  // preload costs the whole transition.
+  const proxySuspectRef = useRef(false);
   const [perfLines, setPerfLines] = useState<string[]>([]);
   const perfDebug = useMemo(() => {
     try {
@@ -543,6 +551,21 @@ function AppMain() {
     if (!perfDebug) return;
     setPerfLines((lines) => [...lines.slice(-6), line]);
   };
+  // The /api/audio proxy resolves from the function's IP, which YouTube refuses
+  // for some videos. Remember that per video (and, after two videos, for the
+  // whole tab) so preloads and plays stop spending a request on it.
+  const markProxyRefused = (videoId?: string) => {
+    if (!videoId) return;
+    proxyFailedRef.current.add(videoId);
+    if (!proxySuspectRef.current && proxyFailedRef.current.size >= 2) proxySuspectRef.current = true;
+    pushPerf(`proxy refused ${videoId.slice(0, 6)}… → direct`);
+  };
+  // Preloads give up on the proxy after two refusals; the play ladder only
+  // skips it for a video that itself failed, so a healthy proxy is never lost.
+  const proxyUsable = (videoId?: string) =>
+    !!videoId && !proxySuspectRef.current && !proxyFailedRef.current.has(videoId);
+  const proxyRefusedFor = (videoId?: string) =>
+    !!videoId && proxyFailedRef.current.has(videoId);
   // Keep likely first-play choices in the two inactive, mounted audio decks.
   // Selecting a prepared song promotes that exact element instead of issuing
   // a second request and discarding its existing media buffer.
@@ -1199,7 +1222,19 @@ function AppMain() {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
     if (getCachedStreamUrl(track.videoId, qualityRef.current)?.direct) return;
     const token = playbackGenerationRef.current;
-    void prefetchStreamUrl(track.videoId, qualityRef.current, { urgent: true }).then((entry) => {
+    const videoId = track.videoId;
+    // A cached server entry resolves to itself instantly, so the plain
+    // prefetch would never produce a direct URL. When the proxy is known to
+    // fail for this video (or the prefetch hands back the proxy entry), force a
+    // real browser resolve instead of waiting for the error ladder.
+    const resolve = (async () => {
+      if (proxyUsable(videoId)) {
+        const prefetched = await prefetchStreamUrl(videoId, qualityRef.current, { urgent: true }).catch(() => null);
+        if (prefetched?.direct) return prefetched;
+      }
+      return resolveDirectNow(videoId, qualityRef.current).catch(() => null);
+    })();
+    void resolve.then((entry) => {
       if (!entry?.direct) return;
       if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id) return;
       if (!entry.cors && deckIsWebAudioRouted(audio)) return;
@@ -1236,6 +1271,24 @@ function AppMain() {
     const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
     if (connection?.saveData || connection?.effectiveType === "slow-2g" || connection?.effectiveType === "2g") return false;
     const key = qualityRef.current + ":" + track.videoId;
+    // This video's proxy stream already failed in this tab: buffering it again
+    // would fail the same way. Resolve the browser-usable URL first, then prime
+    // from that (this is what makes the next transition a deck swap again).
+    if (!getCachedStreamUrl(track.videoId, qualityRef.current)?.direct && !proxyUsable(track.videoId)) {
+      const videoId = track.videoId;
+      void resolveDirectNow(videoId, qualityRef.current).then((entry) => {
+        if (!entry?.direct) {
+          // Nothing resolved: fall back to the normal retry budget so the deck
+          // is not left empty for the whole song.
+          schedulePreloadRetry(key);
+          return;
+        }
+        warmedStreamAtRef.current.delete(key);
+        if (currentRef.current?.id === track.id) return;
+        primeTrackAudio(track, eagerBytes);
+      }).catch(() => schedulePreloadRetry(key));
+      return false;
+    }
     const cache = playbackPreloadAudioRef.current;
     if (cache.has(key)) return true;
     const active = audioRef.current;
@@ -1288,7 +1341,9 @@ function AppMain() {
     // The immediate next track is downloaded outright (a few MB): a blob
     // cannot stall, so the autoplay handoff needs no network at all. Hovered
     // rows only fall back to this when their stream is not buffering.
-    preloadTrackBytes(track.videoId, qualityRef.current, eagerBytes
+    // The blob fallback can only be fetched through the proxy, so it is
+    // pointless (and slow) for a video whose proxy stream is refused.
+    if (proxyUsable(track.videoId)) preloadTrackBytes(track.videoId, qualityRef.current, eagerBytes
       ? {
         delayMs: 250,
         shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 3,
@@ -2838,6 +2893,28 @@ function AppMain() {
     }, 1500 + attempts * 2500);
   };
 
+  // A preload served by /api/audio failed. Retrying the same proxy URL is what
+  // turned one bad video into a permanent 6-9s transition (three futile retries
+  // per track, then a cold browser resolve on every switch). Resolve the URL
+  // the browser can load itself and re-point this deck at it instead.
+  const recoverPreloadWithDirect = (key: string, deck: HTMLAudioElement) => {
+    const [quality, videoId] = key.split(":");
+    if (!videoId) return;
+    markProxyRefused(videoId);
+    void resolveDirectNow(videoId, quality || qualityRef.current).then((entry) => {
+      if (!entry?.direct) { schedulePreloadRetry(key); return; }
+      if (deck === audioRef.current) return;
+      if (!entry.cors && deckIsWebAudioRouted(deck)) { schedulePreloadRetry(key); return; }
+      if (entry.cors) deck.crossOrigin = "anonymous";
+      else deck.removeAttribute("crossorigin");
+      deck.dataset.smPreloadKey = key;
+      deck.src = entry.url;
+      deck.load();
+      playbackPreloadAudioRef.current.set(key, deck);
+      preloadRetryRef.current.delete(key);
+    }).catch(() => schedulePreloadRetry(key));
+  };
+
   const onError = async (event?: import("react").SyntheticEvent<HTMLAudioElement>) => {
     const eventAudio = event?.currentTarget;
     if (eventAudio && eventAudio !== audioRef.current) {
@@ -2846,7 +2923,12 @@ function AppMain() {
         playbackPreloadAudioRef.current.delete(preloadKey);
       }
       delete eventAudio.dataset.smPreloadKey;
-      if (preloadKey) schedulePreloadRetry(preloadKey);
+      if (preloadKey) {
+        let usedProxy = false;
+        try { usedProxy = (eventAudio.currentSrc || eventAudio.src || "").includes("/api/audio"); } catch { /* diagnostics only */ }
+        if (usedProxy) recoverPreloadWithDirect(preloadKey, eventAudio);
+        else schedulePreloadRetry(preloadKey);
+      }
       return;
     }
     const cur = currentRef.current; const a = eventAudio || audioRef.current;
@@ -2869,6 +2951,17 @@ function AppMain() {
       armEmbedWatchdog(cur.videoId);
       return;
     }
+    // The proxy stream itself was refused for this video. Remember that, so the
+    // next preload or play goes to a browser-resolved URL first instead of
+    // spending the error ladder (and a mirror race) every single time.
+    if (cur.source === "online" && cur.videoId) {
+      let usedProxy = false;
+      try { usedProxy = (a.currentSrc || a.src || "").includes("/api/audio"); } catch { /* diagnostics only */ }
+      if (usedProxy) {
+        markProxyRefused(cur.videoId);
+        void resolveDirectNow(cur.videoId, settings.quality).catch(() => null);
+      }
+    }
     if (directCorsAttemptRef.current && !directNoCorsTriedRef.current && directAudioUrlRef.current) {
       directCorsAttemptRef.current = false;
       directNoCorsTriedRef.current = true;
@@ -2888,7 +2981,7 @@ function AppMain() {
       const stage = fallbackStageRef.current;
       fallbackStageRef.current += 1;
       fallbackTriedRef.current = true;
-      if (stage === 0 && directAudioUrlRef.current) {
+      if (stage === 0 && directAudioUrlRef.current && !proxyRefusedFor(cur.videoId)) {
         // A browser-resolved CDN URL failed. The same-origin proxy resolves
         // with the server's own session and is usually already warm.
         directAudioUrlRef.current = null;
@@ -2931,17 +3024,27 @@ function AppMain() {
       //    succeed where the hosted proxy is bot-walled. Hold the embed
       //    watchdog while the race is in flight.
       if (stage <= 2) {
+        // Reuse a direct URL this tab already resolved (the preload path
+        // resolves in the background), unless it is the URL that just failed.
+        const known = getCachedStreamUrl(cur.videoId, settings.quality);
+        if (known?.direct && known.url !== directAudioUrlRef.current) {
+          resolveErrorRef.current = null;
+          playDirect(known.url);
+          armEmbedWatchdog(cur.videoId);
+          return;
+        }
         mirrorRacingRef.current = true;
-        const mirrorUrl = await clientResolveStream(cur.videoId).catch(() => null);
+        // Caches the result, so this device only pays the race once per video.
+        const mirrorEntry = await resolveDirectNow(cur.videoId, settings.quality).catch(() => null);
         if (!stillCurrent()) { mirrorRacingRef.current = false; return; }
         mirrorRacingRef.current = false;
-        if (mirrorUrl) { resolveErrorRef.current = null; playDirect(mirrorUrl); armEmbedWatchdog(cur.videoId); return; }
+        if (mirrorEntry?.direct) { resolveErrorRef.current = null; playDirect(mirrorEntry.url); armEmbedWatchdog(cur.videoId); return; }
       }
       // 3) Retry the server proxy once (it re-resolves fresh each time).
       // Restore CORS mode + analyser wiring explicitly: an earlier
       // no-CORS attempt may have removed the attribute, which would leave
       // this same-origin retry unanalysable for the rest of the track.
-      if (stage <= 3) {
+      if (stage <= 3 && !proxyRefusedFor(cur.videoId)) {
         a.crossOrigin = "anonymous";
         a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
         a.load();

@@ -767,12 +767,23 @@ function startStreamResolve(key: string, videoId: string, quality: string): Prom
       serverAttempt.then((v) => ({ kind: "server" as const, value: v })),
       firstDirect.then((v) => ({ kind: "direct" as const, value: v })),
     ]);
+    // A server entry is provisional: it means every play and every preload has
+    // to go through the /api/audio hop, which resolves from the function's IP
+    // and is refused by YouTube for some videos. Keep the slower browser
+    // resolve running and swap the cache to the direct URL the moment it
+    // lands, so the proxy is only ever a fallback.
+    const upgradeToDirect = (entry: CachedStream | null) => {
+      if (!entry?.direct) return;
+      if (getCachedStreamUrl(videoId, quality)?.direct) return;
+      warmOrigin(entry.url);
+      cacheStream(key, entry);
+    };
     if (serverFirst.kind === "direct" && serverFirst.value) {
       cacheStream(key, serverFirst.value);
       return serverFirst.value;
     }
     if (serverFirst.kind === "server" && serverFirst.value) {
-      // Server won the race. Give direct resolvers a brief grace window —
+      // Server won the race. Give direct resolvers a brief grace window — 
       // a direct URL saves a full proxy hop on every play — then fall back
       // to the (already warm) server entry.
       const grace = await Promise.race([
@@ -784,6 +795,7 @@ function startStreamResolve(key: string, videoId: string, quality: string): Prom
         return grace;
       }
       cacheStream(key, serverFirst.value);
+      void firstDirect.then(upgradeToDirect).catch(() => null);
       return serverFirst.value;
     }
     // Neither won yet (both still in flight or failed): wait for whichever
@@ -791,6 +803,7 @@ function startStreamResolve(key: string, videoId: string, quality: string): Prom
     const [direct, server] = await Promise.all([firstDirect, serverAttempt]);
     const winner = direct || server;
     if (winner) cacheStream(key, winner);
+    if (server && !direct) void firstDirect.then(upgradeToDirect).catch(() => null);
     return winner;
   })();
 
@@ -804,6 +817,39 @@ function startStreamResolve(key: string, videoId: string, quality: string): Prom
 /** Alias for the play path: cache hit resolves in a microtask, miss resolves via prefetch. */
 export function resolveInstantStream(videoId: string, quality: string): Promise<CachedStream | null> {
   return prefetchStreamUrl(videoId, quality, { urgent: true });
+}
+
+/**
+ * Force a browser-side resolve for one video, discarding whatever is cached.
+ *
+ * A server entry means "play through /api/audio", and that proxy resolves from
+ * Vercel's IP: for some videos YouTube refuses it, so the stream 502s no matter
+ * how often it is retried. The browser's own IP is the one that actually plays,
+ * so when the proxy is known to fail this replaces the cached entry with a
+ * direct (or mirror) URL that the media element can load by itself.
+ */
+export async function resolveDirectNow(videoId: string, quality: string): Promise<CachedStream | null> {
+  if (!videoId) return null;
+  const key = streamCacheKey(videoId, quality);
+  streamUrlCache.delete(key);
+  // Reuse a resolve that is already in flight rather than racing a second one.
+  const pending = streamUrlInflight.get(key);
+  if (pending) {
+    const entry = await pending.catch(() => null);
+    if (entry?.direct) return entry;
+  }
+  try {
+    const url = (await fastDirectResolve(videoId)) || (await browserResolveStream(videoId));
+    if (!url) return null;
+    warmOrigin(url);
+    const cors = await probeCorsSupport(url).catch(() => false);
+    const entry: CachedStream = { url, expiresAt: Date.now() + 5 * 60 * 60 * 1000, direct: true, cors };
+    // Only overwrite what the failed attempt may have re-cached (server entry).
+    if (!getCachedStreamUrl(videoId, quality)?.direct) cacheStream(key, entry);
+    return entry;
+  } catch {
+    return null;
+  }
 }
 
 /* ---------- deterministic next-track byte preload ----------
