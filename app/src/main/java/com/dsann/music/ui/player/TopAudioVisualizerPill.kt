@@ -92,6 +92,7 @@ fun TopAudioVisualizerPill(
     animateColors: Boolean = true,
     animationSpeed: Float = 1f,
     backgroundTint: Color? = null,
+    transparentBackground: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -102,7 +103,11 @@ fun TopAudioVisualizerPill(
     val safeScale = sizeScale.coerceIn(0.75f, 1.35f)
     val safeSpeed = animationSpeed.coerceIn(0.5f, 2f)
     val capsuleBackground by animateColorAsState(
-        targetValue = backgroundTint?.copy(alpha = 0.42f) ?: Color(0xA6101824),
+        targetValue = if (transparentBackground) {
+            backgroundTint?.copy(alpha = 0.42f) ?: Color(0xA6101824)
+        } else {
+            backgroundTint?.copy(alpha = 0.96f) ?: Color(0xF0101824)
+        },
         animationSpec = tween(durationMillis = 700),
         label = "TopVisualizerArtworkBackground"
     )
@@ -142,11 +147,19 @@ fun TopAudioVisualizerPill(
                 .clip(CircleShape)
                 .background(
                     Brush.horizontalGradient(
-                        listOf(
-                            capsuleBackground.copy(alpha = 0.80f),
-                            capsuleBackground.copy(alpha = 0.56f),
-                            capsuleBackground.copy(alpha = 0.78f)
-                        )
+                        if (transparentBackground) {
+                            listOf(
+                                capsuleBackground.copy(alpha = 0.80f),
+                                capsuleBackground.copy(alpha = 0.56f),
+                                capsuleBackground.copy(alpha = 0.78f)
+                            )
+                        } else {
+                            listOf(
+                                capsuleBackground.copy(alpha = 1f),
+                                capsuleBackground.copy(alpha = 0.96f),
+                                capsuleBackground.copy(alpha = 0.99f)
+                            )
+                        }
                     )
                 )
                 .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
@@ -199,7 +212,11 @@ fun TopAudioVisualizerPill(
 
         if (expanded) {
             val cardShape = RoundedCornerShape(26.dp)
-            val glassTint = backgroundTint?.copy(alpha = 0.26f) ?: Color(0xFF19313B).copy(alpha = 0.38f)
+            val glassTint = if (transparentBackground) {
+                backgroundTint?.copy(alpha = 0.26f) ?: Color(0xFF19313B).copy(alpha = 0.38f)
+            } else {
+                backgroundTint?.copy(alpha = 0.96f) ?: Color(0xFF17212C)
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -210,11 +227,19 @@ fun TopAudioVisualizerPill(
                     .clip(cardShape)
                     .background(
                         Brush.linearGradient(
-                            listOf(
-                                glassTint.copy(alpha = 0.76f),
-                                Color(0xA51A2030),
-                                Color(0x82101623)
-                            )
+                            if (transparentBackground) {
+                                listOf(
+                                    glassTint.copy(alpha = 0.76f),
+                                    Color(0xA51A2030),
+                                    Color(0x82101623)
+                                )
+                            } else {
+                                listOf(
+                                    glassTint.copy(alpha = 1f),
+                                    Color(0xF51A2030),
+                                    Color(0xF2101623)
+                                )
+                            }
                         )
                     )
                     .border(1.dp, Color.White.copy(alpha = 0.24f), cardShape)
