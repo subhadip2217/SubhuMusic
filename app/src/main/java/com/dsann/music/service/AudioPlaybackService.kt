@@ -773,17 +773,11 @@ class AudioPlaybackService : MediaSessionService() {
             val song = viewModel?.currentSong?.value
             val videoId = song?.videoId?.takeIf { it.isNotBlank() }
 
-            if (viewModel?.isVideoMode?.value == true && !videoId.isNullOrBlank()) {
-                val videoPosition = player.currentPosition.coerceAtLeast(0L)
+            // The main player is always the audible audio source. If that source fails while
+            // a preview is visible, drop only the preview and let normal audio recovery proceed.
+            if (viewModel?.isVideoMode?.value == true) {
                 releaseVideoPlayer()
                 viewModel?.setVideoModeState(false)
-                viewModel?.setLoading(true)
-                Log.w(TAG, "Video decoder/stream failed for $videoId; restoring audio-only playback", error)
-                com.dsann.music.ui.SnackbarController.showMessage(
-                    "This video format is not supported by this device. Switched back to audio."
-                )
-                loadAndPlay("innertube://$videoId".toUri(), videoPosition)
-                return
             }
             viewModel?.setLoading(videoId != null && playbackRecoveryStage < 2)
 
@@ -3114,8 +3108,8 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     /**
-     * Switch the current YouTube Music track between its audio stream and a compatible
-     * muxed video+audio stream. The same ExoPlayer and queue item remain in use.
+     * Show a muted video preview for the current song while the primary audio ExoPlayer
+     * remains untouched and authoritative for transport, position, and audible output.
      */
     fun setVideoMode(enabled: Boolean) {
         val vm = viewModel ?: return
@@ -3211,8 +3205,8 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     /**
-     * Switch video quality without changing the queue item or playback timestamp.
-     * The URL is a muxed audio+video stream selected from the available NewPipe formats.
+     * Switch only the muted video preview quality. The audible audio player continues
+     * without a source transition, interruption, or independent controller state.
      */
     fun setVideoStreamQuality(
         streamUrl: String,
