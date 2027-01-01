@@ -565,10 +565,10 @@ function AppMain() {
   // With the visualiser on it stays in play: a same-origin stream is the only
   // audio the analyser can read for certain, so only a per-video refusal (not
   // a tab-wide suspicion) may skip it.
-  const proxyUsable = (videoId?: string) =>
+  const proxyUsable = useCallback((videoId?: string) =>
     !!videoId
     && !proxyFailedRef.current.has(videoId)
-    && (settings.visualizer || !proxySuspectRef.current);
+    && (settings.visualizer || !proxySuspectRef.current), [settings.visualizer]);
   const proxyRefusedFor = (videoId?: string) =>
     !!videoId && proxyFailedRef.current.has(videoId);
   // Keep likely first-play choices in the two inactive, mounted audio decks.
@@ -1257,6 +1257,12 @@ function AppMain() {
       const analysed = await resolveDirectNow(videoId, qualityRef.current, { requireCors: settings.visualizer })
         .catch(() => null);
       if (analysed?.direct) return analysed;
+      // Keep the active same-origin proxy in place while it is still usable.
+      // Swapping it for a no-CORS CDN URL makes HTML audio continue but blocks
+      // Web Audio from reading the signal, leaving the visualizer permanently flat.
+      // A no-CORS direct fallback is only valid after this video's proxy failed,
+      // or when the user disabled the visualizer.
+      if (settings.visualizer && proxyUsable(videoId)) return null;
       return resolveDirectNow(videoId, qualityRef.current).catch(() => null);
     })();
     void resolve.then((entry) => {
@@ -1276,7 +1282,7 @@ function AppMain() {
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => { /* retry loop owns failures */ });
     }).catch(() => null);
-  }, [deckIsWebAudioRouted]);
+  }, [deckIsWebAudioRouted, proxyUsable, settings.visualizer]);
 
   // Is the audio path already prepared for this track (a downloaded blob, or a
   // deck that can start immediately)? Used to break out of the YouTube-iframe
