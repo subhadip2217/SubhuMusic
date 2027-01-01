@@ -39,6 +39,16 @@ enum class DetailType {
 }
 
 /**
+ * Immutable hand-off from Explore search results to the shared player.
+ * Carry the selected item and queue together so playback never reads stale projected flows.
+ */
+data class ExplorePlaybackRequest(
+    val song: OnlineSong,
+    val queue: List<OnlineSong>,
+    val index: Int
+)
+
+/**
  * ViewModel for the Explore (Online Music) tab.
  * Manages search, home feed, and online playback state.
  */
@@ -173,10 +183,15 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Shared event to signal that the host fragment should propagate current state to Player service INSTANTLY!
-    private val _playbackTriggerEvent = MutableSharedFlow<Unit>(replay = 0, extraBufferCapacity = 1)
+    // Carry the exact selected song/queue in the event. Reading separate StateFlows after an
+    // event creates a race where the UI can receive the event before their mapped values update.
+    private val _playbackTriggerEvent = MutableSharedFlow<ExplorePlaybackRequest>(
+        replay = 0,
+        extraBufferCapacity = 1
+    )
     val playbackTriggerEvent = _playbackTriggerEvent.asSharedFlow()
 
+    private var searchGeneration = 0L
     private var searchJob: Job? = null
     private var suggestJob: Job? = null
     private var personalizationJob: Job? = null
@@ -198,6 +213,8 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        searchGeneration++
+        searchContinuation = null
         searchJob?.cancel()
         searchJob = null
         suggestJob?.cancel()
@@ -240,27 +257,57 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun searchItemKey(item: SearchItem): String = when (item) {
+        is SearchItem.Song -> "song:${item.song.videoId}"
+        is SearchItem.Album -> "album:${item.album.browseId}"
+        is SearchItem.Artist -> "artist:${item.artist.browseId}"
+        is SearchItem.Playlist -> "playlist:${item.playlist.playlistId}"
+    }
+
     fun setSearchFilter(filter: SearchFilter?) {
-        _uiState.update { it.copy(searchFilter = filter) }
-        // Re-search with filter if we have a query
+        if (_uiState.value.searchFilter == filter) return
         val query = _uiState.value.searchQuery
+        _uiState.update { it.copy(searchFilter = filter) }
         if (query.isNotBlank()) {
             search(query)
+        } else {
+            searchGeneration++
+            searchJob?.cancel()
+            searchJob = null
+            searchContinuationJob?.cancel()
+            searchContinuationJob = null
+            searchContinuation = null
+            _uiState.update {
+                it.copy(
+                    searchResults = emptyList(),
+                    searchTopResult = null,
+                    searchSections = emptyList(),
+                    isSearching = false
+                )
+            }
         }
     }
 
     fun search(query: String) {
         val trimmedQuery = query.trim()
+        val requestGeneration = ++searchGeneration
+        val activeFilter = _uiState.value.searchFilter
+
         searchJob?.cancel()
-        _uiState.update { 
+        searchContinuationJob?.cancel()
+        searchContinuationJob = null
+        searchContinuation = null
+
+        _uiState.update {
             it.copy(
-                searchQuery = query,
+                searchQuery = trimmedQuery,
                 isSearching = true,
                 suggestions = emptyList(),
                 suggestionItems = emptyList(),
                 searchResults = emptyList(),
                 searchTopResult = null,
-                searchSections = emptyList()
+                searchSections = emptyList(),
+                error = null
             )
         }
 
@@ -269,130 +316,139 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                 if (trimmedQuery.isNotEmpty()) {
                     addToSearchHistory(trimmedQuery)
                 }
-                val activeFilter = _uiState.value.searchFilter
                 val result = if (activeFilter == null) {
                     YouTubeMusic.searchTop(trimmedQuery)
                 } else {
                     YouTubeMusic.search(trimmedQuery, activeFilter)
                 }
+
                 result.onSuccess { searchResult ->
-                    // Filter duplicates to prevent duplicate keys in lazy lists
+                    if (requestGeneration != searchGeneration) return@onSuccess
+
                     val seenIds = mutableSetOf<String>()
                     val uniqueItems = searchResult.items.filter { item ->
-                        val id = when (item) {
-                            is SearchItem.Song -> "song-${item.song.videoId}"
-                            is SearchItem.Album -> "album-${item.album.browseId}"
-                            is SearchItem.Artist -> "artist-${item.artist.browseId}"
-                            is SearchItem.Playlist -> "playlist-${item.playlist.playlistId}"
-                        }
-                        val isNotInterested = item is SearchItem.Song && _uiState.value.notInterestedIds.contains(item.song.videoId)
-                        !isNotInterested && seenIds.add(id)
+                        val isNotInterested = item is SearchItem.Song &&
+                            _uiState.value.notInterestedIds.contains(item.song.videoId)
+                        !isNotInterested && seenIds.add(searchItemKey(item))
                     }
                     val visibleTop = searchResult.topResult?.takeUnless { top ->
-                        top is SearchItem.Song && _uiState.value.notInterestedIds.contains(top.song.videoId)
+                        top is SearchItem.Song &&
+                            _uiState.value.notInterestedIds.contains(top.song.videoId)
                     }
+
+                    // LazyColumn keys must be unique across every section, not just within
+                    // each section. Songs and Videos searches commonly return the same ID.
+                    val seenSectionIds = mutableSetOf<String>()
+                    visibleTop?.let { seenSectionIds.add(searchItemKey(it)) }
                     val visibleSections = searchResult.sections.mapNotNull { section ->
-                        val visibleItems = section.items.filterNot { item ->
-                            item is SearchItem.Song && _uiState.value.notInterestedIds.contains(item.song.videoId)
+                        val visibleItems = section.items.filter { item ->
+                            val isNotInterested = item is SearchItem.Song &&
+                                _uiState.value.notInterestedIds.contains(item.song.videoId)
+                            !isNotInterested && seenSectionIds.add(searchItemKey(item))
                         }
                         visibleItems.takeIf { it.isNotEmpty() }?.let { section.copy(items = it) }
                     }
+
                     val visibleResults = uniqueItems.filterNot { item ->
-                        visibleTop != null && when {
-                            item is SearchItem.Song && visibleTop is SearchItem.Song ->
-                                item.song.videoId == visibleTop.song.videoId
-                            item is SearchItem.Album && visibleTop is SearchItem.Album ->
-                                item.album.browseId == visibleTop.album.browseId
-                            item is SearchItem.Artist && visibleTop is SearchItem.Artist ->
-                                item.artist.browseId == visibleTop.artist.browseId
-                            item is SearchItem.Playlist && visibleTop is SearchItem.Playlist ->
-                                item.playlist.playlistId == visibleTop.playlist.playlistId
-                            else -> false
-                        }
+                        visibleTop != null && searchItemKey(item) == searchItemKey(visibleTop)
                     }
 
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        if (requestGeneration != searchGeneration) state
+                        else state.copy(
                             searchResults = visibleResults,
                             searchTopResult = visibleTop,
                             searchSections = visibleSections,
                             suggestions = emptyList(),
-                            suggestionItems = emptyList()
+                            suggestionItems = emptyList(),
+                            error = null
                         )
                     }
                     searchContinuation = searchResult.continuation
-                    // Only warm visible artwork and the first likely playback target. Larger prefetch
-                    // bursts compete with scrolling and playback on low-RAM/older Android devices.
+
+                    // Keep first-frame work light: prefetch visible artwork and only likely
+                    // playback targets; background resolution never blocks the tap path.
                     prefetchThumbnails(uniqueItems.take(6))
-                    // Prewarm the tracks this result list will most likely play first (the top
-                    // result, then the first listed songs), exactly like the web player warms
-                    // visible tracks. Resolution is moved out of the tap-to-play path.
-                    val likelySearchVideoIds = listOfNotNull(
-                        (visibleTop as? SearchItem.Song)?.song?.videoId
-                    ) + uniqueItems.filterIsInstance<SearchItem.Song>().map { it.song.videoId }
+                    val likelySearchVideoIds = (
+                        listOfNotNull((visibleTop as? SearchItem.Song)?.song?.videoId) +
+                            uniqueItems.filterIsInstance<SearchItem.Song>().map { it.song.videoId }
+                        ).filter { it.isNotBlank() }.distinct()
                     YouTubeMusic.prewarmLikelyTracks(likelySearchVideoIds)
                 }
-                result.onFailure { e ->
-                    Log.e(TAG, "Search failed", e)
-                    _uiState.update { it.copy(error = "Search failed: ${e.message}") }
+
+                result.onFailure { error ->
+                    if (requestGeneration != searchGeneration) return@onFailure
+                    Log.e(TAG, "Search failed", error)
+                    _uiState.update { it.copy(error = "Search failed: ${error.message}") }
                 }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                Log.e(TAG, "Search error", e)
-                _uiState.update { it.copy(error = e.message) }
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (requestGeneration == searchGeneration) {
+                    Log.e(TAG, "Search error", error)
+                    _uiState.update { it.copy(error = error.message) }
+                }
             } finally {
-                _uiState.update { it.copy(isSearching = false) }
+                if (requestGeneration == searchGeneration) {
+                    _uiState.update { it.copy(isSearching = false) }
+                }
             }
         }
     }
 
     fun loadMoreResults() {
-        if (!explorePageActive) return
-        val cont = searchContinuation ?: return
-        if (_uiState.value.isSearching) return
-        
-        // Synchronously set to true to prevent any other triggers in the same frame/recomposition loop
+        val stateAtStart = _uiState.value
+        if (!explorePageActive || stateAtStart.isSearching || stateAtStart.searchQuery.isBlank()) return
+        val continuation = searchContinuation ?: return
+        val requestGeneration = searchGeneration
+        val activeFilter = stateAtStart.searchFilter
+
+        // Synchronously lock pagination and consume this token so repeated bottom-of-list
+        // callbacks cannot launch overlapping continuation requests for the same page.
+        searchContinuation = null
         _uiState.update { it.copy(isSearching = true) }
 
         searchContinuationJob?.cancel()
         searchContinuationJob = viewModelScope.launch {
             try {
-                val result = YouTubeMusic.searchContinuation(cont, _uiState.value.searchFilter)
+                val result = YouTubeMusic.searchContinuation(continuation, activeFilter)
                 result.onSuccess { searchResult ->
-                    var newItemsToPrefetch = emptyList<SearchItem>()
-                    _uiState.update { state ->
-                        val currentList = state.searchResults
-                        val seenIds = currentList.map { item ->
-                            when (item) {
-                                is SearchItem.Song -> "song-${item.song.videoId}"
-                                is SearchItem.Album -> "album-${item.album.browseId}"
-                                is SearchItem.Artist -> "artist-${item.artist.browseId}"
-                                is SearchItem.Playlist -> "playlist-${item.playlist.playlistId}"
-                            }
-                        }.toMutableSet()
+                    if (requestGeneration != searchGeneration ||
+                        activeFilter != _uiState.value.searchFilter
+                    ) return@onSuccess
 
-                        val uniqueNewItems = searchResult.items.filter { item ->
-                            val id = when (item) {
-                                is SearchItem.Song -> "song-${item.song.videoId}"
-                                is SearchItem.Album -> "album-${item.album.browseId}"
-                                is SearchItem.Artist -> "artist-${item.artist.browseId}"
-                                is SearchItem.Playlist -> "playlist-${item.playlist.playlistId}"
-                            }
-                            val isNotInterested = item is SearchItem.Song && _uiState.value.notInterestedIds.contains(item.song.videoId)
-                            !isNotInterested && seenIds.add(id)
-                        }
-
-                        searchContinuation = searchResult.continuation
-                        newItemsToPrefetch = uniqueNewItems
-                        state.copy(searchResults = currentList + uniqueNewItems)
+                    val state = _uiState.value
+                    val seenIds = state.searchResults.mapTo(mutableSetOf(), ::searchItemKey)
+                    val uniqueNewItems = searchResult.items.filter { item ->
+                        val isNotInterested = item is SearchItem.Song &&
+                            state.notInterestedIds.contains(item.song.videoId)
+                        !isNotInterested && seenIds.add(searchItemKey(item))
                     }
-                    prefetchThumbnails(newItemsToPrefetch.take(8))
+
+                    _uiState.update { latest ->
+                        if (requestGeneration != searchGeneration ||
+                            activeFilter != latest.searchFilter
+                        ) latest
+                        else latest.copy(searchResults = latest.searchResults + uniqueNewItems)
+                    }
+                    searchContinuation = searchResult.continuation
+                        ?.takeIf { it != continuation }
+                    prefetchThumbnails(uniqueNewItems.take(8))
                 }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                Log.e(TAG, "Load more failed", e)
+
+                result.onFailure { error ->
+                    if (requestGeneration == searchGeneration) {
+                        Log.e(TAG, "Load more failed", error)
+                    }
+                }
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (requestGeneration == searchGeneration) {
+                    Log.e(TAG, "Load more failed", error)
+                }
             } finally {
-                _uiState.update { it.copy(isSearching = false) }
+                if (requestGeneration == searchGeneration) {
+                    _uiState.update { it.copy(isSearching = false) }
+                }
             }
         }
     }
@@ -421,7 +477,13 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSearch() {
-        _uiState.update { 
+        searchGeneration++
+        searchJob?.cancel()
+        searchJob = null
+        searchContinuationJob?.cancel()
+        searchContinuationJob = null
+        searchContinuation = null
+        _uiState.update {
             it.copy(
                 searchQuery = "",
                 searchResults = emptyList(),
@@ -429,7 +491,9 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
                 suggestionItems = emptyList(),
                 searchTopResult = null,
                 searchSections = emptyList(),
-                searchFilter = null
+                searchFilter = null,
+                isSearching = false,
+                error = null
             )
         }
         searchContinuation = null
@@ -770,21 +834,38 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
      * Play an online song and set queue context.
      */
     fun playOnlineSongWithQueue(song: OnlineSong, queue: List<OnlineSong>, index: Int) {
-        _uiState.update { 
+        if (song.videoId.isBlank()) {
+            Log.w(TAG, "Ignoring an online playback request without a video ID")
+            return
+        }
+
+        // Remove duplicate/invalid IDs and guarantee that the selected song is in the queue.
+        val stableQueue = (queue + song)
+            .filter { it.videoId.isNotBlank() }
+            .distinctBy { it.videoId }
+        val selectedIndex = stableQueue.indexOfFirst { it.videoId == song.videoId }
+        if (selectedIndex !in stableQueue.indices) {
+            Log.w(TAG, "Selected search result is missing from its playback queue")
+            return
+        }
+
+        _uiState.update {
             it.copy(
-                onlineQueue = queue,
-                currentOnlineIndex = index
+                onlineQueue = stableQueue,
+                currentOnlineIndex = selectedIndex
             )
         }
         playOnlineSong(song)
 
-        // Fire-and-forget trigger informing ExploreFragment to hand over data to main player IMMEDIATELY without waiting.
-        _playbackTriggerEvent.tryEmit(Unit)
+        // Carry the same immutable selection that was just committed to MVI state. The
+        // receiver no longer races currentOnlineSong/onlineQueue StateFlow projections.
+        val request = ExplorePlaybackRequest(song, stableQueue, selectedIndex)
+        if (!_playbackTriggerEvent.tryEmit(request)) {
+            Log.w(TAG, "Explore playback hand-off buffer was full; request was not queued")
+        }
 
-        // PREFETCH NEXT SONG TO WARM UP THE CACHE INSTANTLY!
-        if (index + 1 < queue.size) {
-            val nextSong = queue[index + 1]
-            YouTubeMusic.prefetchStream(nextSong.videoId)
+        if (selectedIndex + 1 < stableQueue.size) {
+            YouTubeMusic.prefetchStream(stableQueue[selectedIndex + 1].videoId)
         }
     }
 
