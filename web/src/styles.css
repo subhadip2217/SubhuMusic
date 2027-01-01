@@ -319,6 +319,13 @@ input[type="range"].vol::-webkit-slider-thumb { -webkit-appearance: none; width:
   background: radial-gradient(ellipse at 50% 50%, rgba(var(--accent-rgb),.10), transparent 70%), rgba(0,0,0,.34);
   border: 1px solid var(--line); box-shadow: inset 0 1px 0 rgba(255,255,255,.035);
 }
+.visualizer-off {
+  display: flex; align-items: center; gap: 9px; width: 100%; margin-top: 18px;
+  padding: 11px 14px; border-radius: 16px; text-align: left;
+  background: rgba(0,0,0,.28); border: 1px dashed var(--line);
+  color: var(--text-dim); font-size: .78rem; font-weight: 700;
+}
+.visualizer-off:hover { color: var(--text); border-color: rgba(var(--accent-rgb),.42); }
 .visualizer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .visualizer-head-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
 .visualizer-pip-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; height: 30px; padding: 0 10px; border-radius: 999px; font-size: .68rem; font-weight: 800; white-space: nowrap; }
