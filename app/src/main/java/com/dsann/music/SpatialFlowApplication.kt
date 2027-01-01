@@ -14,6 +14,7 @@ import com.bumptech.glide.GlideBuilder
 import com.dsann.music.data.innertube.InnerTubeClient
 import com.dsann.music.data.innertube.NewPipeStreamExtractor
 import com.dsann.music.util.CacheManager
+import com.dsann.music.util.CrashDiagnostics
 import com.google.android.material.color.DynamicColors
 import dagger.hilt.android.HiltAndroidApp
 
@@ -55,6 +56,7 @@ class SpatialFlowApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        CrashDiagnostics.initialize(this)
         
         // Do not perform disk-cache/client initialization on the process main thread.
         // These components are used by streaming, but are not required to draw the first screen.
