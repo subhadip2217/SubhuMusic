@@ -381,6 +381,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
                 result.onFailure { error ->
                     if (requestGeneration != searchGeneration) return@onFailure
+                    CrashDiagnostics.recordNonFatal(getApplication(), "search_result_error", error)
                     Log.e(TAG, "Search failed", error)
                     _uiState.update { it.copy(error = "Search failed: ${error.message}") }
                 }
@@ -442,6 +443,7 @@ class ExploreViewModel(application: Application) : AndroidViewModel(application)
 
                 result.onFailure { error ->
                     if (requestGeneration == searchGeneration) {
+                        CrashDiagnostics.recordNonFatal(getApplication(), "search_page_error", error)
                         Log.e(TAG, "Load more failed", error)
                     }
                 }
