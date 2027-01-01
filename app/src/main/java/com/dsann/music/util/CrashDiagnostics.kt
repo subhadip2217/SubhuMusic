@@ -218,14 +218,16 @@ object CrashDiagnostics {
                     appendLine("Status: ${exit.status}; importance: ${exit.importance}")
                     appendLine("Memory: PSS ${exit.pss} KB; RSS ${exit.rss} KB")
                     if (!exit.description.isNullOrBlank()) appendLine("Description: ${exit.description}")
-                    val trace = runCatching {
-                        exit.traceInputStream?.bufferedReader(Charsets.UTF_8)?.use {
-                            it.readText().take(40_000)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val trace = runCatching {
+                            exit.traceInputStream?.bufferedReader(Charsets.UTF_8)?.use {
+                                it.readText().take(40_000)
+                            }
+                        }.getOrNull()
+                        if (!trace.isNullOrBlank()) {
+                            appendLine("System trace:")
+                            appendLine(trace)
                         }
-                    }.getOrNull()
-                    if (!trace.isNullOrBlank()) {
-                        appendLine("Trace:")
-                        appendLine(trace)
                     }
                     appendLine()
                 }
