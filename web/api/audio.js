@@ -108,6 +108,7 @@ export default async function handler(req, res) {
       }, "private, no-store");
     }
 
+    const emitJson = params.get("emit") === "json";
     let stream = await resolveStream(videoId, quality);
     let upstream = await fetchUpstream(stream);
     if (upstream.status === 403 || upstream.status === 410) {
@@ -141,6 +142,23 @@ export default async function handler(req, res) {
     res.setHeader("X-Audio-Total", String(total || 0));
     res.setHeader("Cache-Control", "private, max-age=3600");
 
+    if (emitJson) {
+      // Bisect mode: read the chunk the byte path would stream and report it,
+      // so a failure can be attributed to the fetch or to the response.
+      let bytes = 0;
+      let readError = null;
+      try { bytes = (await upstream.arrayBuffer()).byteLength; } catch (e) { readError = String(e.message || e); }
+      return sendJson(res, 200, {
+        upstreamStatus: upstream.status,
+        contentType: upstream.headers.get("content-type"),
+        contentRange: cr,
+        requestRange: range || null,
+        upstreamRange,
+        bytes,
+        readError,
+      }, "private, no-store");
+    }
+
     if (req.method === "HEAD" || !upstream.body) return res.end();
 
     // Stream the chunk instead of reading it whole.
@@ -173,7 +191,11 @@ export default async function handler(req, res) {
     });
     return;
   } catch (e) {
-    if (!res.headersSent) return sendJson(res, 502, { error: String(e.message || e) });
+    const message = String((e && e.message) || e);
+    if (!res.headersSent) {
+      res.setHeader("X-Audio-Error", encodeURIComponent(message.slice(0, 300)));
+      return sendJson(res, 502, { error: message, stage: "handler" });
+    }
     try { res.end(); } catch { /* noop */ }
   }
 }
