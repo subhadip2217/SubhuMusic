@@ -11,6 +11,7 @@
 
 # Keep line numbers for crash reports
 -keepattributes SourceFile,LineNumberTable
+-keepnames class com.dsann.music.**
 -renamesourcefileattribute SourceFile
 
 # ============ Glide ============
