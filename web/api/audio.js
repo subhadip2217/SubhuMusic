@@ -46,7 +46,10 @@ export default async function handler(req, res) {
     // unbounded `bytes=0-` on a long track would be cut off mid-body and the
     // media element would stop there. A bounded chunk carries Content-Range, so
     // the element keeps asking for the rest as it plays.
-    const CHUNK = 3 * 1024 * 1024;
+    // googlevideo refuses a large range from a datacenter egress (probe: 2KB ->
+    // 206, 3MB -> 403), so a chunk stays small. 512KB is ~30s of 136kbps audio,
+    // plenty for the element to keep buffering ahead while it asks for more.
+    const CHUNK = 512 * 1024;
     let start = 0;
     let end = start + CHUNK - 1;
     if (range) {
@@ -82,6 +85,16 @@ export default async function handler(req, res) {
       const ranged = await describe({ ...playerHeaders, Range: "bytes=0-2047" });
       const rangedPlain = await describe({ Range: "bytes=0-2047" });
       const bigRange = await describe({ ...playerHeaders, Range: "bytes=0-3145727" });
+      // Size sweep so the working chunk size can be measured, not guessed.
+      const sizesParam = params.get("sizes");
+      const sweep = sizesParam
+        ? await Promise.all(sizesParam.split(",").slice(0, 8).map(async (raw) => {
+          const n = Number(raw);
+          if (!Number.isFinite(n) || n <= 0) return { size: raw, error: "bad size" };
+          const r = await describe({ ...playerHeaders, Range: `bytes=0-${Math.max(0, Math.floor(n) - 1)}` });
+          return { size: n, status: r.status, bytesRead: r.bytesRead, fetchError: r.fetchError };
+        }))
+        : undefined;
       return sendJson(res, 200, {
         host: (() => { try { return new URL(s.url).host; } catch { return null; } })(),
         mimeType: s.mimeType,
@@ -90,6 +103,7 @@ export default async function handler(req, res) {
         ranged,
         rangedPlain,
         bigRange,
+        sweep,
         plain: await describe({}),
       }, "private, no-store");
     }
