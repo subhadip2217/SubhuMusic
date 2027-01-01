@@ -2,8 +2,7 @@ name: Temporary CI diagnostics
 on:
   workflow_dispatch:
 permissions:
-  contents: read
-  issues: write
+  contents: write
 jobs:
   diagnose:
     runs-on: ubuntu-latest
@@ -29,7 +28,7 @@ jobs:
         run: |
           set -o pipefail
           ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest 2>&1 | tee /tmp/subhumusic-tests.log
-      - name: Publish failure log for the maintainer
+      - name: Publish failure log as a temporary draft release
         if: steps.tests.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,9 +40,13 @@ jobs:
             tail -n 400 /tmp/subhumusic-tests.log
             echo '```'
           } > /tmp/subhumusic-diagnostic.md
-          gh issue create --repo subhadip2217/SubhuMusic \
-            --title 'Temporary CI diagnostics: Android unit tests' \
-            --body-file /tmp/subhumusic-diagnostic.md
+          if gh release view ci-diagnostics >/dev/null 2>&1; then
+            gh release edit ci-diagnostics --notes-file /tmp/subhumusic-diagnostic.md
+          else
+            gh release create ci-diagnostics --draft \
+              --title 'Temporary Android CI diagnostics' \
+              --notes-file /tmp/subhumusic-diagnostic.md
+          fi
       - name: Preserve the test failure
         if: steps.tests.outcome == 'failure'
         run: exit 1
