@@ -1,5 +1,7 @@
 package com.dsann.music.util
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import android.os.Process
@@ -121,7 +123,10 @@ object CrashDiagnostics {
 
     fun lastCrashSummary(context: Context): String {
         val file = crashFile(context)
-        if (!file.isFile) return "No fatal crash has been captured on this install yet."
+        if (!file.isFile) {
+            return historicalExitSummary(context)
+                ?: "No fatal crash or Android-reported process exit has been captured on this install yet."
+        }
         return runCatching {
             file.useLines { lines ->
                 val captured = lines.firstOrNull { it.startsWith("Captured:") }
@@ -148,6 +153,9 @@ object CrashDiagnostics {
             } else {
                 appendLine("No fatal crash has been captured on this install.")
             }
+            appendLine()
+            appendLine("=== Android historical process exits (may include normal exits) ===")
+            appendLine(historicalProcessExitDiagnostics(appContext))
             appendLine()
             appendLine("=== Recent handled errors (messages omitted) ===")
             val savedErrors = synchronized(lock) { errors.toList() }
@@ -180,6 +188,67 @@ object CrashDiagnostics {
             File(diagnosticsDirectory(context), "subhumusic-diagnostics-export.txt").delete()
         }
     }
+
+    private fun historicalExitSummary(context: Context): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching null
+            val latest = manager.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()
+                ?: return@runCatching null
+            "Most recent Android process exit: ${exitReasonName(latest.reason)} at ${formatTimestamp(latest.timestamp)}."
+        }.getOrNull()
+    }
+
+    private fun historicalProcessExitDiagnostics(context: Context): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return "Android historical process-exit records require Android 11 (API 30) or later."
+        }
+        return runCatching {
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching "Activity manager is unavailable."
+            val exits = manager.getHistoricalProcessExitReasons(context.packageName, 0, 5)
+            if (exits.isEmpty()) return@runCatching "No historical process exits are available."
+
+            buildString {
+                exits.forEachIndexed { index, exit ->
+                    appendLine("#${index + 1}: ${exitReasonName(exit.reason)}")
+                    appendLine("Time: ${formatTimestamp(exit.timestamp)}")
+                    appendLine("Process: ${exit.processName}")
+                    appendLine("Status: ${exit.status}; importance: ${exit.importance}")
+                    appendLine("Memory: PSS ${exit.pss} KB; RSS ${exit.rss} KB")
+                    if (!exit.description.isNullOrBlank()) appendLine("Description: ${exit.description}")
+                    val trace = runCatching {
+                        exit.traceInputStream?.bufferedReader(Charsets.UTF_8)?.use {
+                            it.readText().take(40_000)
+                        }
+                    }.getOrNull()
+                    if (!trace.isNullOrBlank()) {
+                        appendLine("Trace:")
+                        appendLine(trace)
+                    }
+                    appendLine()
+                }
+            }
+        }.getOrElse {
+            "Could not read Android process-exit history: ${it.javaClass.simpleName}"
+        }
+    }
+
+    private fun exitReasonName(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_ANR -> "ANR"
+        ApplicationExitInfo.REASON_CRASH -> "Java crash"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "Native crash"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "Low memory"
+        ApplicationExitInfo.REASON_SIGNALED -> "Signal termination"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "Normal app exit"
+        else -> "Other exit (reason $reason)"
+    }
+
+    private fun formatTimestamp(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS 'UTC'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(millis))
 
     private fun persistFatalCrash(context: Context, thread: Thread, throwable: Throwable) {
         if (!isCollectionEnabled(context)) return
@@ -230,10 +299,7 @@ object CrashDiagnostics {
     private fun crashFile(context: Context) =
         File(diagnosticsDirectory(context), "last-crash.txt")
 
-    private fun timestamp(): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS 'UTC'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
+    private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())
 
     private fun redactPotentialSecrets(value: String): String =
         value.replace(
