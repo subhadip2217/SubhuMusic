@@ -81,6 +81,7 @@ export default async function handler(req, res) {
       const withHeaders = await describe(playerHeaders);
       const ranged = await describe({ ...playerHeaders, Range: "bytes=0-2047" });
       const rangedPlain = await describe({ Range: "bytes=0-2047" });
+      const bigRange = await describe({ ...playerHeaders, Range: "bytes=0-3145727" });
       return sendJson(res, 200, {
         host: (() => { try { return new URL(s.url).host; } catch { return null; } })(),
         mimeType: s.mimeType,
@@ -88,6 +89,7 @@ export default async function handler(req, res) {
         withHeaders,
         ranged,
         rangedPlain,
+        bigRange,
         plain: await describe({}),
       }, "private, no-store");
     }
@@ -106,9 +108,10 @@ export default async function handler(req, res) {
       return sendJson(res, 502, { error: `upstream HTTP ${upstream.status}`, host, range: range || null });
     }
 
-    // A ranged upstream answer is passed through as 206 with its Content-Range,
-    // even when the client asked for everything: this response holds one chunk.
-    res.statusCode = upstream.status === 206 ? 206 : 200;
+    // A client that asked for a range gets a 206 with the chunk's Content-Range
+    // (the media element uses it to request the rest). A plain GET gets a 200
+    // carrying the first chunk, flagged as incomplete for the blob preload.
+    res.statusCode = range && upstream.status === 206 ? 206 : 200;
     res.setHeader("Content-Type", upstream.headers.get("content-type") || stream.mimeType || "audio/webm");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Range");
@@ -116,43 +119,31 @@ export default async function handler(req, res) {
     res.setHeader("Accept-Ranges", "bytes");
     const len = upstream.headers.get("content-length");
     const cr = upstream.headers.get("content-range");
-    if (len) res.setHeader("Content-Length", len);
-    if (cr) res.setHeader("Content-Range", cr);
-    // Callers that want the whole file (the blob preload) need to know whether
-    // this body is all of it, or only the first chunk.
-    const total = cr ? Number((/\/(\d+)\s*$/.exec(cr) || [])[1] || 0) : Number(len || 0);
-    const complete = !total || (cr ? upstream.status === 206 && end - start + 1 >= total : true);
-    res.setHeader("X-Audio-Complete", complete ? "1" : "0");
+    if (range && cr) res.setHeader("Content-Range", cr);
+    // A piped body has no length up front, so the blob preload is told this is
+    // a chunk rather than the whole file and leaves the track to the stream.
+    const total = cr ? Number(cr.split("/")[1] || 0) : 0;
+    res.setHeader("X-Audio-Complete", "0");
     res.setHeader("X-Audio-Total", String(total || 0));
     res.setHeader("Cache-Control", "private, max-age=3600");
 
     if (req.method === "HEAD" || !upstream.body) return res.end();
 
-    // Buffer the body instead of piping it.
+    // Stream the chunk instead of reading it whole.
     //
-    // Piping tied the response to the *request*'s close event, and in the
-    // current Node runtime that fires as soon as the (empty) request stream
-    // ends — so the pipe was destroyed while the response was still being
-    // written. The browser saw a truncated body and reported a media error,
-    // which is why deck preloads failed for every video and playback fell back
-    // to tainted CDN URLs (and the Web Audio analyser read silence). An
-    // audio-only stream is a few MB, so holding it in memory is cheap and
-    // removes the whole failure mode.
-    const declared = Number(len || 0);
-    if (declared && declared > 40 * 1024 * 1024) {
-      // Very long audio: keep streaming, but hang the teardown off the
-      // response (client disconnected) rather than the request.
-      const bodyStream = Readable.fromWeb(upstream.body);
-      bodyStream.on("error", () => { try { res.end(); } catch { /* client gone */ } });
-      res.on("close", () => {
-        if (!res.writableEnded) { try { bodyStream.destroy(); } catch { /* noop */ } }
-      });
-      bodyStream.pipe(res);
-      return;
-    }
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    res.setHeader("Content-Length", String(buffer.length));
-    return res.end(buffer);
+    // The body is bounded above (3MB from the requested start), so no track
+    // ever has to fit in memory. A buffered read failed here: an incomplete
+    // 3MB read threw after the headers were sent, so the reply came back
+    // truncated as a 500. Piping just ends the response at whatever the
+    // upstream delivered.
+    const bodyStream = Readable.fromWeb(upstream.body);
+    bodyStream.on("error", () => { try { res.end(); } catch { /* client gone */ } });
+    // Teardown hangs off the response, never the request: with an empty
+    // request body its close event fires immediately and would cut the stream.
+    res.on("close", () => {
+      if (!res.writableEnded) { try { bodyStream.destroy(); } catch { /* noop */ } }
+    });
+    return bodyStream.pipe(res);
   } catch (e) {
     if (!res.headersSent) return sendJson(res, 502, { error: String(e.message || e) });
     try { res.end(); } catch { /* noop */ }
