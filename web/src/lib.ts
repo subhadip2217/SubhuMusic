@@ -774,12 +774,24 @@ function startStreamResolve(key: string, videoId: string, quality: string): Prom
     // lands, so the proxy is only ever a fallback.
     const upgradeToDirect = (entry: CachedStream | null) => {
       if (!entry?.direct) return;
-      if (getCachedStreamUrl(videoId, quality)?.direct) return;
+      const now = getCachedStreamUrl(videoId, quality);
+      // A tainted URL must stay replaceable: only a CORS-readable entry (which
+      // the visualiser can read) may displace it.
+      if (now?.direct && (now.cors || !entry.cors)) return;
       warmOrigin(entry.url);
       cacheStream(key, entry);
     };
     if (serverFirst.kind === "direct" && serverFirst.value) {
       cacheStream(key, serverFirst.value);
+      // Tainted (no CORS) direct URLs play but read as silence in the
+      // analyser. Keep looking for a CORS-readable mirror in the background so
+      // the next preload/play for this video feeds the visualiser.
+      if (!serverFirst.value.cors && !customResolverBase) {
+        void browserResolveStream(videoId)
+          .then((url) => (url ? directFrom(url) : null))
+          .then(upgradeToDirect)
+          .catch(() => null);
+      }
       return serverFirst.value;
     }
     if (serverFirst.kind === "server" && serverFirst.value) {
@@ -828,28 +840,58 @@ export function resolveInstantStream(videoId: string, quality: string): Promise<
  * so when the proxy is known to fail this replaces the cached entry with a
  * direct (or mirror) URL that the media element can load by itself.
  */
-export async function resolveDirectNow(videoId: string, quality: string): Promise<CachedStream | null> {
+export async function resolveDirectNow(
+  videoId: string,
+  quality: string,
+  opts?: { requireCors?: boolean }
+): Promise<CachedStream | null> {
   if (!videoId) return null;
   const key = streamCacheKey(videoId, quality);
+  const cached = getCachedStreamUrl(videoId, quality);
+  // A cached tainted URL is useless when the caller needs analysable media.
+  if (cached?.direct && (cached.cors || !opts?.requireCors)) return cached;
   streamUrlCache.delete(key);
   // Reuse a resolve that is already in flight rather than racing a second one.
   const pending = streamUrlInflight.get(key);
   if (pending) {
     const entry = await pending.catch(() => null);
-    if (entry?.direct) return entry;
+    if (entry?.direct && (entry.cors || !opts?.requireCors)) return entry;
   }
-  try {
-    const url = (await fastDirectResolve(videoId)) || (await browserResolveStream(videoId));
-    if (!url) return null;
-    warmOrigin(url);
-    const cors = await probeCorsSupport(url).catch(() => false);
-    const entry: CachedStream = { url, expiresAt: Date.now() + 5 * 60 * 60 * 1000, direct: true, cors };
-    // Only overwrite what the failed attempt may have re-cached (server entry).
-    if (!getCachedStreamUrl(videoId, quality)?.direct) cacheStream(key, entry);
-    return entry;
-  } catch {
-    return null;
+  const candidates = [fastDirectResolve(videoId), browserResolveStream(videoId)].map((probe) =>
+    probe.then(async (url) => {
+      if (!url) throw new Error("no url");
+      const cors = await probeCorsSupport(url).catch(() => false);
+      return { url, cors };
+    })
+  );
+  // A CORS-readable URL is the only kind the Web Audio analyser can read, so it
+  // is preferred; a tainted one still plays, just with a flat spectrum.
+  const corsFirst = Promise.any(candidates.map((candidate) => candidate.then((result) => {
+    if (!result.cors) throw new Error("tainted");
+    return result;
+  }))).catch(() => null);
+  const anyFirst = Promise.any(candidates).catch(() => null);
+  let chosen = opts?.requireCors
+    ? await corsFirst
+    : await Promise.race([
+      corsFirst,
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+    ]);
+  if (!chosen) {
+    if (opts?.requireCors) return null;
+    chosen = await anyFirst;
   }
+  if (!chosen) return null;
+  warmOrigin(chosen.url);
+  const entry: CachedStream = {
+    url: chosen.url,
+    expiresAt: Date.now() + 5 * 60 * 60 * 1000,
+    direct: true,
+    cors: chosen.cors,
+  };
+  const now = getCachedStreamUrl(videoId, quality);
+  if (!now?.direct || (!now.cors && entry.cors)) cacheStream(key, entry);
+  return entry;
 }
 
 /* ---------- deterministic next-track byte preload ----------
