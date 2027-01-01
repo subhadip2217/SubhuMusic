@@ -306,7 +306,7 @@ function AppMain() {
   const lastAutoAdvanceGenerationRef = useRef<number | null>(null);
   const gestureStartedTrackRef = useRef<string | null>(null);
   const advanceRequestRef = useRef(0);
-  const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS), visualizer: true }));
+  const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...load("sm_settings", DEFAULT_SETTINGS) }));
   const [systemTheme, setSystemTheme] = useState<"Light" | "Dark">(() => window.matchMedia?.("(prefers-color-scheme: light)").matches ? "Light" : "Dark");
   const themeMode = settings.themeMode === "System" ? systemTheme : settings.themeMode;
   const [view, setView] = useState<View>("explore");
@@ -560,10 +560,14 @@ function AppMain() {
     if (!proxySuspectRef.current && proxyFailedRef.current.size >= 2) proxySuspectRef.current = true;
     pushPerf(`proxy refused ${videoId.slice(0, 6)}… → direct`);
   };
-  // Preloads give up on the proxy after two refusals; the play ladder only
-  // skips it for a video that itself failed, so a healthy proxy is never lost.
+  // Preloads give up on the proxy after two refusals when speed is the goal.
+  // With the visualiser on it stays in play: a same-origin stream is the only
+  // audio the analyser can read for certain, so only a per-video refusal (not
+  // a tab-wide suspicion) may skip it.
   const proxyUsable = (videoId?: string) =>
-    !!videoId && !proxySuspectRef.current && !proxyFailedRef.current.has(videoId);
+    !!videoId
+    && !proxyFailedRef.current.has(videoId)
+    && (settings.visualizer || !proxySuspectRef.current);
   const proxyRefusedFor = (videoId?: string) =>
     !!videoId && proxyFailedRef.current.has(videoId);
   // Keep likely first-play choices in the two inactive, mounted audio decks.
@@ -672,7 +676,7 @@ function AppMain() {
   }, []);
 
   /* ---------- persisted state ---------- */
-  useEffect(() => { save("sm_settings", { ...settings, visualizer: true }); setCustomResolver(settings.resolverUrl); }, [settings]);
+  useEffect(() => { save("sm_settings", settings); setCustomResolver(settings.resolverUrl); }, [settings]);
   useEffect(() => { save("sm_favs", favs.map(sanitizeTrack)); }, [favs]);
   useEffect(() => { save("sm_playlists", playlists.map((p) => ({ ...p, tracks: p.tracks.map(sanitizeTrack) }))); }, [playlists]);
   useEffect(() => { save("sm_history", history.slice(0, 200).map((h) => ({ ...h, track: sanitizeTrack(h.track) }))); }, [history]);
@@ -1316,7 +1320,7 @@ function AppMain() {
     const cached = getCachedStreamUrl(track.videoId, qualityRef.current);
     // Never buffer a raw CDN URL into a deck that Web Audio already owns —
     // that deck would play silence. Such decks keep the CORS proxy.
-    const useDirect = !!cached?.direct && (cached.cors || (!settings.visualizer && !deckIsWebAudioRouted(preloader)));
+    const useDirect = !!cached?.direct && (cached.cors || !settings.visualizer);
     if (useDirect && cached && !cached.cors) preloader.removeAttribute("crossorigin");
     else preloader.crossOrigin = "anonymous";
     preloader.volume = volumeRef.current;
@@ -2914,16 +2918,26 @@ function AppMain() {
     // a tainted cross-origin stream reads as pure silence there. So a prepared
     // deck must hold an analysable URL — the same-origin proxy, a blob, or a
     // CORS-readable mirror — otherwise the visualiser dies for that track.
-    void resolveDirectNow(videoId, quality || qualityRef.current, { requireCors: settings.visualizer }).then((entry) => {
+    void resolveDirectNow(videoId, quality || qualityRef.current, { requireCors: settings.visualizer })
+      .then(async (entry) => {
+        if (entry?.direct) return entry;
+        if (!settings.visualizer) return null;
+        // Nothing the analyser can read. Still prepare the deck from the
+        // fastest URL: the analyser detaches and keeps the song audible, so the
+        // transition stays instant and the badge reports the limit honestly.
+        const fallback = await resolveDirectNow(videoId, quality || qualityRef.current).catch(() => null);
+        if (fallback?.direct) pushPerf(`spectrum limited ${videoId.slice(0, 6)}…`);
+        return fallback;
+      })
+      .then((entry) => {
       if (!entry?.direct) {
-        // Nothing analysable exists for this video: leave the deck empty (the
-        // play path still starts it fast) instead of hammering the proxy.
+        // Not even a tainted URL: stop burning the retry budget on this video.
         preloadRetryRef.current.delete(key);
-        pushPerf(`no analysable source ${videoId.slice(0, 6)}…`);
+        pushPerf(`no playable source ${videoId.slice(0, 6)}…`);
         return;
       }
       if (deck === audioRef.current) return;
-      if (!entry.cors && deckIsWebAudioRouted(deck)) { schedulePreloadRetry(key); return; }
+      if (!entry.cors && settings.visualizer && deckIsWebAudioRouted(deck)) { schedulePreloadRetry(key); return; }
       if (entry.cors) deck.crossOrigin = "anonymous";
       else deck.removeAttribute("crossorigin");
       deck.dataset.smPreloadKey = key;
@@ -4440,6 +4454,7 @@ function AppMain() {
           {selectSetting("Lyrics text size", "Change synced and plain lyric line sizes.", settings.lyricsTextSize, ["Small", "Standard", "Large"], (v) => setSettings((s) => ({ ...s, lyricsTextSize: v as Settings["lyricsTextSize"] })))}
           {selectSetting("Lyrics alignment", "Keep original alignment or align lyrics left or centre.", settings.lyricsAlignment, ["Original", "Left", "Center"], (v) => setSettings((s) => ({ ...s, lyricsAlignment: v as Settings["lyricsAlignment"] })))}
           {selectSetting("Lyrics font", "Choose rounded, sans-serif, serif or monospaced lettering.", settings.lyricsFont, ["Rounded", "Sans", "Serif", "Mono"], (v) => setSettings((s) => ({ ...s, lyricsFont: v as Settings["lyricsFont"] })))}
+          {toggleSetting("Visualizer", "Off = play instantly from the fastest source and hide the spectrum. On = prefer audio the visualiser can read.", settings.visualizer, () => setSettings((s) => ({ ...s, visualizer: !s.visualizer })))}
           {selectSetting("Visualizer animation", "Choose bars, wave, ring, pulse or glow.", settings.visualizerStyle, ["Bars", "Wave", "Ring", "Pulse", "Glow"], (v) => setSettings((s) => ({ ...s, visualizerStyle: v as Settings["visualizerStyle"] })))}
           {selectSetting("Visualizer colour", "Use the accent, white, artwork colour or spectrum.", settings.visualizerColor, ["Accent", "White", "Cover", "Spectrum"], (v) => setSettings((s) => ({ ...s, visualizerColor: v as Settings["visualizerColor"] })))}
         </div>
@@ -5075,7 +5090,12 @@ npm start`}</pre>
                     style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as React.CSSProperties}
                     onChange={(e) => { const v = Number(e.target.value); setVolume(v); setMuted(false); if (audioRef.current) { audioRef.current.volume = v; audioRef.current.muted = false; } if (embedModeRef.current) { embedSend("unMute"); embedSend("setVolume", [Math.round(v * 100)]); } }} />
                 </div>
-                <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
+                {!settings.visualizer && (
+                  <button className="visualizer-off" onClick={() => setSettings((s) => ({ ...s, visualizer: true }))}>
+                    <span className="visualizer-dot" /> Visualiser off — tap to show the spectrum
+                  </button>
+                )}
+                {settings.visualizer && <section className={`visualizer-box visualizer-${settings.visualizerStyle.toLowerCase()} visualizer-color-${settings.visualizerColor.toLowerCase()}`} aria-label="Audio visualizer">
                     <div className="visualizer-head">
                       <div className="visualizer-label"><span className={isPlaying ? "visualizer-dot active" : "visualizer-dot"} /> Audio spectrum</div>
                       <div className="visualizer-head-actions">
@@ -5087,7 +5107,7 @@ npm start`}</pre>
                     </div>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />
                     <div className="visualizer-foot"><span>LOW</span><span>MID</span><span>HIGH</span></div>
-                  </section>
+                  </section>}
               </div>
 
               {lyricsOpen && (

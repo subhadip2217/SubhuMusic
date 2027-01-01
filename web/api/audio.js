@@ -57,10 +57,32 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "private, max-age=3600");
 
     if (req.method === "HEAD" || !upstream.body) return res.end();
-    const bodyStream = Readable.fromWeb(upstream.body);
-    bodyStream.on("error", () => { try { res.end(); } catch { /* client already gone */ } });
-    req.on("close", () => { try { bodyStream.destroy(); } catch { /* noop */ } });
-    bodyStream.pipe(res);
+
+    // Buffer the body instead of piping it.
+    //
+    // Piping tied the response to the *request*'s close event, and in the
+    // current Node runtime that fires as soon as the (empty) request stream
+    // ends — so the pipe was destroyed while the response was still being
+    // written. The browser saw a truncated body and reported a media error,
+    // which is why deck preloads failed for every video and playback fell back
+    // to tainted CDN URLs (and the Web Audio analyser read silence). An
+    // audio-only stream is a few MB, so holding it in memory is cheap and
+    // removes the whole failure mode.
+    const declared = Number(len || 0);
+    if (declared && declared > 40 * 1024 * 1024) {
+      // Very long audio: keep streaming, but hang the teardown off the
+      // response (client disconnected) rather than the request.
+      const bodyStream = Readable.fromWeb(upstream.body);
+      bodyStream.on("error", () => { try { res.end(); } catch { /* client gone */ } });
+      res.on("close", () => {
+        if (!res.writableEnded) { try { bodyStream.destroy(); } catch { /* noop */ } }
+      });
+      bodyStream.pipe(res);
+      return;
+    }
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader("Content-Length", String(buffer.length));
+    return res.end(buffer);
   } catch (e) {
     if (!res.headersSent) return sendJson(res, 502, { error: String(e.message || e) });
     try { res.end(); } catch { /* noop */ }
