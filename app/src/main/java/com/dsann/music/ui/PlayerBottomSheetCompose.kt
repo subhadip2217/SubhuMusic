@@ -1625,16 +1625,15 @@ fun PlayerBottomSheetCompose(
                                             (android.view.LayoutInflater.from(viewContext)
                                                 .inflate(com.dsann.music.R.layout.view_video_player, null)
                                                 as androidx.media3.ui.PlayerView).apply {
-                                                player = audioService?.getPlayerInstance()
-                                                useController = true
-                                                controllerShowTimeoutMs = 3000
+                                                player = audioService?.getVideoPlayerInstance()
+                                                useController = false
                                                 resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                                 setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                                                 keepScreenOn = true
                                             }
                                         },
                                         update = { playerView ->
-                                            playerView.player = audioService?.getPlayerInstance()
+                                            playerView.player = audioService?.getVideoPlayerInstance()
                                         },
                                         modifier = Modifier.size(squareVideoSize)
                                     )
@@ -1669,16 +1668,15 @@ fun PlayerBottomSheetCompose(
                                                 (android.view.LayoutInflater.from(viewContext)
                                                 .inflate(com.dsann.music.R.layout.view_video_player, null)
                                                 as androidx.media3.ui.PlayerView).apply {
-                                                player = audioService?.getPlayerInstance()
-                                                useController = true
-                                                controllerShowTimeoutMs = 3000
+                                                player = audioService?.getVideoPlayerInstance()
+                                                useController = false
                                                 resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                                 setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                                                 keepScreenOn = true
                                             }
                                             },
                                             update = { playerView ->
-                                                playerView.player = audioService?.getPlayerInstance()
+                                                playerView.player = audioService?.getVideoPlayerInstance()
                                             },
                                             modifier = Modifier.size(squareVideoSize)
                                         )

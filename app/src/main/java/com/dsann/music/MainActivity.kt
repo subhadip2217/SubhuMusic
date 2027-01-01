@@ -221,6 +221,7 @@ class MainActivity : AppCompatActivity() {
             val topVisualizerAnimateColors by topVisualizerSettings.topVisualizerAnimateColors.collectAsStateWithLifecycle()
             val topVisualizerAnimationSpeed by topVisualizerSettings.topVisualizerAnimationSpeed.collectAsStateWithLifecycle()
             val topVisualizerArtworkBackground by topVisualizerSettings.topVisualizerArtworkBackground.collectAsStateWithLifecycle()
+            val topVisualizerTransparent by topVisualizerSettings.topVisualizerTransparent.collectAsStateWithLifecycle()
             val topVisualizerShowLyrics by topVisualizerSettings.topVisualizerShowLyrics.collectAsStateWithLifecycle()
             val topVisualizerSyncedLyrics by playerViewModel.syncedLyrics.collectAsStateWithLifecycle()
             val topVisualizerPlainLyrics by playerViewModel.plainLyrics.collectAsStateWithLifecycle()
@@ -742,6 +743,7 @@ class MainActivity : AppCompatActivity() {
                                     sizeScale = topVisualizerSize,
                                     animateColors = topVisualizerAnimateColors,
                                     animationSpeed = topVisualizerAnimationSpeed,
+                                    transparentBackground = topVisualizerTransparent,
                                     backgroundTint = if (topVisualizerArtworkBackground) Color(playerBackgroundColor) else null
                                 )
                             }
