@@ -41,7 +41,23 @@ export default async function handler(req, res) {
     // served `Range: bytes=0-2047` returns 206 with real bytes. The browser only
     // sends Range on some media requests, and fetch() never does, so the proxy
     // must add one itself.
-    const upstreamRange = range || "bytes=0-";
+    //
+    // The range is bounded: a function response cannot exceed a few MB, so an
+    // unbounded `bytes=0-` on a long track would be cut off mid-body and the
+    // media element would stop there. A bounded chunk carries Content-Range, so
+    // the element keeps asking for the rest as it plays.
+    const CHUNK = 3 * 1024 * 1024;
+    let start = 0;
+    let end = start + CHUNK - 1;
+    if (range) {
+      const m = /bytes\s*=\s*(\d+)\s*-\s*(\d*)/i.exec(range);
+      if (m) {
+        start = Number(m[1]) || 0;
+        end = start + CHUNK - 1;
+        if (m[2]) end = Math.min(end, Number(m[2]));
+      }
+    }
+    const upstreamRange = `bytes=${start}-${end}`;
     const fetchUpstream = (s) => {
       const headers = { "User-Agent": s.ua, Referer: "https://music.youtube.com/", Range: upstreamRange };
       return fetch(s.url, { headers, redirect: "follow" });
@@ -90,7 +106,9 @@ export default async function handler(req, res) {
       return sendJson(res, 502, { error: `upstream HTTP ${upstream.status}`, host, range: range || null });
     }
 
-    res.statusCode = range ? upstream.status : 200;
+    // A ranged upstream answer is passed through as 206 with its Content-Range,
+    // even when the client asked for everything: this response holds one chunk.
+    res.statusCode = upstream.status === 206 ? 206 : 200;
     res.setHeader("Content-Type", upstream.headers.get("content-type") || stream.mimeType || "audio/webm");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Range");
@@ -99,10 +117,13 @@ export default async function handler(req, res) {
     const len = upstream.headers.get("content-length");
     const cr = upstream.headers.get("content-range");
     if (len) res.setHeader("Content-Length", len);
-    // Content-Range only belongs on a response to a ranged request: the proxy
-    // asks for bytes=0- itself, and forwarding that header on a 200 confuses
-    // the media element.
-    if (cr && range) res.setHeader("Content-Range", cr);
+    if (cr) res.setHeader("Content-Range", cr);
+    // Callers that want the whole file (the blob preload) need to know whether
+    // this body is all of it, or only the first chunk.
+    const total = cr ? Number((/\/(\d+)\s*$/.exec(cr) || [])[1] || 0) : Number(len || 0);
+    const complete = !total || (cr ? upstream.status === 206 && end - start + 1 >= total : true);
+    res.setHeader("X-Audio-Complete", complete ? "1" : "0");
+    res.setHeader("X-Audio-Total", String(total || 0));
     res.setHeader("Cache-Control", "private, max-age=3600");
 
     if (req.method === "HEAD" || !upstream.body) return res.end();

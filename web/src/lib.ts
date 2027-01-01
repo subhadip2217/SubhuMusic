@@ -976,6 +976,11 @@ export function preloadTrackBytes(
         credentials: "omit",
       });
       if (!res.ok || !res.body) return;
+      // The proxy answers in bounded chunks (a function response cannot hold a
+      // whole long track), so a body is only usable as a blob when it is the
+      // complete file. Otherwise the streaming path plays it from the proxy —
+      // still same-origin, so the analyser keeps working.
+      if (res.headers.get("x-audio-complete") !== "1") return;
       // Guard against pathological file sizes (a long video's audio can be
       // tens of MB); the streaming path handles those fine.
       const length = Number(res.headers.get("content-length") || 0);
