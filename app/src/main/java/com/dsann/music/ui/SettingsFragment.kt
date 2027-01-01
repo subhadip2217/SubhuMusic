@@ -128,6 +128,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
@@ -144,6 +145,7 @@ import com.dsann.music.model.PlayerGestureSettings
 import com.dsann.music.R
 import com.dsann.music.ui.player.SleepTimerBottomSheet
 import com.dsann.music.viewmodel.PlayerSharedViewModel
+import com.dsann.music.util.CrashDiagnostics
 import com.dsann.music.service.PlaybackAudioVisualizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -4368,6 +4370,9 @@ private fun FeedbackScreen(navController: androidx.navigation.NavController) {
         App Version: ${BuildConfig.VERSION_NAME}
         """.trimIndent()
     }
+    var collectCrashReports by remember(context) {
+        mutableStateOf(CrashDiagnostics.isCollectionEnabled(context))
+    }
 
     Scaffold(
         topBar = { SettingsDetailTopBar("Feedback & Bug Reports") { navController.popBackStack() } }
@@ -4414,6 +4419,59 @@ private fun FeedbackScreen(navController: androidx.navigation.NavController) {
                 )
             )
 
+            SettingsHeader("Crash Diagnostics")
+            SettingsGroupCard(
+                items = listOf(
+                    {
+                        ListItem(
+                            headlineContent = { Text("Collect crash reports", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = {
+                                Text(
+                                    "Save fatal stack traces and recent search/filter/playback actions on this device only.",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            leadingContent = { Icon(Icons.Rounded.BugReport, null, tint = MaterialTheme.colorScheme.error) },
+                            trailingContent = {
+                                Switch(
+                                    checked = collectCrashReports,
+                                    onCheckedChange = { enabled ->
+                                        collectCrashReports = enabled
+                                        CrashDiagnostics.setCollectionEnabled(context, enabled)
+                                    }
+                                )
+                            },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+                        )
+                    },
+                    {
+                        ListItem(
+                            headlineContent = { Text("Last captured crash", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = {
+                                Text(
+                                    CrashDiagnostics.lastCrashSummary(context),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            leadingContent = { Icon(Icons.Rounded.Description, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+                        )
+                    },
+                    {
+                        ListItem(
+                            headlineContent = { Text("Clear saved diagnostics", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = { Text("Delete the saved crash report and recent action history", style = MaterialTheme.typography.bodyMedium) },
+                            leadingContent = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            modifier = Modifier.clickable {
+                                CrashDiagnostics.clear(context)
+                                (context as? MainActivity)?.showSnackbar("Saved diagnostics cleared", 0)
+                            }
+                        )
+                    }
+                )
+            )
+
             SettingsHeader("Debug Information")
             SettingsGroupCard(
                 items = listOf(
@@ -4433,16 +4491,33 @@ private fun FeedbackScreen(navController: androidx.navigation.NavController) {
                     {
                         ListItem(
                             headlineContent = { Text("Export Logs", style = MaterialTheme.typography.bodyLarge) },
-                            supportingContent = { Text("Share raw debug logs to attach to an issue", style = MaterialTheme.typography.bodyMedium) },
+                            supportingContent = { Text("Attach the saved crash stack trace, recent errors, and search/playback actions", style = MaterialTheme.typography.bodyMedium) },
                             leadingContent = { Icon(Icons.Rounded.Description, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             modifier = Modifier.clickable {
-                                val sendIntent: Intent = Intent().apply {
-                                    action = Intent.ACTION_SEND
-                                    putExtra(Intent.EXTRA_TEXT, debugInfo)
-                                    type = "text/plain"
+                                try {
+                                    val reportFile = CrashDiagnostics.createExportFile(context, debugInfo)
+                                    val reportUri = FileProvider.getUriForFile(
+                                        context,
+                                        "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                        reportFile
+                                    )
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "SubhuMusic crash diagnostics")
+                                        putExtra(Intent.EXTRA_STREAM, reportUri)
+                                        clipData = ClipData.newUri(
+                                            context.contentResolver,
+                                            "SubhuMusic diagnostic report",
+                                            reportUri
+                                        )
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Share crash diagnostics"))
+                                } catch (error: Exception) {
+                                    android.util.Log.e("FeedbackScreen", "Could not export crash diagnostics", error)
+                                    (context as? MainActivity)?.showSnackbar("Could not export diagnostics", 0)
                                 }
-                                context.startActivity(Intent.createChooser(sendIntent, "Export Logs"))
                             }
                         )
                     }
