@@ -320,6 +320,7 @@ function AppMain() {
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [visualizerLive, setVisualizerLive] = useState(false);
+  const [visualizerDiag, setVisualizerDiag] = useState("visualiser off");
   const [visualizerSignal, setVisualizerSignal] = useState(false);
   const visualizerSignalRef = useRef(false);
   const lastVisualizerSignalAtRef = useRef(0);
@@ -828,21 +829,22 @@ function AppMain() {
 
   const ensureAnalyser = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio) return;
+    const diag = (text: string) => setVisualizerDiag(text);
+    if (!audio) return diag("no audio element");
     // The YouTube iframe fallback owns the audio output; nothing in this
     // page can sample it, and building a graph here would only fight it.
-    if (embedModeRef.current) return;
+    if (embedModeRef.current) return diag("youtube embed owns the audio");
     // Keep the media element on its native playback path until it is actually
     // playing. Building/rewiring Web Audio while buffering delays first sound.
     if (audio.paused || audio.ended) {
       setVisualizerLive(false);
-      return;
+      return diag("waiting for playback");
     }
     // The spectrum is only visible in the expanded player or floating player.
     // Do not create an audio graph while the user is listening in the mini player.
     if (!playerOpen && !visualizerPipOpen) {
       if (analyserRef.current) detachAnalyser();
-      return;
+      return diag("open the player to see the spectrum");
     }
     // Skip analyser creation and sampling when the visualizer is disabled.
     // Keep an existing desktop media-source output route alive so turning the
@@ -850,7 +852,7 @@ function AppMain() {
     if (!settings.visualizer) {
       resetMobileCapture();
       if (analyserRef.current) detachAnalyser();
-      return;
+      return diag("visualiser off");
     }
     const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
@@ -876,7 +878,9 @@ function AppMain() {
     // CORS-enabled loads; anything else is tainted and reads as silence.
     if (!captureMode && !sameOrigin && !corsReadable) {
       detachAnalyser();
-      return;
+      let host = "this source";
+      try { host = new URL(srcUrl, window.location.origin).host; } catch { /* opaque source */ }
+      return setVisualizerDiag(`cannot read ${host} (no CORS) — the spectrum needs the proxy or a blob`);
     }
 
     try {
@@ -1065,8 +1069,16 @@ function AppMain() {
       }
 
       const activeContext = ctx;
+      const srcKind = captureMode ? "captured stream"
+        : srcUrl.startsWith("blob:") ? "blob"
+        : sameOrigin ? "proxy"
+        : "cdn (cors)";
+      diag(`analyser on ${srcKind}`);
       void resumeAudioContext(activeContext).then(
-        (running) => setVisualizerLive(running && analyserRef.current === analyser),
+        (running) => {
+          setVisualizerLive(running && analyserRef.current === analyser);
+          if (!running) setVisualizerDiag("audio graph suspended — tap the page");
+        },
         () => setVisualizerLive(false)
       );
     } catch {
@@ -1339,7 +1351,8 @@ function AppMain() {
         if (!entry?.direct) return;
         // Still the registered preload for this track? (no promotion/eviction)
         if (cache.get(key) !== preloader) return;
-        if (!entry.cors && deckIsWebAudioRouted(preloader)) return;
+        // A tainted URL is only acceptable when nothing reads the spectrum.
+        if (!entry.cors && (settings.visualizer || deckIsWebAudioRouted(preloader))) return;
         if (preloader.readyState > 0 || preloader.error) return;
         preloader.dataset.smPreloadKey = key;
         if (entry.cors) preloader.crossOrigin = "anonymous";
@@ -5102,7 +5115,7 @@ npm start`}</pre>
                         <span className={`visualizer-mode ${visualizerLive ? "live" : ""}`}>
                           {visualizerLive ? (isPlaying ? (visualizerSignal ? "LIVE AUDIO" : "WAITING FOR AUDIO") : "SPECTRUM READY") : (isPlaying ? "SOURCE LIMITED" : "STANDBY")}
                         </span>
-                        <span className="visualizer-hint">Real-time audio spectrum</span>
+                        <span className="visualizer-hint">{visualizerDiag}</span>
                       </div>
                     </div>
                     <canvas ref={canvasRef} width={960} height={180} aria-hidden="true" />

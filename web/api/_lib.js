@@ -669,9 +669,12 @@ export async function diagStream(videoId) {
   ]);
 }
 
-export async function resolveStream(videoId, quality = "auto") {
+export async function resolveStream(videoId, quality = "auto", opts = {}) {
   const key = videoId + ":" + quality;
-  const hit = streamCache.get(key);
+  // `fresh` skips the instance cache. googlevideo URLs are bound to the IP that
+  // resolved them and expire quickly, so a cached URL is the first thing to
+  // blame when the byte fetch below comes back 403.
+  const hit = opts.fresh ? null : streamCache.get(key);
   if (hit && hit.expiresAt > Date.now() + 60000) return hit;
 
   // A speculative Range: bytes=0-0 request and the actual <audio> request
