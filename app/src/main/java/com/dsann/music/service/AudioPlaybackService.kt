@@ -3108,13 +3108,14 @@ class AudioPlaybackService : MediaSessionService() {
 
         if (vm.isVideoMode.value) return
         val songId = song.id
-        val position = captureVideoModePosition(vm)
-        val wasPlaying = player.isPlaying
+        var videoSwitchPositionMs = captureVideoModePosition(vm)
+        var shouldResumeAfterVideoSwitch = player.playWhenReady
+        var videoSourceReplacementStarted = false
         isResolvingVideoMode = true
         vm.setLoading(true)
-        // Pause the current audio stream during extraction to avoid overlapping audio and video
-        // downloads. Its original timestamp and play/pause state are restored on the new source.
-        player.pause()
+        // Keep the current audio playing while NewPipe resolves the video URL. This avoids
+        // an audible gap on slow first-time extraction and leaves playback untouched when
+        // the track has no video or extraction fails.
         serviceScope.launch {
             try {
                 val videoOption = withContext(Dispatchers.IO) {
@@ -3127,12 +3128,18 @@ class AudioPlaybackService : MediaSessionService() {
                 }
                 if (videoOption == null) {
                     vm.setLoading(false)
-                    if (wasPlaying) player.play()
                     com.dsann.music.ui.SnackbarController.showMessage(
                         "No video available for this track."
                     )
                     return@launch
                 }
+
+                // Capture the current position after extraction, not before it: audio has
+                // continued playing during the request and the video must join at that point.
+                videoSwitchPositionMs = captureVideoModePosition(vm)
+                shouldResumeAfterVideoSwitch = player.playWhenReady
+                player.pause()
+                videoSourceReplacementStarted = true
 
                 activeVideoCacheVideoId = videoId
                 activeVideoCacheUris = buildSet {
@@ -3159,23 +3166,32 @@ class AudioPlaybackService : MediaSessionService() {
                     loadVideoWithSeparateAudio(
                         videoUrl = videoOption.url,
                         audioUrl = videoOption.audioUrl.orEmpty(),
-                        startPositionMs = position,
-                        autoPlay = wasPlaying,
+                        startPositionMs = videoSwitchPositionMs,
+                        autoPlay = shouldResumeAfterVideoSwitch,
                         videoMimeType = videoOption.mimeType,
                         audioMimeType = videoOption.audioMimeType
                     )
                 } else {
                     loadVideoWithMuxedStream(
                         videoUrl = videoOption.url,
-                        startPositionMs = position,
-                        autoPlay = wasPlaying,
+                        startPositionMs = videoSwitchPositionMs,
+                        autoPlay = shouldResumeAfterVideoSwitch,
                         videoMimeType = videoOption.mimeType
                     )
                 }
             } catch (error: Exception) {
                 vm.setLoading(false)
                 vm.setVideoModeState(false)
-                if (viewModel?.currentSong?.value?.id == songId && wasPlaying) player.play()
+                // If replacing the source failed after audio was stopped, restore the original
+                // audio stream at the latest position and preserve the listener's play/pause choice.
+                if (videoSourceReplacementStarted && viewModel?.currentSong?.value?.id == songId) {
+                    val audioUri = "innertube://$videoId".toUri()
+                    if (shouldResumeAfterVideoSwitch) {
+                        loadAndPlay(audioUri, videoSwitchPositionMs)
+                    } else {
+                        loadAudio(audioUri, videoSwitchPositionMs)
+                    }
+                }
                 Log.w(TAG, "Video mode switch failed for $videoId", error)
                 com.dsann.music.ui.SnackbarController.showMessage(
                     "Could not switch to video. Audio playback remains available."
