@@ -36,7 +36,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -375,7 +374,7 @@ private fun VideoTransportControls(
     onSeek: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var scrubPosition by remember { mutableFloatStateOf<Float?>(null) }
+    var scrubPosition by remember { mutableStateOf<Float?>(null) }
     val safeDuration = durationMs.coerceAtLeast(1L)
     val sliderMax = safeDuration.toFloat()
     val displayedPosition = (scrubPosition ?: positionMs.toFloat()).coerceIn(0f, sliderMax)
