@@ -570,6 +570,110 @@ class AudioPlaybackService : MediaSessionService() {
 
     private var crossfadeAnimator: android.animation.ValueAnimator? = null
 
+    // Video preview runs on its own muted player. The main ExoPlayer remains the audio source
+    // and continues uninterrupted while a video URL resolves or its first frames buffer.
+    private var videoPlayer: ExoPlayer? = null
+    private var activeVideoPlayerSongId: Long? = null
+
+    private val videoSyncRunnable = object : Runnable {
+        override fun run() {
+            val preview = videoPlayer ?: return
+            if (!isPlayerInitialized || viewModel?.isVideoMode?.value != true) {
+                handler.removeCallbacks(this)
+                return
+            }
+            if (preview.playbackState == Player.STATE_READY) {
+                val audioPosition = player.currentPosition.coerceAtLeast(0L)
+                val driftMs = kotlin.math.abs(preview.currentPosition - audioPosition)
+                // Let the video player run freely between corrections; only seek when it has
+                // fallen noticeably behind/ahead, avoiding constant decoder flushes.
+                if (driftMs > 1_200L) preview.seekTo(audioPosition)
+                syncVideoPlayerPlaybackState()
+            }
+            handler.postDelayed(this, 700L)
+        }
+    }
+
+    private val videoPlayerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_BUFFERING) {
+                viewModel?.setLoading(true)
+            } else if (state == Player.STATE_READY) {
+                val preview = videoPlayer ?: return
+                // The audio track has continued during video buffering. Join it at the
+                // current timestamp rather than the older position captured at request time.
+                preview.seekTo(player.currentPosition.coerceAtLeast(0L))
+                syncVideoPlayerPlaybackState()
+                viewModel?.setLoading(false)
+                handler.removeCallbacks(videoSyncRunnable)
+                handler.post(videoSyncRunnable)
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val failedSongId = activeVideoPlayerSongId
+            Log.w(TAG, "Video preview failed; keeping audio playback active", error)
+            handler.post {
+                if (videoPlayer != null && activeVideoPlayerSongId == failedSongId) {
+                    releaseVideoPlayer()
+                    viewModel?.setVideoModeState(false)
+                    viewModel?.setLoading(false)
+                    com.dsann.music.ui.SnackbarController.showMessage(
+                        "Video could not be loaded. Audio playback is still available."
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncVideoPlayerPlaybackState() {
+        val preview = videoPlayer ?: return
+        if (viewModel?.isVideoMode?.value != true) return
+        val audioWantsPlayback = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+        if (audioWantsPlayback && !preview.playWhenReady) {
+            preview.play()
+        } else if (!audioWantsPlayback && preview.playWhenReady) {
+            preview.pause()
+        }
+    }
+
+    private fun getOrCreateVideoPlayer(): ExoPlayer {
+        videoPlayer?.let { return it }
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 8_000,
+                /* maxBufferMs = */ 30_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 500
+            )
+            .build()
+        val sourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+            createCacheDataSourceFactory(applicationContext)
+        )
+        val created = ExoPlayer.Builder(this)
+            .setRenderersFactory(
+                androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+            )
+            .setMediaSourceFactory(sourceFactory)
+            .setLoadControl(loadControl)
+            .build()
+        created.volume = 0f
+        created.addListener(videoPlayerListener)
+        videoPlayer = created
+        return created
+    }
+
+    private fun releaseVideoPlayer() {
+        if (::handler.isInitialized) handler.removeCallbacks(videoSyncRunnable)
+        videoPlayer?.let { preview ->
+            preview.removeListener(videoPlayerListener)
+            preview.release()
+        }
+        videoPlayer = null
+        activeVideoPlayerSongId = null
+    }
+
     private val mainPlayerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             viewModel?.postIsPlaying(isPlaying)
@@ -587,6 +691,7 @@ class AudioPlaybackService : MediaSessionService() {
                 handler.removeCallbacks(progressUpdateRunnable)
             }
             updateWidgetState(isPlaying)
+            syncVideoPlayerPlaybackState()
             if (isPlaying) {
                 ensureCurrentTrackCacheAssets()
                 startCurrentTrackCache()
@@ -651,6 +756,7 @@ class AudioPlaybackService : MediaSessionService() {
             if (state == Player.STATE_ENDED) {
                 handlePlaybackCompleted()
             }
+            syncVideoPlayerPlaybackState()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -669,6 +775,7 @@ class AudioPlaybackService : MediaSessionService() {
 
             if (viewModel?.isVideoMode?.value == true && !videoId.isNullOrBlank()) {
                 val videoPosition = player.currentPosition.coerceAtLeast(0L)
+                releaseVideoPlayer()
                 viewModel?.setVideoModeState(false)
                 viewModel?.setLoading(true)
                 Log.w(TAG, "Video decoder/stream failed for $videoId; restoring audio-only playback", error)
@@ -832,6 +939,14 @@ class AudioPlaybackService : MediaSessionService() {
                     }
                 }
             }
+            // The visual preview belongs to one exact queue item. Release it as soon as
+            // the authoritative audio player moves to another song.
+            activeVideoPlayerSongId?.let { videoSongId ->
+                if (viewModel?.currentSong?.value?.id != videoSongId) {
+                    releaseVideoPlayer()
+                    viewModel?.setVideoModeState(false)
+                }
+            }
             // A user-selected track can replace the current item without changing the
             // playing/paused state, so onIsPlayingChanged is not guaranteed to run.
             cancelCurrentTrackCache()
@@ -990,6 +1105,7 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     fun dismissService() {
+        releaseVideoPlayer()
         player.stop()
         player.clearMediaItems()
         abandonAudioFocus()
@@ -1012,6 +1128,7 @@ class AudioPlaybackService : MediaSessionService() {
         }
         abandonAudioFocus()
         cancelCurrentTrackCache()
+        releaseVideoPlayer()
         PlaybackAudioVisualizer.setPlaying(false)
 
         if (isPlayerInitialized) {
@@ -2932,9 +3049,8 @@ class AudioPlaybackService : MediaSessionService() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("autoplay_enabled", true)
 
     /**
-     * Load a progressive/muxed video stream with an explicit video MIME type. Signed
-     * videoplayback URLs have no useful extension, so the generic audio URL loader may
-     * initialize the first stream incorrectly; this path mirrors the later quality reload.
+     * Load a muted visual preview without replacing the main audio item. This lets the
+     * original audio continue playing while Media3 buffers the video renderer.
      */
     private fun loadVideoWithMuxedStream(
         videoUrl: String,
@@ -2943,30 +3059,7 @@ class AudioPlaybackService : MediaSessionService() {
         videoMimeType: String?
     ) {
         if (!isPlayerInitialized || videoUrl.isBlank()) return
-        val song = viewModel?.currentSong?.value
         val videoUri = videoUrl.toUri()
-
-        cancelCurrentTrackCache()
-        cacheAssetsSongId = null
-        player.pause()
-        player.stop()
-        player.clearMediaItems()
-
-        if (isCrossfading) {
-            nextPlayer?.stop()
-            nextPlayer?.release()
-            nextPlayer = null
-            crossfadeAnimator?.cancel()
-            crossfadeAnimator = null
-            isCrossfading = false
-            crossfadeNextSongStarted = false
-        }
-
-        currentSourceUri = videoUri
-        originalSourceUri = song?.videoId?.let { "innertube://$it".toUri() } ?: videoUri
-        isNextSongPreCached = false
-        pendingSeekPos = -1L
-        shouldAutoPlay = false
         viewModel?.setLoading(true)
 
         try {
@@ -2977,31 +3070,33 @@ class AudioPlaybackService : MediaSessionService() {
                 createCacheDataSourceFactory(applicationContext)
             )
             val source = sourceFactory.createMediaSource(mediaItem)
+            val preview = getOrCreateVideoPlayer()
+            preview.volume = 0f
+            preview.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
+            preview.prepare()
+            preview.playWhenReady = autoPlay
+            if (autoPlay) preview.play() else preview.pause()
 
-            player.volume = currentBaseVolume.coerceIn(0f, 1f)
-            player.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
-            player.prepare()
-            if (autoPlay) {
-                player.play()
-                isPausedByFocusLoss = false
-            }
+            handler.removeCallbacks(videoSyncRunnable)
+            handler.postDelayed(videoSyncRunnable, 700L)
             Log.d(
                 TAG,
-                "Loaded muxed video stream: mime=${videoMimeType ?: "video/mp4"}, " +
-                    "start=${startPositionMs}ms autoPlay=${autoPlay}"
+                "Loaded muted video preview: mime=${videoMimeType ?: "video/mp4"}, " +
+                    "start=${startPositionMs}ms autoPlay=${autoPlay}; audio player left untouched"
             )
         } catch (error: Exception) {
             viewModel?.setLoading(false)
-            Log.e(TAG, "Could not load muxed video stream", error)
+            releaseVideoPlayer()
+            Log.e(TAG, "Could not load muted video preview", error)
             throw error
         }
     }
 
     /**
-     * Play YouTube's adaptive DASH video-only and audio-only streams as one synchronized
-     * Media3 item. This fallback is required for videos where YouTube no longer supplies
-     * progressive/muxed streams.
+     * Adaptive video-only streams are sufficient here: the main audio player is already
+     * supplying the soundtrack, so downloading a second audio stream would waste bandwidth.
      */
+    @Suppress("UNUSED_PARAMETER")
     private fun loadVideoWithSeparateAudio(
         videoUrl: String,
         audioUrl: String,
@@ -3010,72 +3105,12 @@ class AudioPlaybackService : MediaSessionService() {
         videoMimeType: String? = null,
         audioMimeType: String? = null
     ) {
-        if (!isPlayerInitialized || videoUrl.isBlank() || audioUrl.isBlank()) return
-        val song = viewModel?.currentSong?.value
-        val songId = song?.id?.toString().orEmpty()
-        val videoUri = videoUrl.toUri()
-        val audioUri = audioUrl.toUri()
-
-        cancelCurrentTrackCache()
-        cacheAssetsSongId = null
-        player.pause()
-        player.stop()
-        player.clearMediaItems()
-
-        if (isCrossfading) {
-            nextPlayer?.stop()
-            nextPlayer?.release()
-            nextPlayer = null
-            crossfadeAnimator?.cancel()
-            crossfadeAnimator = null
-            isCrossfading = false
-            crossfadeNextSongStarted = false
-        }
-
-        currentSourceUri = videoUri
-        originalSourceUri = song?.videoId?.let { "innertube://$it".toUri() } ?: videoUri
-        isNextSongPreCached = false
-        pendingSeekPos = -1L
-        shouldAutoPlay = false
-        viewModel?.setLoading(true)
-
-        try {
-            val videoItem = buildMediaItem(videoUri).buildUpon()
-                .setMimeType(videoMimeType?.takeIf { it.isNotBlank() } ?: "video/mp4")
-                .build()
-            val audioItem = MediaItem.Builder()
-                .setUri(audioUri)
-                .setMediaId("$songId-audio")
-                .setMimeType(audioMimeType?.takeIf { it.isNotBlank() } ?: "audio/mp4")
-                .build()
-
-            val dataSourceFactory = createCacheDataSourceFactory(applicationContext)
-            val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory)
-            val videoSource = mediaSourceFactory.createMediaSource(videoItem)
-            val audioSource = mediaSourceFactory.createMediaSource(audioItem)
-            val mergedSource = androidx.media3.exoplayer.source.MergingMediaSource(
-                true,
-                videoSource,
-                audioSource
-            )
-
-            player.volume = currentBaseVolume.coerceIn(0f, 1f)
-            player.setMediaSource(mergedSource, startPositionMs.coerceAtLeast(0L))
-            player.prepare()
-            if (autoPlay) {
-                player.play()
-                isPausedByFocusLoss = false
-            }
-            Log.d(
-                TAG,
-                "Loaded adaptive video/audio pair: video=${videoMimeType ?: "video/mp4"}, " +
-                    "audio=${audioMimeType ?: "audio/mp4"}, start=${startPositionMs}ms"
-            )
-        } catch (error: Exception) {
-            viewModel?.setLoading(false)
-            Log.e(TAG, "Could not merge YouTube video/audio streams", error)
-            throw error
-        }
+        loadVideoWithMuxedStream(
+            videoUrl = videoUrl,
+            startPositionMs = startPositionMs,
+            autoPlay = autoPlay,
+            videoMimeType = videoMimeType
+        )
     }
 
     /**
@@ -3093,29 +3128,17 @@ class AudioPlaybackService : MediaSessionService() {
 
         if (!enabled) {
             if (!vm.isVideoMode.value) return
-            val position = captureVideoModePosition(vm)
-            val wasPlaying = player.isPlaying
-            // Stop spending bandwidth on the muxed video while the audio-only source is resolved.
-            player.pause()
+            releaseVideoPlayer()
             vm.setVideoModeState(false)
-            if (wasPlaying) {
-                loadAndPlay("innertube://$videoId".toUri(), position)
-            } else {
-                loadAudio("innertube://$videoId".toUri(), position)
-            }
+            vm.setLoading(false)
             return
         }
 
         if (vm.isVideoMode.value) return
         val songId = song.id
-        var videoSwitchPositionMs = captureVideoModePosition(vm)
-        var shouldResumeAfterVideoSwitch = player.playWhenReady
-        var videoSourceReplacementStarted = false
         isResolvingVideoMode = true
         vm.setLoading(true)
-        // Keep the current audio playing while NewPipe resolves the video URL. This avoids
-        // an audible gap on slow first-time extraction and leaves playback untouched when
-        // the track has no video or extraction fails.
+        // Do not pause, stop or replace the primary audio player while resolving the video.
         serviceScope.launch {
             try {
                 val videoOption = withContext(Dispatchers.IO) {
@@ -3134,18 +3157,12 @@ class AudioPlaybackService : MediaSessionService() {
                     return@launch
                 }
 
-                // Capture the current position after extraction, not before it: audio has
-                // continued playing during the request and the video must join at that point.
-                videoSwitchPositionMs = captureVideoModePosition(vm)
-                shouldResumeAfterVideoSwitch = player.playWhenReady
-                player.pause()
-                videoSourceReplacementStarted = true
-
+                // Audio has continued during extraction; start the video preview at its live position.
+                val startPositionMs = captureVideoModePosition(vm)
+                val shouldAutoPlay = player.playWhenReady
                 activeVideoCacheVideoId = videoId
-                activeVideoCacheUris = buildSet {
-                    add(videoOption.url)
-                    videoOption.audioUrl?.takeIf { it.isNotBlank() }?.let(::add)
-                }
+                activeVideoCacheUris = setOf(videoOption.url)
+                activeVideoPlayerSongId = songId
                 vm.setVideoModeState(true)
                 vm.setVideoPlaybackMetadata(
                     com.dsann.music.viewmodel.VideoPlaybackMetadata(
@@ -3166,35 +3183,26 @@ class AudioPlaybackService : MediaSessionService() {
                     loadVideoWithSeparateAudio(
                         videoUrl = videoOption.url,
                         audioUrl = videoOption.audioUrl.orEmpty(),
-                        startPositionMs = videoSwitchPositionMs,
-                        autoPlay = shouldResumeAfterVideoSwitch,
+                        startPositionMs = startPositionMs,
+                        autoPlay = shouldAutoPlay,
                         videoMimeType = videoOption.mimeType,
                         audioMimeType = videoOption.audioMimeType
                     )
                 } else {
                     loadVideoWithMuxedStream(
                         videoUrl = videoOption.url,
-                        startPositionMs = videoSwitchPositionMs,
-                        autoPlay = shouldResumeAfterVideoSwitch,
+                        startPositionMs = startPositionMs,
+                        autoPlay = shouldAutoPlay,
                         videoMimeType = videoOption.mimeType
                     )
                 }
             } catch (error: Exception) {
+                releaseVideoPlayer()
                 vm.setLoading(false)
                 vm.setVideoModeState(false)
-                // If replacing the source failed after audio was stopped, restore the original
-                // audio stream at the latest position and preserve the listener's play/pause choice.
-                if (videoSourceReplacementStarted && viewModel?.currentSong?.value?.id == songId) {
-                    val audioUri = "innertube://$videoId".toUri()
-                    if (shouldResumeAfterVideoSwitch) {
-                        loadAndPlay(audioUri, videoSwitchPositionMs)
-                    } else {
-                        loadAudio(audioUri, videoSwitchPositionMs)
-                    }
-                }
-                Log.w(TAG, "Video mode switch failed for $videoId", error)
+                Log.w(TAG, "Video preview switch failed for $videoId; audio remains active", error)
                 com.dsann.music.ui.SnackbarController.showMessage(
-                    "Could not switch to video. Audio playback remains available."
+                    "Could not load video. Audio playback continues."
                 )
             } finally {
                 isResolvingVideoMode = false
@@ -3215,25 +3223,20 @@ class AudioPlaybackService : MediaSessionService() {
         val vm = viewModel ?: return
         if (!isPlayerInitialized || !vm.isVideoMode.value || streamUrl.isBlank()) return
         val song = vm.currentSong.value ?: return
-        if (song.videoId.isNullOrBlank()) return
+        val videoId = song.videoId?.takeIf { it.isNotBlank() } ?: return
         val position = captureVideoModePosition(vm)
-        val wasPlaying = player.isPlaying
-        if (activeVideoCacheVideoId != song.videoId) {
-            activeVideoCacheVideoId = song.videoId
+        val shouldAutoPlay = player.playWhenReady
+        if (activeVideoCacheVideoId != videoId) {
+            activeVideoCacheVideoId = videoId
             activeVideoCacheUris = emptySet()
         }
-        activeVideoCacheUris = activeVideoCacheUris + listOfNotNull(
-            streamUrl.takeIf { it.isNotBlank() },
-            audioUrl?.takeIf { it.isNotBlank() }
-        )
-        // Stop the old resolution before loading the new one to avoid overlapping network use.
-        player.pause()
+        activeVideoCacheUris = activeVideoCacheUris + streamUrl
         if (!audioUrl.isNullOrBlank()) {
             loadVideoWithSeparateAudio(
                 videoUrl = streamUrl,
                 audioUrl = audioUrl,
                 startPositionMs = position,
-                autoPlay = wasPlaying,
+                autoPlay = shouldAutoPlay,
                 videoMimeType = videoMimeType,
                 audioMimeType = audioMimeType
             )
@@ -3241,7 +3244,7 @@ class AudioPlaybackService : MediaSessionService() {
             loadVideoWithMuxedStream(
                 videoUrl = streamUrl,
                 startPositionMs = position,
-                autoPlay = wasPlaying,
+                autoPlay = shouldAutoPlay,
                 videoMimeType = videoMimeType
             )
         }
@@ -3256,6 +3259,8 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     fun getPlayerInstance(): ExoPlayer = player
+
+    fun getVideoPlayerInstance(): ExoPlayer? = videoPlayer
 
     inner class LocalBinder : Binder() {
         fun getService(): AudioPlaybackService = this@AudioPlaybackService
