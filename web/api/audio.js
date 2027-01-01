@@ -151,13 +151,27 @@ export default async function handler(req, res) {
     // truncated as a 500. Piping just ends the response at whatever the
     // upstream delivered.
     const bodyStream = Readable.fromWeb(upstream.body);
-    bodyStream.on("error", () => { try { res.end(); } catch { /* client gone */ } });
-    // Teardown hangs off the response, never the request: with an empty
-    // request body its close event fires immediately and would cut the stream.
-    res.on("close", () => {
-      if (!res.writableEnded) { try { bodyStream.destroy(); } catch { /* noop */ } }
+    // Hold the handler until the response settles, and swallow transport errors
+    // on BOTH ends. An unhandled 'error' on `res` (a client that closes early,
+    // which a browser does on every seek) crashed the function after the headers
+    // were sent and surfaced as a bare 500.
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        try { bodyStream.destroy(); } catch { /* already ended */ }
+        resolve();
+      };
+      bodyStream.on("error", done);
+      res.on("error", done);
+      res.on("finish", done);
+      // Teardown hangs off the response, never the request: with an empty
+      // request body its close event fires immediately and would cut the stream.
+      res.on("close", done);
+      try { bodyStream.pipe(res); } catch { done(); }
     });
-    return bodyStream.pipe(res);
+    return;
   } catch (e) {
     if (!res.headersSent) return sendJson(res, 502, { error: String(e.message || e) });
     try { res.end(); } catch { /* noop */ }
