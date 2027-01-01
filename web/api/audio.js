@@ -34,14 +34,49 @@ export default async function handler(req, res) {
         ttl > 30 ? EDGE_CACHE_STREAM : "private, no-store");
     }
 
-    const stream = await resolveStream(videoId, quality);
-    const headers = { "User-Agent": stream.ua, Referer: "https://music.youtube.com/" };
     const range = req.headers.range;
-    if (range) headers.Range = range;
+    const fetchUpstream = (s) => {
+      const headers = { "User-Agent": s.ua, Referer: "https://music.youtube.com/" };
+      if (range) headers.Range = range;
+      return fetch(s.url, { headers, redirect: "follow" });
+    };
 
-    const upstream = await fetch(stream.url, { headers, redirect: "follow" });
+    // ?probe=1 answers "can this deployment actually read the bytes?" without a
+    // browser: it resolves, fetches a slice and reports what came back. The
+    // media element only ever says "error", which hides the real cause.
+    if (params.get("probe") === "1") {
+      const s = await resolveStream(videoId, quality, { fresh: true });
+      const describe = async (headers) => {
+        try {
+          const r = await fetch(s.url, { headers, redirect: "follow", signal: AbortSignal.timeout(20000) });
+          let got = 0;
+          let readError = null;
+          try { got = (await r.arrayBuffer()).byteLength; } catch (e) { readError = String(e.message || e); }
+          return { status: r.status, len: r.headers.get("content-length"), bytesRead: got, readError };
+        } catch (e) { return { fetchError: String(e.message || e) }; }
+      };
+      const withHeaders = await describe({ "User-Agent": s.ua, Referer: "https://music.youtube.com/" });
+      return sendJson(res, 200, {
+        host: (() => { try { return new URL(s.url).host; } catch { return null; } })(),
+        mimeType: s.mimeType,
+        bitrate: s.bitrate,
+        withHeaders,
+        plain: await describe({}),
+      }, "private, no-store");
+    }
+
+    let stream = await resolveStream(videoId, quality);
+    let upstream = await fetchUpstream(stream);
+    if (upstream.status === 403 || upstream.status === 410) {
+      // A cached URL resolved by another instance (different egress IP) is the
+      // usual reason for this. Re-resolve once and try again.
+      stream = await resolveStream(videoId, quality, { fresh: true });
+      upstream = await fetchUpstream(stream);
+    }
     if (!upstream.ok && upstream.status !== 206) {
-      return sendJson(res, 502, { error: `upstream HTTP ${upstream.status}` });
+      let host = null;
+      try { host = new URL(stream.url).host; } catch { /* opaque */ }
+      return sendJson(res, 502, { error: `upstream HTTP ${upstream.status}`, host, range: range || null });
     }
 
     res.statusCode = upstream.status;
