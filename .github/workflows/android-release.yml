@@ -1,9 +1,9 @@
 name: Publish SubhuMusic Android Release
 
-run-name: Publish SubhuMusic ${{ inputs.release_tag || 'v1.8.37' }}
+run-name: Publish SubhuMusic ${{ inputs.release_tag || 'v1.8.38' }}
 
 on:
-  # Publish SubhuMusic Android v1.8.37 when this release workflow is updated on master.
+  # Publish SubhuMusic Android v1.8.38 when this release workflow is updated on master.
   # Keep the release source in sync with the concurrent stream resolver and fast-start player.
   push:
     branches: [master]
@@ -14,7 +14,7 @@ on:
       release_tag:
         description: "New Android release version (for example: v1.8.21)"
         required: true
-        default: v1.8.37
+        default: v1.8.38
         type: string
       source_ref:
         description: "Android source branch, tag, or commit to build"
@@ -31,7 +31,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: subhumusic-android-release-${{ inputs.release_tag || 'v1.8.37' }}
+  group: subhumusic-android-release-${{ inputs.release_tag || 'v1.8.38' }}
   cancel-in-progress: false
 
 jobs:
@@ -50,7 +50,7 @@ jobs:
         id: release-version
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || 'v1.8.37' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v1.8.38' }}
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
@@ -154,9 +154,9 @@ jobs:
       - name: Publish GitHub Release with APK
         uses: softprops/action-gh-release@v3.0.3
         with:
-          tag_name: ${{ inputs.release_tag || 'v1.8.37' }}
+          tag_name: ${{ inputs.release_tag || 'v1.8.38' }}
           target_commitish: ${{ inputs.source_ref || github.sha }}
-          name: SubhuMusic ${{ inputs.release_tag || 'v1.8.37' }}
+          name: SubhuMusic ${{ inputs.release_tag || 'v1.8.38' }}
           prerelease: ${{ inputs.prerelease || false }}
           make_latest: true
           generate_release_notes: true
