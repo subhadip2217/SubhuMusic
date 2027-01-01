@@ -141,6 +141,44 @@ class SearchRankTest {
     }
 
     @Test
+    fun sameTrackReturnedBySongsAndVideosAppearsOnlyOnceAcrossSections() {
+        val topSong = SearchItem.Song(
+            OnlineSong(videoId = "top-track", title = "Sunrise", artist = "Main Artist")
+        )
+        val sharedSong = SearchItem.Song(
+            OnlineSong(videoId = "shared-track", title = "Another Track", artist = "Other Artist")
+        )
+        val sharedVideo = SearchItem.Song(
+            OnlineSong(
+                videoId = "shared-track",
+                title = "Another Track official video",
+                artist = "Other Artist",
+                isVideo = true
+            )
+        )
+
+        val result = SearchRank.rank(
+            "sunrise",
+            listOf(
+                SearchFilter.SONGS to listOf(topSong, sharedSong),
+                SearchFilter.VIDEOS to listOf(sharedVideo)
+            )
+        )
+
+        val itemKeys = result.sections.flatMap { section ->
+            section.items.map { item ->
+                when (item) {
+                    is SearchItem.Song -> "song:${item.song.videoId}"
+                    is SearchItem.Album -> "album:${item.album.browseId}"
+                    is SearchItem.Artist -> "artist:${item.artist.browseId}"
+                    is SearchItem.Playlist -> "playlist:${item.playlist.playlistId}"
+                }
+            }
+        }
+        assertEquals(itemKeys.size, itemKeys.distinct().size)
+    }
+
+    @Test
     fun liveResultsRemainLastWhenMusicResultsExist() {
         val song = SearchItem.Song(OnlineSong("track", "A Day", "Someone Else"))
         val live = SearchItem.Song(OnlineSong("live", "Lofi radio", "Lofi Girl", isVideo = true, isLive = true))
