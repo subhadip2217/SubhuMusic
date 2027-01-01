@@ -1,14 +1,38 @@
 import { Readable } from "node:stream";
-import { resolveStream, sendJson, q } from "./_lib.js";
+import { resolveStream, sendJson, q, EDGE_CACHE_STREAM } from "./_lib.js";
 
 // Ad-free audio proxy: resolves the audio-only stream server-side (same
 // ANDROID/IOS clients as the APK), then streams the bytes to the browser
 // with Range support so seeking works. No video, no ads, no trackers.
+//
+// Three call shapes, all served by this one function so they share its warm
+// resolve cache (a Vercel function instance keeps module state):
+//   ?warm=1              boot the function only (works around cold starts)
+//   ?videoId=..&resolve=1 resolve now, stream later — the prefetch the
+//                        player uses so the <audio> request is a cache hit
+//   ?videoId=..           the real byte stream (Range-aware)
 export default async function handler(req, res) {
   try {
-    const videoId = q(req).get("videoId");
-    const quality = q(req).get("quality") || "auto";
+    const params = q(req);
+    // Warm-up ping: pay the cold start while the user is still browsing.
+    if (params.get("warm") === "1") {
+      res.statusCode = 204;
+      res.setHeader("Cache-Control", "no-store");
+      return res.end();
+    }
+    const videoId = params.get("videoId");
+    const quality = params.get("quality") || "auto";
     if (!videoId) return sendJson(res, 400, { error: "missing videoId" });
+
+    // Resolve-only prefetch: the URL is kept server-side, so the browser's
+    // media request that follows is answered from this cache in a few ms
+    // instead of paying a full InnerTube player round trip on the tap path.
+    if (params.get("resolve") === "1") {
+      const s = await resolveStream(videoId, quality);
+      const ttl = Math.min(240, Math.floor(Math.max(0, s.expiresAt - Date.now()) / 1000) - 60);
+      return sendJson(res, 200, { url: s.url, mimeType: s.mimeType, bitrate: s.bitrate, expiresAt: s.expiresAt },
+        ttl > 30 ? EDGE_CACHE_STREAM : "private, no-store");
+    }
 
     const stream = await resolveStream(videoId, quality);
     const headers = { "User-Agent": stream.ua, Referer: "https://music.youtube.com/" };

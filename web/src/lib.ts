@@ -174,6 +174,13 @@ export function apiStreamUrl(videoId: string, quality: string) {
   return getJson<{ url: string; mimeType?: string }>(`/api/stream-url?videoId=${encodeURIComponent(videoId)}&quality=${quality}`);
 }
 
+// Resolve-only call to the audio proxy itself. It warms that function's own
+// resolve cache, so the <audio> request that follows is a few-millisecond
+// cache hit rather than a cold InnerTube resolve.
+export function apiAudioResolve(videoId: string, quality: string) {
+  return getJson<{ url: string; mimeType?: string }>(`/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${quality}&resolve=1`);
+}
+
 // Browser-side stream resolution.
 //
 // Serverless (Vercel/datacenter) egress is bot-checked by YouTube on every
@@ -375,15 +382,32 @@ async function innertubeAttemptVariant(c: ResolveClient, videoId: string, v: { h
   }
 }
 
+// CORS variants that cannot trigger a preflight ("simple requests"). They are
+// the only ones a cross-origin player POST can normally read a response from,
+// so they are tried first — and the JSON variants (which cost an extra
+// OPTIONS round trip) only run if every simple request came back unreadable.
+const SIMPLE_VARIANTS = RESOLVER_VARIANTS.filter((v) => !v.json);
+const PREFLIGHT_VARIANTS = RESOLVER_VARIANTS.filter((v) => v.json);
+
+function bestVariantResult(results: VariantAttempt[]): VariantAttempt {
+  return (results.find((r) => r.ok) || results.find((r) => r.readable) || results[0]) as VariantAttempt;
+}
+
 async function innertubeAttempt(c: ResolveClient, videoId: string): Promise<ResolveAttemptResult> {
-  // Race all CORS variants in parallel instead of trying them sequentially.
-  // Sequential retries cost up to 4 x 8s = 32s per client before giving up;
-  // parallel variants return the first readable response in ~one RTT.
-  const attempts = RESOLVER_VARIANTS.map((v) => innertubeAttemptVariant(c, videoId, v));
-  // Prefer the first variant that actually resolved a URL; otherwise return
-  // the first readable (non-CORS-blocked) failure for diagnostics.
-  const settled = await Promise.all(attempts);
-  return (settled.find((r) => r.ok) || settled.find((r) => r.readable) || settled[0]) as ResolveAttemptResult;
+  // Resolve in two waves instead of firing all four variants at once. A
+  // speculative prefetch used to cost 4 POSTs per client (6 clients = 24
+  // requests) and several pagefuls of prefetches saturated the browser's
+  // connection pool — which is exactly what pushed the *wanted* track's
+  // resolve behind ~200 other requests and made the next song take seconds.
+  // Wave 1 is the two simple requests; wave 2 only runs on a CORS block.
+  const first = bestVariantResult(await Promise.all(
+    SIMPLE_VARIANTS.map((v) => innertubeAttemptVariant(c, videoId, v))
+  ));
+  if (first.ok || first.readable) return first;
+  const second = bestVariantResult(await Promise.all(
+    PREFLIGHT_VARIANTS.map((v) => innertubeAttemptVariant(c, videoId, v))
+  ));
+  return second.ok || second.readable ? second : first;
 }
 
 // Optional user-hosted resolver (see /resolver in the repo): runs on the
@@ -579,6 +603,64 @@ function cacheStream(key: string, entry: CachedStream): void {
   }
 }
 
+// Speculative warms (a screenful of rows, the next few queue entries) are
+// useful but must never compete with the song the user is switching to.
+// Every resolve costs a few InnerTube requests, so more than two in flight at
+// once only slowed the queue down.
+const SPECULATIVE_CONCURRENCY = 2;
+let activeSpeculative = 0;
+const speculativeQueue: Array<{
+  run: () => Promise<CachedStream | null>;
+  deliver: (value: CachedStream | null) => void;
+}> = [];
+
+function pumpSpeculative(): void {
+  while (activeSpeculative < SPECULATIVE_CONCURRENCY && speculativeQueue.length) {
+    const task = speculativeQueue.shift() as (typeof speculativeQueue)[number];
+    activeSpeculative += 1;
+    let request: Promise<CachedStream | null>;
+    try {
+      request = task.run();
+    } catch {
+      request = Promise.resolve(null);
+    }
+    request
+      .then((value) => task.deliver(value), () => task.deliver(null))
+      .finally(() => {
+        activeSpeculative -= 1;
+        pumpSpeculative();
+      });
+  }
+}
+
+function queueSpeculative(run: () => Promise<CachedStream | null>): Promise<CachedStream | null> {
+  return new Promise((deliver) => {
+    speculativeQueue.push({ run, deliver });
+    pumpSpeculative();
+  });
+}
+
+/**
+ * Boot the playback serverless functions while the user is still browsing.
+ * A cold Vercel start (Node boot + module init) is the single biggest chunk of
+ * the "next song takes seconds" complaint, and it is paid exactly once here
+ * instead of on the first tap.
+ */
+let backendWarmed = false;
+export function warmPlaybackBackend(): void {
+  if (backendWarmed) return;
+  backendWarmed = true;
+  const ping = (url: string) => {
+    try {
+      void fetch(url, { cache: "no-store", credentials: "omit", keepalive: true }).catch(() => null);
+    } catch { /* warm-up is best effort */ }
+  };
+  const run = () => { ping("/api/audio?warm=1"); ping("/api/next?warm=1"); };
+  const idle = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+  if (idle) idle(run, { timeout: 1200 });
+  else window.setTimeout(run, 500);
+}
+
 /** Synchronous cache lookup — the instant-playback hot path. Returns null on miss/expiry. */
 export function getCachedStreamUrl(videoId: string, quality: string): CachedStream | null {
   const hit = streamUrlCache.get(streamCacheKey(videoId, quality));
@@ -601,9 +683,13 @@ export function getCachedStreamUrl(videoId: string, quality: string): CachedStre
 // Speculative prefetch must stay cheap: two proven bot-resistant clients,
 // one request each, raced. If they both fail we escalate to the full
 // six-client browser race inside prefetchStreamUrl, so accuracy is kept
-// without firing ~24 requests per hovered song.
+// without firing a burst of requests per hovered song.
 async function fastDirectResolve(videoId: string): Promise<string | null> {
-  const variant = RESOLVER_VARIANTS.find((v) => v.json) || RESOLVER_VARIANTS[0];
+  // Must be a CORS "simple request" (text/plain): the JSON variant triggers a
+  // preflight that the InnerTube host does not answer for this origin, so
+  // picking it made the fast path fail and fell every play back onto the slow
+  // proxied resolver.
+  const variant = SIMPLE_VARIANTS[0];
   const clients = resolveClients().slice(0, 2);
   try {
     return await Promise.any(clients.map((c) =>
@@ -617,14 +703,27 @@ async function fastDirectResolve(videoId: string): Promise<string | null> {
   }
 }
 
-export function prefetchStreamUrl(videoId: string, quality: string): Promise<CachedStream | null> {
+export function prefetchStreamUrl(videoId: string, quality: string, opts?: { urgent?: boolean }): Promise<CachedStream | null> {
   if (!videoId) return Promise.resolve(null);
-  const key = streamCacheKey(videoId, quality);
   const hit = getCachedStreamUrl(videoId, quality);
   if (hit) return Promise.resolve(hit);
+  const key = streamCacheKey(videoId, quality);
   const pending = streamUrlInflight.get(key);
   if (pending) return pending;
+  // The play path resolves immediately; speculative browsing warms are queued
+  // behind a small concurrency limit so a screenful of prefetches can never
+  // starve the track the user actually tapped.
+  if (opts?.urgent) return startStreamResolve(key, videoId, quality);
+  return queueSpeculative(() => {
+    const cachedNow = getCachedStreamUrl(videoId, quality);
+    if (cachedNow) return Promise.resolve(cachedNow);
+    const nowPending = streamUrlInflight.get(key);
+    if (nowPending) return nowPending;
+    return startStreamResolve(key, videoId, quality);
+  });
+}
 
+function startStreamResolve(key: string, videoId: string, quality: string): Promise<CachedStream | null> {
   const request = (async (): Promise<CachedStream | null> => {
     const directFrom = (url: string | null): Promise<CachedStream | null> =>
       url
@@ -649,7 +748,11 @@ export function prefetchStreamUrl(videoId: string, quality: string): Promise<Cac
           .catch(() => null)
       );
     }
-    const serverAttempt = apiStreamUrl(videoId, quality).then((d) =>
+    // Warm the function that actually streams the bytes (/api/audio) instead
+    // of the sibling /api/stream-url: separate serverless functions keep
+    // separate module state, so resolving through stream-url left the audio
+    // proxy to re-resolve from scratch on the tap path.
+    const serverAttempt = apiAudioResolve(videoId, quality).then((d) =>
       d?.url ? { url: d.url, expiresAt: Date.now() + 5 * 60 * 60 * 1000, direct: false, cors: true, mimeType: d.mimeType } : null
     ).catch(() => null);
 
@@ -700,7 +803,109 @@ export function prefetchStreamUrl(videoId: string, quality: string): Promise<Cac
 
 /** Alias for the play path: cache hit resolves in a microtask, miss resolves via prefetch. */
 export function resolveInstantStream(videoId: string, quality: string): Promise<CachedStream | null> {
-  return prefetchStreamUrl(videoId, quality);
+  return prefetchStreamUrl(videoId, quality, { urgent: true });
+}
+
+/* ---------- deterministic next-track byte preload ----------
+   An <audio preload="auto"> is only a hint: Chrome stops after a cushion and
+   Safari barely buffers an element that is not playing, so the deck that was
+   supposed to make the next track instant is sometimes still empty when the
+   transition happens — which is exactly the multi-second gap. Downloading the
+   bytes into a blob takes the browser's buffering heuristics out of the
+   picture: switching to a blob URL costs zero network. Being same-origin it
+   also keeps Web Audio (the visualizer) working, unlike a raw CDN URL. */
+const blobUrls = new Map<string, string>();
+const blobInflight = new Map<string, AbortController>();
+const BLOB_CACHE_MAX = 2;
+
+/** Blob URL already downloaded for this track, if any (synchronous hot path). */
+export function getPreloadedBlob(videoId: string, quality: string): string | null {
+  return blobUrls.get(streamCacheKey(videoId, quality)) || null;
+}
+
+// Blobs handed to a media element must stay alive while that element may
+// still read them (seeking re-reads the resource), so they are released in
+// small batches instead of immediately — bounded to a few MB of audio.
+const usedBlobs: string[] = [];
+
+/** Throw away a preloaded blob that will not be used (frees its memory now). */
+export function discardPreloadedBlob(videoId: string, quality: string): void {
+  const key = streamCacheKey(videoId, quality);
+  const url = blobUrls.get(key);
+  if (!url) return;
+  blobUrls.delete(key);
+  try { URL.revokeObjectURL(url); } catch { /* already released */ }
+}
+
+/** Drop a blob that has been handed to a media element (it keeps its bytes). */
+export function takePreloadedBlob(videoId: string, quality: string): string | null {
+  const key = streamCacheKey(videoId, quality);
+  const url = blobUrls.get(key) || null;
+  if (!url) return null;
+  blobUrls.delete(key);
+  usedBlobs.push(url);
+  while (usedBlobs.length > 3) {
+    const oldest = usedBlobs.shift();
+    if (oldest) { try { URL.revokeObjectURL(oldest); } catch { /* already released */ } }
+  }
+  return url;
+}
+
+function evictBlob(): void {
+  while (blobUrls.size > BLOB_CACHE_MAX) {
+    const oldest = blobUrls.keys().next().value as string | undefined;
+    if (!oldest) return;
+    const url = blobUrls.get(oldest);
+    blobUrls.delete(oldest);
+    if (url) { try { URL.revokeObjectURL(url); } catch { /* already gone */ } }
+  }
+}
+
+/**
+ * Download a whole track in the background so the next transition needs no
+ * network at all. `shouldStart` is evaluated after `delayMs`; callers use it to
+ * skip the download when the media element is already buffering happily (so
+ * this never doubles bandwidth in the normal case).
+ */
+export function preloadTrackBytes(
+  videoId: string,
+  quality: string,
+  opts: { delayMs?: number; shouldStart?: () => boolean } = {}
+): void {
+  if (!videoId) return;
+  const key = streamCacheKey(videoId, quality);
+  if (blobUrls.has(key) || blobInflight.has(key)) return;
+  const controller = new AbortController();
+  blobInflight.set(key, controller);
+  const finish = () => { if (blobInflight.get(key) === controller) blobInflight.delete(key); };
+  const start = async () => {
+    try {
+      if (opts.shouldStart && !opts.shouldStart()) return;
+      // Same-origin proxy: the only source whose bytes this page may read
+      // (raw googlevideo URLs send no CORS headers, so fetch() can't be used).
+      const res = await fetch(`/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${encodeURIComponent(quality)}`, {
+        signal: controller.signal,
+        credentials: "omit",
+      });
+      if (!res.ok || !res.body) return;
+      // Guard against pathological file sizes (a long video's audio can be
+      // tens of MB); the streaming path handles those fine.
+      const length = Number(res.headers.get("content-length") || 0);
+      if (length > 16 * 1024 * 1024) return;
+      const blob = await res.blob();
+      if (blob.size < 32 * 1024) return; // error page or a stub, not audio
+      if (controller.signal.aborted) return;
+      blobUrls.set(key, URL.createObjectURL(blob));
+      evictBlob();
+    } catch {
+      /* best effort: the streaming path still plays this track */
+    } finally {
+      finish();
+    }
+  };
+  const delay = opts.delayMs ?? 0;
+  if (delay > 0) window.setTimeout(() => { void start(); }, delay);
+  else void start();
 }
 
 export function isSong(item: AnyItem | null | undefined): item is Track {

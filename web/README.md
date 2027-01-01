@@ -46,6 +46,26 @@ here is new, under `web/`.
      proxy first; home resolver, mirrors and the YouTube embed stay as later
      stages, and the mirror CORS probing that used to block playback for
      seconds is gone.
+  4. **Track switches cost nothing.** The queues described above are warmed
+     *ahead* of the transition, and the switch itself is a deck swap that
+     keeps the prepared element's bytes. On top of the deck preload,
+     `preloadTrackBytes` downloads the next track in full when the browser
+     refuses to buffer an idle element (Safari) or stops early (Chrome), so
+     the handoff can play from a `blob:` with zero network — same-origin, so
+     the analyser keeps working. `/api/next` runs its radio and Up-Next
+     requests in parallel, keeps a per-instance LRU and is edge-cached
+     (`s-maxage`), and the Autoplay prefetch starts a track early.
+  5. **Cold starts are paid while browsing.** `warmPlaybackBackend()` boots
+     `/api/audio` and `/api/next` on idle, and prefetching a track calls
+     `/api/audio?videoId=…&resolve=1` (the *same* function that will stream
+     the bytes, so its resolve cache is warm) instead of the sibling
+     `/api/stream-url`, which kept separate module state and forced a second
+     full InnerTube resolve on the tap path. Speculative warms run at most
+     two at a time and always yield to the track the user actually asked
+     for, and each client now resolves with the two CORS *simple* variants
+     first — a pageful of prefetches used to fire ~200 preflighted requests
+     and push the wanted track's resolve to the back of the queue.
+     Add `?perf=1` to log `track switch → sound: Nms` per transition.
 - Diagnostics: `/api/stream-url?videoId=…&diag=1` returns per-client player
   results (status/reason/format counts, no stream URLs). The page
   `?diag=playback` runs every browser-side resolution attempt (InnerTube

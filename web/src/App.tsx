@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnyItem, Collection, DEFAULT_SETTINGS, HistoryEntry, PRESETS, Playlist, Settings, Track,
-  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, getCachedStreamUrl, isCustomResolverConfigured, prefetchStreamUrl, resolveViaCustomResolver, RESOLVER_BUILD, setCustomResolver,
+  apiBrowse, apiHome, apiNext, apiSearch, apiSuggestions, browserResolveDetailed, clientResolveStream, getCachedStreamUrl, discardPreloadedBlob, getPreloadedBlob, isCustomResolverConfigured, prefetchStreamUrl, preloadTrackBytes, resolveViaCustomResolver, takePreloadedBlob, RESOLVER_BUILD, setCustomResolver, warmPlaybackBackend,
   downloadJson, extractDominantColor, fetchLyrics, fmtTime, greeting,
   idbAll, idbDelete, idbPut, isSong, load, parseLocalFile, parseLrc, probeDuration,
   rgba, save, thumbProxyUrl, timeAgo, toTrack,
@@ -515,6 +515,16 @@ function AppMain() {
   // Next-track preload (instant skip/transition): id of the track already
   // seeded into the throwaway preload element, and that element itself.
   const preloadedNextIdRef = useRef<string | null>(null);
+  // Opt-in transition timing (?perf=1 or localStorage.smPerf = "1"): prints
+  // "track switch → sound: Nms" so a slow handoff can be attributed instead
+  // of guessed at.
+  const switchStartedAtRef = useRef(0);
+  const perfDebug = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).has("perf")
+        || window.localStorage.getItem("smPerf") === "1";
+    } catch { return false; }
+  }, []);
   // Keep likely first-play choices in the two inactive, mounted audio decks.
   // Selecting a prepared song promotes that exact element instead of issuing
   // a second request and discarding its existing media buffer.
@@ -605,6 +615,11 @@ function AppMain() {
     };
     audioPlaybackRetryRef.current = window.setInterval(retry, 500);
   }, []);
+
+  // Boot the playback functions once, off the critical path: a cold Vercel
+  // start is the largest single delay on the first (and next) song, and it
+  // costs nothing to pay it while the user is still browsing.
+  useEffect(() => { warmPlaybackBackend(); }, []);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: light)");
@@ -1110,6 +1125,29 @@ function AppMain() {
       delete audio.dataset.smPreloadKey;
       audio.dataset.smActiveTrackId = track.id;
     }
+    // A fully downloaded blob beats even a warm deck: zero network on the
+    // switch, and same-origin so the analyser keeps working. Only used when
+    // the deck has no playable data of its own yet.
+    // readyState only describes the deck's *current* content, so it is only
+    // meaningful when that content is this track's preload.
+    const deckReady = preloaded && audio.readyState >= 2;
+    if (track.videoId && !deckReady) {
+      const blobUrl = getPreloadedBlob(track.videoId, qualityRef.current);
+      if (blobUrl) {
+        takePreloadedBlob(track.videoId, qualityRef.current);
+        audio.pause();
+        audio.crossOrigin = "anonymous";
+        audio.preload = "auto";
+        audio.src = blobUrl;
+        audio.load();
+        preloaded = true;
+        audio.dataset.smActiveTrackId = track.id;
+      }
+    } else if (track.videoId) {
+      // The deck already holds this track's bytes, so the spare download is
+      // dead weight — release it instead of keeping a copy in memory.
+      discardPreloadedBlob(track.videoId, qualityRef.current);
+    }
     return { audio, preloaded };
   }, [resetMobileCapture]);
 
@@ -1143,11 +1181,13 @@ function AppMain() {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
     if (getCachedStreamUrl(track.videoId, qualityRef.current)?.direct) return;
     const token = playbackGenerationRef.current;
-    void prefetchStreamUrl(track.videoId, qualityRef.current).then((entry) => {
+    void prefetchStreamUrl(track.videoId, qualityRef.current, { urgent: true }).then((entry) => {
       if (!entry?.direct) return;
       if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id) return;
       if (!entry.cors && deckIsWebAudioRouted(audio)) return;
-      if (audio.readyState >= 3 || audio.currentTime > 0.25) return;
+      // Once the proxy has delivered any data, leave it alone: swapping src
+      // restarts the fetch and pushes first sound later, not earlier.
+      if (audio.readyState > 0 || audio.currentTime > 0) return;
       if (audio.src === entry.url) return;
       if (entry.cors) audio.crossOrigin = "anonymous";
       else audio.removeAttribute("crossorigin");
@@ -1193,6 +1233,31 @@ function AppMain() {
     preloader.src = useDirect && cached ? cached.url : "/api/audio?videoId=" + encodeURIComponent(track.videoId) + "&quality=" + qualityRef.current;
     cache.set(key, preloader);
     preloader.load();
+    if (!useDirect) {
+      // The proxy URL above means "pay a Vercel round trip before any byte
+      // arrives". Resolve in parallel and, if a direct CDN URL lands before
+      // this deck has buffered anything, repoint the preload at the CDN so
+      // the transition itself needs no proxy hop at all.
+      void prefetchStreamUrl(track.videoId, qualityRef.current, { urgent: true }).then((entry) => {
+        if (!entry?.direct) return;
+        // Still the registered preload for this track? (no promotion/eviction)
+        if (cache.get(key) !== preloader) return;
+        if (!entry.cors && deckIsWebAudioRouted(preloader)) return;
+        if (preloader.readyState > 0 || preloader.error) return;
+        preloader.dataset.smPreloadKey = key;
+        if (entry.cors) preloader.crossOrigin = "anonymous";
+        else preloader.removeAttribute("crossorigin");
+        preloader.src = entry.url;
+        preloader.load();
+      }).catch(() => null);
+    }
+    // Belt and braces for browsers that refuse to buffer an idle element
+    // (Safari) or stop early (Chrome): if the deck still has no playable data
+    // shortly after, download the whole track so the switch needs no network.
+    preloadTrackBytes(track.videoId, qualityRef.current, {
+      delayMs: 2500,
+      shouldStart: () => cache.get(key) === preloader && !preloader.error && preloader.readyState < 2,
+    });
     return true;
   }, [deckIsWebAudioRouted]);
 
@@ -1325,6 +1390,7 @@ function AppMain() {
   // current-track effect can lose transient user activation on mobile browsers.
   const startTrackImmediately = useCallback((track: Track, index: number) => {
     const selected = resolveLocal(track);
+    switchStartedAtRef.current = performance.now();
     const previousId = currentRef.current?.id;
 
     // Keep a live YouTube fallback player alive across track changes. Recreating
@@ -1735,7 +1801,10 @@ function AppMain() {
   useEffect(() => {
     if (!settings.autoPlay || !current || current.source !== "online" || !current.videoId) return;
     const index = qIndexRef.current;
-    if (index < queueRef.current.length - 1) return;
+    // Start one track early. Waiting until the very last queued track meant a
+    // short final track could end before the recommendation request returned,
+    // and the transition then waited ~2s on the network.
+    if (index < queueRef.current.length - 2) return;
     const sourceId = current.id;
     let active = true;
     void fetchAutoNext(current).then((items) => {
@@ -1751,8 +1820,16 @@ function AppMain() {
       const nextQueue = [...previous, ...additions];
       queueRef.current = nextQueue;
       setQueue(nextQueue);
+      // Buffer the first pick while the current song is still playing, so the
+      // autoplay transition is a zero-wait deck swap like a queued album.
+      const upcoming = additions[0];
+      if (upcoming && upcoming.id !== currentRef.current?.id) {
+        preloadedNextIdRef.current = null;
+        warmTrackStream(upcoming, true);
+      }
     });
     return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, current?.source, current?.videoId, settings.autoPlay, fetchAutoNext, resolveLocal]);
 
   // Turning Autoplay off removes only recommendations it added; manually
@@ -2391,7 +2468,9 @@ function AppMain() {
   // 2) If a deck is free, also buffer bytes in it for a true zero-wait start.
   //    When both decks are busy we skip byte buffering (never evict) and
   //    rely on the warm URL cache, which is still instant.
-  const warmTrackStream = (track: Track) => {
+  // `urgent` marks the interact/next-track warms (the ones a tap will need
+  // right now); bulk screenful warms stay queued behind them.
+  const warmTrackStream = (track: Track, urgent = false) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
     const key = qualityRef.current + ":" + track.videoId;
     const now = Date.now();
@@ -2402,7 +2481,7 @@ function AppMain() {
       const oldest = warmedStreamAtRef.current.keys().next().value;
       if (oldest) warmedStreamAtRef.current.delete(oldest);
     }
-    void prefetchStreamUrl(track.videoId, qualityRef.current).catch(() => null);
+    void prefetchStreamUrl(track.videoId, qualityRef.current, { urgent }).catch(() => null);
     primeTrackAudio(track);
   };
 
@@ -2411,7 +2490,7 @@ function AppMain() {
   const warmNextResolve = () => {
     if (embedModeRef.current) return;
     const next = findNextPlaybackTrack();
-    if (next) warmTrackStream(next);
+    if (next) warmTrackStream(next, true);
   };
 
   const preloadNextTrack = () => {
@@ -2426,7 +2505,7 @@ function AppMain() {
     preloadedNextIdRef.current = next.id;
     // warmTrackStream also starts a bounded browser-side media preload, so
     // the next track follows the exact same fast path as first-play choices.
-    warmTrackStream(resolved);
+    warmTrackStream(resolved, true);
   };
 
   // Prime the next queue item immediately after a song is selected. This
@@ -2436,7 +2515,7 @@ function AppMain() {
     if (!current || !playIntentRef.current) return;
     const next = findNextPlaybackTrack();
     if (!next) return;
-    warmTrackStream(next);
+    warmTrackStream(next, true);
     preloadNextTrack();
     // Also warm the URLs (not the bytes) of the next few queue entries.
     // URL resolution for an upcoming track costs one small fetch and is
@@ -2578,6 +2657,19 @@ function AppMain() {
     } catch { /* Media Session is optional */ }
     ensureAnalyser();
     void resumeAudioContext();
+    if (perfDebug && switchStartedAtRef.current) {
+      const ms = Math.round(performance.now() - switchStartedAtRef.current);
+      switchStartedAtRef.current = 0;
+      let source = "proxy";
+      try {
+        const src = audioRef.current?.currentSrc || "";
+        if (src.startsWith("blob:")) source = "preloaded bytes";
+        else if (!src.startsWith(location.origin)) source = "direct CDN";
+        else if (src.includes("/api/audio")) source = "proxy";
+      } catch { /* diagnostics only */ }
+      // eslint-disable-next-line no-console
+      console.info(`[SubhuMusic] track switch → sound: ${ms}ms (${source})`);
+    }
     warmNextResolve();
     if (settings.sleepDefault > 0 && !defaultSleepAppliedRef.current) {
       defaultSleepAppliedRef.current = true;
@@ -2602,6 +2694,18 @@ function AppMain() {
     // must not interfere with it.
     if (embedModeRef.current) return;
     clearEmbedWatchdog();
+    // A blob source can fail if its object URL was released while the element
+    // still referenced it. Recover through the proxy immediately rather than
+    // walking the mirror/embed ladder.
+    if (a.currentSrc.startsWith("blob:") && cur.source === "online" && cur.videoId) {
+      a.crossOrigin = "anonymous";
+      a.src = `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${settings.quality}`;
+      a.load();
+      if (playIntentRef.current) a.play().catch(() => { /* retry loop owns failures */ });
+      retryAudioPlayback(cur.id);
+      armEmbedWatchdog(cur.videoId);
+      return;
+    }
     if (directCorsAttemptRef.current && !directNoCorsTriedRef.current && directAudioUrlRef.current) {
       directCorsAttemptRef.current = false;
       directNoCorsTriedRef.current = true;
@@ -2633,7 +2737,7 @@ function AppMain() {
         if (playIntentRef.current) a.play().catch(() => { /* next stage owns failures */ });
         retryAudioPlayback(cur.id);
         armEmbedWatchdog(cur.videoId);
-        void prefetchStreamUrl(cur.videoId, settings.quality).catch(() => null);
+        void prefetchStreamUrl(cur.videoId, settings.quality, { urgent: true }).catch(() => null);
         return;
       }
       const playDirect = (url: string) => {
@@ -3612,9 +3716,9 @@ function AppMain() {
         ) : null}
         <div className="row-art">{t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={22} /></div>} /> : <div className="fallback"><Ic n="note" s={22} /></div>}</div>
         <button className="row-meta"
-          onPointerEnter={() => warmTrackStream(t)}
-          onPointerDown={() => warmTrackStream(t)}
-          onFocus={() => warmTrackStream(t)}
+          onPointerEnter={() => warmTrackStream(t, true)}
+          onPointerDown={() => warmTrackStream(t, true)}
+          onFocus={() => warmTrackStream(t, true)}
           onClick={() => playTracks(list, typeof index === "number" ? index : Math.max(0, list.findIndex((x) => x.id === t.id)))}
           style={{ textAlign: "left" }}>
           <div className="row-title">{t.title}{t.explicit ? <span className="explicit-badge">E</span> : null}</div>
@@ -3646,9 +3750,9 @@ function AppMain() {
 
   const renderSongCard = ({ t, context, key }: { t: Track; context: Track[]; key?: string | number }) => (
     <button key={key} className="card"
-      onPointerEnter={() => warmTrackStream(t)}
-      onPointerDown={() => warmTrackStream(t)}
-      onFocus={() => warmTrackStream(t)}
+      onPointerEnter={() => warmTrackStream(t, true)}
+      onPointerDown={() => warmTrackStream(t, true)}
+      onFocus={() => warmTrackStream(t, true)}
       onClick={() => playTracks(context, Math.max(0, context.findIndex((x) => x.id === t.id)))}>
       <div className="card-art">
         {t.thumbnail ? <Thumb src={t.thumbnail} fallback={<div className="fallback"><Ic n="note" s={44} /></div>} /> : <div className="fallback"><Ic n="note" s={44} /></div>}
