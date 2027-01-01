@@ -100,8 +100,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.zIndex
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dsann.music.MainActivity
 import com.dsann.music.R
@@ -111,13 +109,16 @@ import com.dsann.music.ui.player.ArtworkPager
 import com.dsann.music.ui.player.DsmCoverShapes
 import com.dsann.music.ui.player.FullPlayerScreen
 import com.dsann.music.ui.player.PlayerUiState
+import com.dsann.music.ui.player.SubhuVideoPlayerScreen
 import com.dsann.music.ui.theme.observeKey
 import com.dsann.music.viewmodel.PlayerSharedViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sign
@@ -715,48 +716,6 @@ fun Modifier.miniPlayerDismissHorizontalGesture(
     }
 }
 
-@Composable
-private fun androidx.compose.foundation.layout.BoxScope.VideoOverlayControls(
-    qualityLabel: String?,
-    qualityEnabled: Boolean,
-    onOpenQuality: () -> Unit,
-    onToggleFullscreen: () -> Unit,
-    fullscreen: Boolean
-) {
-    Row(
-        modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = Color.Black.copy(alpha = 0.62f)
-        ) {
-            IconButton(onClick = onOpenQuality, enabled = qualityEnabled) {
-                Text(
-                    text = "⚙",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-        Surface(
-            shape = CircleShape,
-            color = Color.Black.copy(alpha = 0.62f)
-        ) {
-            IconButton(onClick = onToggleFullscreen) {
-                Text(
-                    text = if (fullscreen) "⛶" else "⛶",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-    }
-}
-
 // ==========================================
 // 7. STEP 7: THE MASTER ASSEMBLY CONTAINER
 // ==========================================
@@ -802,31 +761,40 @@ fun PlayerBottomSheetCompose(
         var selectedVideoQuality by remember { mutableStateOf<String?>(null) }
         var videoQualityLoading by remember { mutableStateOf(false) }
         var showVideoQualityDialog by remember { mutableStateOf(false) }
-        var isVideoFullscreen by remember { mutableStateOf(false) }
 
         LaunchedEffect(isVideoMode, currentSong?.videoId) {
             val videoId = currentSong?.videoId
+            val songAtRequest = currentSong
             if (!isVideoMode || videoId.isNullOrBlank()) {
                 videoQualityOptions = emptyList()
                 selectedVideoQuality = null
+                videoQualityLoading = false
                 showVideoQualityDialog = false
-                isVideoFullscreen = false
             } else {
                 videoQualityLoading = true
                 try {
-                    val options = com.dsann.music.data.innertube.NewPipeStreamExtractor
-                        .getVideoStreamOptions(videoId)
+                    // Stream extraction is blocking network work. Keep it off the main thread and
+                    // let LaunchedEffect cancellation discard stale responses after a track change.
+                    val options = withContext(Dispatchers.IO) {
+                        com.dsann.music.data.innertube.NewPipeStreamExtractor
+                            .getVideoStreamOptions(videoId)
+                    }
+                    if (viewModel.currentSong.value?.videoId != videoId ||
+                        !viewModel.isVideoMode.value
+                    ) {
+                        return@LaunchedEffect
+                    }
                     videoQualityOptions = options
                     val defaultVideoOption = com.dsann.music.data.innertube.NewPipeStreamExtractor
                         .dataSaverVideoOption(options)
                     selectedVideoQuality = defaultVideoOption?.label
-                    if (isVideoMode && defaultVideoOption != null) {
+                    if (defaultVideoOption != null) {
                         viewModel.setVideoPlaybackMetadata(
                             com.dsann.music.viewmodel.VideoPlaybackMetadata(
                                 title = defaultVideoOption.videoTitle?.takeIf { it.isNotBlank() }
-                                    ?: currentSong?.title.orEmpty(),
+                                    ?: songAtRequest?.title.orEmpty(),
                                 uploader = defaultVideoOption.videoUploader?.takeIf { it.isNotBlank() }
-                                    ?: currentSong?.artist.orEmpty(),
+                                    ?: songAtRequest?.artist.orEmpty(),
                                 durationMs = defaultVideoOption.durationMs,
                                 resolution = defaultVideoOption.label,
                                 mimeType = defaultVideoOption.mimeType,
@@ -839,10 +807,16 @@ fun PlayerBottomSheetCompose(
                             )
                         )
                     }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
                 } catch (_: Exception) {
-                    videoQualityOptions = emptyList()
+                    if (viewModel.currentSong.value?.videoId == videoId) {
+                        videoQualityOptions = emptyList()
+                    }
                 } finally {
-                    videoQualityLoading = false
+                    if (viewModel.currentSong.value?.videoId == videoId && viewModel.isVideoMode.value) {
+                        videoQualityLoading = false
+                    }
                 }
             }
         }
@@ -1613,85 +1587,6 @@ fun PlayerBottomSheetCompose(
                             !isLyricsModeEnabled &&
                             !isQueueExpanded
                         ) {
-                            Box(Modifier.fillMaxSize()) {
-                                if (!isVideoFullscreen) {
-                                    BoxWithConstraints(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        val squareVideoSize = minOf(maxWidth, maxHeight)
-                                        androidx.compose.ui.viewinterop.AndroidView(
-                                        factory = { viewContext ->
-                                            (android.view.LayoutInflater.from(viewContext)
-                                                .inflate(com.dsann.music.R.layout.view_video_player, null)
-                                                as androidx.media3.ui.PlayerView).apply {
-                                                player = audioService?.getVideoPlayerInstance()
-                                                useController = false
-                                                resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                                setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                                                keepScreenOn = true
-                                            }
-                                        },
-                                        update = { playerView ->
-                                            playerView.player = audioService?.getVideoPlayerInstance()
-                                        },
-                                        modifier = Modifier.size(squareVideoSize)
-                                    )
-                                    }
-                                }
-                                VideoOverlayControls(
-                                    qualityLabel = selectedVideoQuality,
-                                    qualityEnabled = videoQualityOptions.isNotEmpty() && !videoQualityLoading,
-                                    onOpenQuality = { showVideoQualityDialog = true },
-                                    onToggleFullscreen = { isVideoFullscreen = !isVideoFullscreen },
-                                    fullscreen = false
-                                )
-                            }
-
-                            if (isVideoFullscreen) {
-                                Dialog(
-                                    onDismissRequest = { isVideoFullscreen = false },
-                                    properties = DialogProperties(usePlatformDefaultWidth = false)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(Color.Black)
-                                    ) {
-                                        BoxWithConstraints(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        val squareVideoSize = minOf(maxWidth, maxHeight)
-                                        androidx.compose.ui.viewinterop.AndroidView(
-                                            factory = { viewContext ->
-                                                (android.view.LayoutInflater.from(viewContext)
-                                                .inflate(com.dsann.music.R.layout.view_video_player, null)
-                                                as androidx.media3.ui.PlayerView).apply {
-                                                player = audioService?.getVideoPlayerInstance()
-                                                useController = false
-                                                resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                                setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                                                keepScreenOn = true
-                                            }
-                                            },
-                                            update = { playerView ->
-                                                playerView.player = audioService?.getVideoPlayerInstance()
-                                            },
-                                            modifier = Modifier.size(squareVideoSize)
-                                        )
-                                    }
-                                        VideoOverlayControls(
-                                            qualityLabel = selectedVideoQuality,
-                                            qualityEnabled = videoQualityOptions.isNotEmpty() && !videoQualityLoading,
-                                            onOpenQuality = { showVideoQualityDialog = true },
-                                            onToggleFullscreen = { isVideoFullscreen = false },
-                                            fullscreen = true
-                                        )
-                                    }
-                                }
-                            }
-
                             if (showVideoQualityDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showVideoQualityDialog = false },
@@ -1775,6 +1670,34 @@ fun PlayerBottomSheetCompose(
                     }
                 }
             }
+        }
+
+        // Video gets its own full-screen surface instead of being clipped into the artwork pager.
+        // The quality dialog remains owned by the player so quality changes keep the same metadata
+        // and audio continuation behaviour as the rest of the app.
+        if (
+            isVideoMode &&
+            audioService != null &&
+            isPlayerFullyExpanded &&
+            !isLyricsModeEnabled &&
+            !isQueueExpanded
+        ) {
+            SubhuVideoPlayerScreen(
+                player = audioService?.getVideoPlayerInstance(),
+                title = displaySong?.title?.takeIf { it.isNotBlank() }
+                    ?: currentSong?.title.orEmpty(),
+                qualityLabel = selectedVideoQuality ?: videoPlaybackMetadata?.resolution,
+                qualityEnabled = videoQualityOptions.isNotEmpty() && !videoQualityLoading,
+                isAudioPlaying = isPlaying,
+                fallbackDurationMs = videoPlaybackMetadata?.durationMs?.takeIf { it > 0L }
+                    ?: duration.toLong(),
+                window = activity.window,
+                onClose = { audioService?.setVideoMode(false) },
+                onPlayPause = { viewModel.toggleAudio() },
+                onSeek = { viewModel.seekTo(it) },
+                onOpenQuality = { showVideoQualityDialog = true },
+                modifier = Modifier.fillMaxSize().zIndex(40f)
+            )
         }
 
         // Global Dynamic Snackbar

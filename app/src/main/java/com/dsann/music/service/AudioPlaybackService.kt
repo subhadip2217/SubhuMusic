@@ -574,6 +574,7 @@ class AudioPlaybackService : MediaSessionService() {
     // and continues uninterrupted while a video URL resolves or its first frames buffer.
     private var videoPlayer: ExoPlayer? = null
     private var activeVideoPlayerSongId: Long? = null
+    private var lastVideoSeekAtMs = 0L
 
     private val videoSyncRunnable = object : Runnable {
         override fun run() {
@@ -585,9 +586,13 @@ class AudioPlaybackService : MediaSessionService() {
             if (preview.playbackState == Player.STATE_READY) {
                 val audioPosition = player.currentPosition.coerceAtLeast(0L)
                 val driftMs = kotlin.math.abs(preview.currentPosition - audioPosition)
-                // Let the video player run freely between corrections; only seek when it has
-                // fallen noticeably behind/ahead, avoiding constant decoder flushes.
-                if (driftMs > 1_200L) preview.seekTo(audioPosition)
+                // Let the video run freely between corrections. A cooldown prevents the old
+                // every-700ms seek loop from repeatedly flushing the decoder and causing stutter.
+                val now = System.currentTimeMillis()
+                if (driftMs > 1_500L && now - lastVideoSeekAtMs > 2_500L) {
+                    preview.seekTo(audioPosition)
+                    lastVideoSeekAtMs = now
+                }
                 syncVideoPlayerPlaybackState()
             }
             handler.postDelayed(this, 700L)
@@ -600,9 +605,13 @@ class AudioPlaybackService : MediaSessionService() {
                 viewModel?.setLoading(true)
             } else if (state == Player.STATE_READY) {
                 val preview = videoPlayer ?: return
-                // The audio track has continued during video buffering. Join it at the
-                // current timestamp rather than the older position captured at request time.
-                preview.seekTo(player.currentPosition.coerceAtLeast(0L))
+                // The audio track has continued during video buffering. Join it at the current
+                // timestamp, but avoid a redundant seek when both players are already aligned.
+                val audioPosition = player.currentPosition.coerceAtLeast(0L)
+                if (kotlin.math.abs(preview.currentPosition - audioPosition) > 250L) {
+                    preview.seekTo(audioPosition)
+                    lastVideoSeekAtMs = System.currentTimeMillis()
+                }
                 syncVideoPlayerPlaybackState()
                 viewModel?.setLoading(false)
                 handler.removeCallbacks(videoSyncRunnable)
@@ -630,7 +639,10 @@ class AudioPlaybackService : MediaSessionService() {
         val preview = videoPlayer ?: return
         if (viewModel?.isVideoMode?.value != true) return
         // Follow app-wide playback speed while the audio player remains the source of truth.
-        preview.playbackParameters = player.playbackParameters
+        // Avoid assigning an unchanged parameter object on every sync tick.
+        if (preview.playbackParameters != player.playbackParameters) {
+            preview.playbackParameters = player.playbackParameters
+        }
         val audioWantsPlayback = player.playWhenReady && player.playbackState != Player.STATE_ENDED
         if (audioWantsPlayback && !preview.playWhenReady) {
             preview.play()
@@ -680,6 +692,7 @@ class AudioPlaybackService : MediaSessionService() {
         }
         videoPlayer = null
         activeVideoPlayerSongId = null
+        lastVideoSeekAtMs = 0L
     }
 
     private val mainPlayerListener = object : Player.Listener {
@@ -1930,7 +1943,7 @@ class AudioPlaybackService : MediaSessionService() {
                 return
             }
         }
-        if (!player.isPlaying) {
+        if (!player.playWhenReady) {
             player.play()
             if (isCrossfading) {
                 nextPlayer?.play()
@@ -1938,6 +1951,12 @@ class AudioPlaybackService : MediaSessionService() {
             }
             isPausedByFocusLoss = false
         }
+        syncVideoPlayerPlaybackState()
+    }
+
+    fun togglePlayback() {
+        if (!isPlayerInitialized) return
+        if (player.playWhenReady) pause() else play()
     }
 
     fun pause() {
@@ -1945,7 +1964,7 @@ class AudioPlaybackService : MediaSessionService() {
             pendingServiceActions.add(ACTION_PAUSE)
             return
         }
-        if (player.isPlaying) {
+        if (player.playWhenReady) {
             player.pause()
             if (isCrossfading) {
                 nextPlayer?.pause()
@@ -1953,6 +1972,7 @@ class AudioPlaybackService : MediaSessionService() {
             }
             com.dsann.music.util.PlaybackStateManager.savePosition(applicationContext, player.currentPosition)
         }
+        syncVideoPlayerPlaybackState()
     }
 
     fun setShuffleModeEnabled(enabled: Boolean) {
@@ -1982,7 +2002,20 @@ class AudioPlaybackService : MediaSessionService() {
             pendingSeekToPosition = position.toLong()
             return
         }
-        player.seekTo(position.toLong())
+        val targetPosition = position.toLong().coerceAtLeast(0L)
+        player.seekTo(targetPosition)
+        // The preview is muted, but it must follow explicit seeks immediately rather than waiting
+        // for the periodic drift correction (which can otherwise look like a frozen video).
+        if (viewModel?.isVideoMode?.value == true) {
+            videoPlayer?.let { preview ->
+                if (preview.playbackState != Player.STATE_IDLE) {
+                    preview.seekTo(targetPosition)
+                    lastVideoSeekAtMs = System.currentTimeMillis()
+                }
+            }
+            handler.removeCallbacks(videoSyncRunnable)
+            handler.postDelayed(videoSyncRunnable, 150L)
+        }
     }
 
     fun playPrevious() = viewModel?.playPreviousSong()
@@ -3078,6 +3111,7 @@ class AudioPlaybackService : MediaSessionService() {
             preview.prepare()
             preview.playWhenReady = autoPlay
             if (autoPlay) preview.play() else preview.pause()
+            lastVideoSeekAtMs = System.currentTimeMillis()
 
             handler.removeCallbacks(videoSyncRunnable)
             handler.postDelayed(videoSyncRunnable, 700L)

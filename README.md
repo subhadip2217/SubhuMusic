@@ -94,20 +94,19 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.34
+### Latest release — v1.8.39
 
-Songs start at web-player speed now: every stream source is resolved concurrently and the fastest
-one wins, playback begins after about a second of buffered audio instead of 2.5 seconds, and a
-dropped connection mid-song reopens the same stream instead of switching songs.
+Video mode now has a dedicated full-screen, aspect-fit player with play/pause, seeking, quality,
+and immersive fullscreen controls. The muted preview stays synchronized with the audio player,
+and the floating and in-player visualizers have a more polished glass, gradient, and glow treatment.
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.34** |
+| Version | **1.8.39** |
 | Package | `com.dsann.music` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |
 | APK architecture | ARM64-v8a |
-| APK size | Approximately 11.2 MB |
 
 > **Note:** This release is built for ARM64-v8a devices. Most modern Android phones use this architecture, but some older or 32-bit-only devices may not be compatible.
 
