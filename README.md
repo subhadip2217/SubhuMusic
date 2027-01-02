@@ -103,7 +103,7 @@ and the floating and in-player visualizers have a more polished glass, gradient,
 | Detail | Value |
 |---|---|
 | Version | **1.8.39** |
-| Package | `com.dsann.music` |
+| Package | `com.subhadip.subhumusic` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |
 | APK architecture | ARM64-v8a |

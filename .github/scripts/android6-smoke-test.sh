@@ -8,7 +8,7 @@ APK="app/build/outputs/apk/release/dsmusic.apk"
 test -s "$APK"
 adb logcat -c
 adb install -r "$APK"
-adb shell am start -W -n com.dsann.music/.MainActivity
+adb shell am start -W -n com.subhadip.subhumusic/.MainActivity
 sleep 8
 RUNTIME_LOG="$(adb logcat -d -s AndroidRuntime:E)"
 printf '%s\n' "$RUNTIME_LOG"
@@ -16,7 +16,7 @@ if printf '%s' "$RUNTIME_LOG" | grep -q 'FATAL EXCEPTION'; then
   echo "D.S Music crashed during startup on Android 6 (API 23)." >&2
   exit 1
 fi
-if ! adb shell ps | grep -q 'com.codetrio.spatialflow'; then
+if ! adb shell ps | grep -q 'com.subhadip.subhumusic'; then
   echo "D.S Music process was not alive after startup on Android 6." >&2
   exit 1
 fi

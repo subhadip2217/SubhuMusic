@@ -1,6 +1,6 @@
 # Keep the manifest Application class and its Hilt-injected startup entry point stable on older ART runtimes.
--keep class com.dsann.music.SpatialFlowApplication { *; }
--keep class com.dsann.music.Hilt_SpatialFlowApplication { *; }
+-keep class com.subhadip.subhumusic.SpatialFlowApplication { *; }
+-keep class com.subhadip.subhumusic.Hilt_SpatialFlowApplication { *; }
 
 # Add project specific ProGuard rules here.
 # You can control the set of applied configuration files using the
@@ -11,7 +11,7 @@
 
 # Keep line numbers for crash reports
 -keepattributes SourceFile,LineNumberTable
--keepnames class com.dsann.music.**
+-keepnames class com.subhadip.subhumusic.**
 -renamesourcefileattribute SourceFile
 
 # ============ Glide ============
@@ -32,7 +32,7 @@
 -keep class android.provider.MediaStore$Audio$Media { *; }
 
 # ============ Custom Views ============
--keep class com.dsann.music.ui.custom.** { *; }
+-keep class com.subhadip.subhumusic.ui.custom.** { *; }
 
 # ============ Palette ============
 -keep class androidx.palette.graphics.** { *; }
@@ -46,7 +46,7 @@
 
 # ============ Lyrics & JSON Models ============
 # Keep lyrics data classes (Gson needs field names to match JSON)
--keep class com.dsann.music.data.lyrics.** { *; }
+-keep class com.subhadip.subhumusic.data.lyrics.** { *; }
 -keepattributes *Annotation*
 -keepattributes Signature
 
@@ -67,8 +67,8 @@
 -dontwarn org.jaudiotagger.**
 
 # ============ InnerTube & Models ============
--keep class com.dsann.music.data.innertube.** { *; }
--keep class com.dsann.music.model.** { *; }
+-keep class com.subhadip.subhumusic.data.innertube.** { *; }
+-keep class com.subhadip.subhumusic.model.** { *; }
 
 # ============ NewPipe Extractor & Jsoup ============
 -keep class org.schabi.newpipe.extractor.** { *; }
