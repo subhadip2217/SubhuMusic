@@ -10,8 +10,8 @@ plugins {
 
 // Versioned release workflows pass these properties so the installed APK can be updated
 // in place. Local/debug builds keep the current fallback version.
-def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.40').toString()
-def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008040').toString().toInteger()
+def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.41').toString()
+def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008041').toString().toInteger()
 
 android {
     namespace 'com.subhadip.subhumusic'

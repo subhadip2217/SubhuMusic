@@ -13,6 +13,7 @@ import com.bumptech.glide.Glide
 import com.bumptech.glide.GlideBuilder
 import com.subhadip.subhumusic.data.innertube.InnerTubeClient
 import com.subhadip.subhumusic.data.innertube.NewPipeStreamExtractor
+import com.subhadip.subhumusic.data.innertube.YouTubeMusic
 import com.subhadip.subhumusic.util.CacheManager
 import com.subhadip.subhumusic.util.CrashDiagnostics
 import com.google.android.material.color.DynamicColors
@@ -65,6 +66,9 @@ class SpatialFlowApplication : Application(), ImageLoaderFactory {
             try {
                 InnerTubeClient.initialize(appContext)
                 NewPipeStreamExtractor.init(appContext)
+                // Enables the persisted signed-URL cache so a tapped track starts instantly even
+                // in a brand-new process.
+                YouTubeMusic.attachContext(appContext)
                 CacheManager.clearOldCache(appContext)
             } catch (error: Exception) {
                 Log.e("SpatialFlowApplication", "Background startup initialization failed", error)

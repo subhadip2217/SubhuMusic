@@ -12,7 +12,10 @@ import java.nio.charset.StandardCharsets
  * a fresh URL instead of reusing a stale CDN URL.
  */
 internal object StreamUrlCachePolicy {
-    const val MAX_CACHE_TTL_MS = 20 * 60 * 1_000L
+    // Long enough that a tapped track resolved minutes (or a restart) earlier still starts
+    // instantly, but short enough that a URL YouTube has already rotated is never reused. The
+    // signed `expire` parameter, when present, always wins over this cap.
+    const val MAX_CACHE_TTL_MS = 60 * 60 * 1_000L
     private const val EXPIRY_SAFETY_MARGIN_MS = 60 * 1_000L
 
     fun expiryFor(url: String, nowMs: Long = System.currentTimeMillis()): Long {

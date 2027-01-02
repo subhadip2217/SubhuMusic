@@ -651,6 +651,183 @@ object InnerTubeParser {
 
     // ========== Player Parsing ==========
 
+    /** One audio format straight out of a player response, before the expensive URL work. */
+    private class AudioFormatCandidate(
+        val url: String,
+        val mimeType: String,
+        val bitrate: Int,
+        val contentLength: Long?,
+        val audioQuality: String?
+    )
+
+    /** One video quality straight out of a player response. */
+    private class VideoFormatCandidate(
+        val url: String,
+        val mimeType: String,
+        val height: Int,
+        val muxed: Boolean
+    )
+
+    /**
+     * How many ranked audio formats get YouTube's `n` throttling parameter resolved. The first
+     * candidate is what actually plays; a second one keeps a fallback fast without paying the
+     * player-script cost for the whole list.
+     */
+    private const val THROTTLE_FIX_CANDIDATES = 2
+
+    /**
+     * Applies YouTube's `n` throttling fix to one stream URL.
+     *
+     * Without this the CDN serves the stream at a fraction of its bitrate, which is what makes a
+     * song start slowly and re-buffer mid-track. The URL is returned unchanged when the script
+     * cannot be evaluated, because a throttled-but-playable URL beats no playback at all.
+     */
+    fun unthrottleStreamUrl(videoId: String, url: String): String {
+        if (url.isBlank()) return url
+        if (!url.contains("n=")) return url
+        return try {
+            org.schabi.newpipe.extractor.services.youtube
+                .YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, url)
+        } catch (error: Exception) {
+            Log.w(TAG, "Failed to deobfuscate throttling parameter", error)
+            url
+        }
+    }
+
+    /**
+     * Extracts selectable video qualities from a player response.
+     *
+     * The audio fast path already downloads this payload to start a song, so video mode can reuse
+     * it instead of running a second, much slower NewPipe extraction. Progressive (muxed) formats
+     * are preferred; adaptive video-only formats reuse the best audio-only URL of the same payload.
+     */
+    fun parseVideoStreamOptions(json: JsonObject): List<VideoStreamOption> {
+        return try {
+            if (json.getAsJsonObject("playabilityStatus")?.get("status")?.asString != "OK") {
+                return emptyList()
+            }
+            val videoDetails = json.getAsJsonObject("videoDetails") ?: return emptyList()
+            val streamingData = json.getAsJsonObject("streamingData") ?: return emptyList()
+
+            val videoTitle = videoDetails.get("title")?.asString
+            val videoUploader = videoDetails.get("author")?.asString
+            val durationMs = ((videoDetails.get("lengthSeconds")?.asLong ?: 0L) * 1000L)
+                .coerceAtLeast(0L)
+            val videoDescription = videoDetails.get("shortDescription")?.asString
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val videoViewCount = videoDetails.get("viewCount")?.let { element ->
+                runCatching { element.asLong }.getOrNull()
+            }?.takeIf { it > 0L }
+            val videoThumbnailUrl = videoDetails.path("thumbnail.thumbnails")?.asJsonArray
+                ?.lastOrNull()?.asJsonObject?.get("url")?.asString
+                ?.let { getHighResThumbnailUrl(it) }
+
+            val formats = mutableListOf<JsonElement>()
+            streamingData.getAsJsonArray("adaptiveFormats")?.let { formats.addAll(it) }
+            streamingData.getAsJsonArray("formats")?.let { formats.addAll(it) }
+
+            // The audio-only URL is reused for adaptive video tracks: the muted preview player
+            // disables its own audio renderer, so a container-level audio track is only needed as a
+            // parsable placeholder for muxed sources.
+            val audioCandidates = mutableListOf<Pair<String, Int>>()
+            val videoCandidates = mutableListOf<VideoFormatCandidate>()
+
+            formats.forEach { element ->
+                val obj = element.asJsonObject
+                val mimeType = obj.get("mimeType")?.asString ?: return@forEach
+                val url = obj.get("url")?.asString ?: return@forEach
+                if (!url.startsWith("http", ignoreCase = true)) return@forEach
+                val bitrate = runCatching { obj.get("bitrate")?.asInt }.getOrNull() ?: 0
+
+                when {
+                    mimeType.startsWith("audio/") -> audioCandidates.add(url to bitrate)
+                    mimeType.startsWith("video/") -> {
+                        val height = runCatching { obj.get("height")?.asInt }.getOrNull()
+                            ?: obj.get("qualityLabel")?.asString
+                                ?.filter { it.isDigit() }
+                                ?.toIntOrNull()
+                            ?: 0
+                        if (height <= 0) return@forEach
+                        val hasAudio = obj.get("audioQuality")?.asString != null ||
+                            obj.get("audioSampleRate") != null
+                        videoCandidates.add(
+                            VideoFormatCandidate(
+                                url = url,
+                                mimeType = mimeType,
+                                height = height,
+                                muxed = hasAudio
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (videoCandidates.isEmpty()) return emptyList()
+
+            val targetKbps = if (NewPipeStreamExtractor.getPreferencesSnapshot().second) {
+                96
+            } else {
+                NewPipeStreamExtractor.getTargetBitrateKbps()
+            }
+            val audioUrl = audioCandidates
+                .sortedBy { (_, bitrate) ->
+                    val kbps = if (bitrate > 1000) (bitrate + 500) / 1000 else bitrate
+                    if (kbps > 0) abs(kbps - targetKbps) else Int.MAX_VALUE
+                }
+                .firstOrNull()?.first
+
+            // One choice per height: prefer a progressive MP4 stream, then an MP4 DASH stream, and
+            // only then any other container. Highest resolution first, matching the NewPipe path.
+            val options = videoCandidates
+                .groupBy { it.height }
+                .mapNotNull { (_, sameHeight) ->
+                    sameHeight.firstOrNull { it.muxed && it.mimeType.contains("video/mp4", true) }
+                        ?: sameHeight.firstOrNull { it.muxed }
+                        ?: sameHeight.firstOrNull {
+                            audioUrl != null && it.mimeType.contains("video/mp4", true)
+                        }
+                        ?: sameHeight.firstOrNull { audioUrl != null }
+                }
+                .sortedByDescending { it.height }
+                .map { candidate ->
+                    val usesSeparateAudio = !candidate.muxed && audioUrl != null
+                    VideoStreamOption(
+                        url = candidate.url,
+                        resolution = "${candidate.height}p",
+                        height = candidate.height,
+                        mimeType = candidate.mimeType.substringBefore(';').trim(),
+                        audioUrl = if (usesSeparateAudio) audioUrl else null,
+                        audioMimeType = null,
+                        videoTitle = videoTitle,
+                        videoUploader = videoUploader,
+                        durationMs = durationMs,
+                        videoDescription = videoDescription,
+                        videoViewCount = videoViewCount,
+                        videoLikeCount = null,
+                        videoUploadDate = null,
+                        videoThumbnailUrl = videoThumbnailUrl,
+                        videoUploaderUrl = null
+                    )
+                }
+
+            // Only the qualities a listener reaches first (the data-saver default is the lowest
+            // resolution) pay for the player-script work.
+            val videoId = videoDetails.get("videoId")?.asString.orEmpty()
+            val earlyHeights = options.map { it.height }.sorted().take(THROTTLE_FIX_CANDIDATES).toSet()
+            options.map { option ->
+                if (videoId.isNotBlank() && option.height in earlyHeights) {
+                    option.copy(url = unthrottleStreamUrl(videoId, option.url))
+                } else {
+                    option
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Failed to parse video stream options: ${error.message}")
+            emptyList()
+        }
+    }
+
     fun parsePlayerResponse(
         json: JsonObject,
         preferredAudioFormatOverride: String? = null,
@@ -678,7 +855,7 @@ object InnerTubeParser {
             streamingData.getAsJsonArray("adaptiveFormats")?.let { allFormats.addAll(it) }
             streamingData.getAsJsonArray("formats")?.let { allFormats.addAll(it) }
 
-            val availableAudioStreams = mutableListOf<StreamData>()
+            val availableAudioStreams = mutableListOf<AudioFormatCandidate>()
             val targetBitrateBps = targetBitrateKbpsOverride
                 ?.coerceAtLeast(1)
                 ?.times(1000)
@@ -700,7 +877,8 @@ object InnerTubeParser {
                 val cipher = obj.get("signatureCipher")?.asString ?: obj.get("cipher")?.asString
                 val bitrate = obj.get("bitrate")?.asInt ?: 0
 
-                // Logic step: Decipher the raw signature if direct URL is missing
+                // Logic step: Decipher the raw signature if direct URL is missing. A cipher has to
+                // be resolved here because there is no usable URL without it.
                 if (url == null && cipher != null) {
                     try {
                         val params = parseQueryString(cipher)
@@ -718,18 +896,11 @@ object InnerTubeParser {
                     }
                 }
 
-                // Logic step: Deobfuscate the 'n' throttling parameter on EVERY stream to unlock speeds
-                if (url != null) {
-                    try {
-                        url = org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, url)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to deobfuscate throttling parameter", e)
-                    }
-                }
-
+                // The `n` throttling fix needs YouTube's player script, so it is applied after the
+                // list is ranked instead of once per format here. See unthrottleStreamUrl().
                 if (!url.isNullOrBlank()) {
                     availableAudioStreams.add(
-                        StreamData(
+                        AudioFormatCandidate(
                             url = url,
                             mimeType = mimeType,
                             bitrate = bitrate,
@@ -757,11 +928,28 @@ object InnerTubeParser {
                 matchingStreams.isNotEmpty() -> matchingStreams
                 else -> availableAudioStreams
             }
-            val streams = formatCandidates.sortedWith(
-                compareBy<StreamData> {
+            val rankedCandidates = formatCandidates.sortedWith(
+                compareBy<AudioFormatCandidate> {
                     if (it.bitrate > 0) abs(it.bitrate - targetBitrateBps) else Int.MAX_VALUE
                 }
             )
+
+            // Only the formats the player will actually reach pay for the JavaScript evaluation.
+            // Deobfuscating every candidate used to add hundreds of milliseconds to each tap, and
+            // the listener only ever hears the first playable one.
+            val streams = rankedCandidates.mapIndexed { index, candidate ->
+                StreamData(
+                    url = if (index < THROTTLE_FIX_CANDIDATES) {
+                        unthrottleStreamUrl(videoId, candidate.url)
+                    } else {
+                        candidate.url
+                    },
+                    mimeType = candidate.mimeType,
+                    bitrate = candidate.bitrate,
+                    contentLength = candidate.contentLength,
+                    audioQuality = candidate.audioQuality
+                )
+            }
 
             Log.d(
                 TAG,

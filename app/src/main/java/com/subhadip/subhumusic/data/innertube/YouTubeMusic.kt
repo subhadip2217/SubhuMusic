@@ -44,6 +44,89 @@ object YouTubeMusic {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // ==== Persisted stream URLs ====
+    // The in-memory cache only helps inside one process. Persisting the signed URL means the very
+    // first tap after an app restart is instant too, which is how the YouTube Music client behaves.
+    // Entries keep their provider expiry (checked on every read), so a stale URL is never used.
+    private const val PREFS_STREAM_URLS = "stream_url_cache"
+    private const val PERSISTED_URL_PREFIX = "url_"
+    private const val PERSISTED_URL_SEPARATOR = "|"
+    private const val PERSISTED_COMPACTION_THRESHOLD = 200
+
+    @Volatile private var streamUrlContext: android.content.Context? = null
+    @Volatile private var persistedUrlWrites = 0
+
+    /** Binds application storage so resolved URLs survive a process restart. */
+    fun attachContext(context: android.content.Context) {
+        streamUrlContext = context.applicationContext
+    }
+
+    private fun streamUrlPrefs(): android.content.SharedPreferences? =
+        streamUrlContext?.getSharedPreferences(PREFS_STREAM_URLS, android.content.Context.MODE_PRIVATE)
+
+    private fun readPersistedUrl(
+        videoId: String,
+        requestGeneration: Long
+    ): Pair<String, Long>? {
+        if (streamSelectionGeneration.get() != requestGeneration) return null
+        val prefs = streamUrlPrefs() ?: return null
+        val stored = prefs.getString(PERSISTED_URL_PREFIX + videoId, null) ?: return null
+        val separator = stored.lastIndexOf(PERSISTED_URL_SEPARATOR)
+        if (separator <= 0) return null
+        val url = stored.substring(0, separator)
+        val expiresAt = stored.substring(separator + 1).toLongOrNull() ?: return null
+        if (url.isBlank() || !StreamUrlCachePolicy.isFresh(expiresAt)) {
+            prefs.edit().remove(PERSISTED_URL_PREFIX + videoId).apply()
+            return null
+        }
+        return url to expiresAt
+    }
+
+    private fun persistUrl(videoId: String, url: String, expiresAtMs: Long) {
+        if (url.isBlank()) return
+        // Do not persist a URL that is about to expire: the write would only cost startup work.
+        if (!StreamUrlCachePolicy.isFresh(expiresAtMs, System.currentTimeMillis() + 30_000L)) return
+        val prefs = streamUrlPrefs() ?: return
+        val editor = prefs.edit()
+            .putString(
+                PERSISTED_URL_PREFIX + videoId,
+                url + PERSISTED_URL_SEPARATOR + expiresAtMs
+            )
+        if (++persistedUrlWrites >= 25) {
+            persistedUrlWrites = 0
+            editor.apply()
+            appScope.launch { compactPersistedUrls() }
+            return
+        }
+        editor.apply()
+    }
+
+    /** Drops expired entries so the preference file cannot grow without bound. */
+    private fun compactPersistedUrls() {
+        val prefs = streamUrlPrefs() ?: return
+        val entries = prefs.all.filterKeys { it.startsWith(PERSISTED_URL_PREFIX) }
+        if (entries.size < PERSISTED_COMPACTION_THRESHOLD) return
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit()
+        var removals = 0
+        for ((key, value) in entries) {
+            val stored = value as? String ?: continue
+            val separator = stored.lastIndexOf(PERSISTED_URL_SEPARATOR)
+            val expiresAt = if (separator <= 0) 0L else {
+                stored.substring(separator + 1).toLongOrNull() ?: 0L
+            }
+            if (expiresAt <= now || separator <= 0) {
+                editor.remove(key)
+                removals++
+            }
+        }
+        if (removals > 0) editor.apply()
+    }
+
+    private fun clearPersistedUrls() {
+        streamUrlPrefs()?.edit()?.clear()?.apply()
+    }
+
     private fun cleanExpiredCache() {
         val now = System.currentTimeMillis()
         // ConcurrentHashMap entry removeIf is API 24+ on Android. Conditional
@@ -334,14 +417,23 @@ object YouTubeMusic {
         cleanExpiredCache()
         val requestGeneration = streamSelectionGeneration.get()
 
-        // A cached URL is valid only for the current quality-preference generation.
-        val explicitFormat = NewPipeStreamExtractor.getPlaybackAudioFormat() != "auto"
-        val canUseCachedUrl = !promptForFormatChoice || !explicitFormat
-        val cached = if (canUseCachedUrl) streamUrlCache[videoId] else null
-        if (cached != null && cached.second > System.currentTimeMillis() &&
+        // A cached URL is valid only for the current quality-preference generation. Every write is
+        // scoped to that generation (invalidated when the listener changes format/bitrate), so a
+        // prefetched URL is safe to reuse even when the request can prompt for a format choice.
+        // Re-resolving it here used to throw away the prefetch and add its full latency to the tap.
+        val cached = streamUrlCache[videoId]
+        if (cached != null && StreamUrlCachePolicy.isFresh(cached.second) &&
             streamSelectionGeneration.get() == requestGeneration
         ) {
             return@coroutineScope Result.success(cached.first)
+        }
+
+        // Second chance: a URL resolved during a previous app session.
+        val persisted = readPersistedUrl(videoId, requestGeneration)
+        if (persisted != null) {
+            streamUrlCache[videoId] = persisted
+            Log.d(TAG, "Cache HIT (persisted URL) for $videoId")
+            return@coroutineScope Result.success(persisted.first)
         }
 
         // Separate interactive and background requests so prefetch cannot consume a foreground
@@ -405,9 +497,15 @@ object YouTubeMusic {
                     }
 
                     if (!bestUrl.isNullOrEmpty()) {
-                        // Commit successfully resolved URL to memory cache
+                        // Commit successfully resolved URL to the memory cache and to disk, so the
+                        // next app session does not pay for extraction again.
                         if (streamSelectionGeneration.get() == requestGeneration) {
-                            streamUrlCache[id] = bestUrl to minOf(System.currentTimeMillis() + CACHE_TTL, StreamUrlCachePolicy.expiryFor(bestUrl))
+                            val expiresAt = minOf(
+                                System.currentTimeMillis() + CACHE_TTL,
+                                StreamUrlCachePolicy.expiryFor(bestUrl)
+                            )
+                            streamUrlCache[id] = bestUrl to expiresAt
+                            persistUrl(id, bestUrl, expiresAt)
                         }
                         Result.success(bestUrl)
                     } else {
@@ -446,22 +544,30 @@ object YouTubeMusic {
      * able to appear and stops a slow resolver from sitting in front of playback.
      */
     private suspend fun raceStreamSources(videoId: String): String? {
-        val newPipeAttempt: suspend () -> String? = {
-            NewPipeStreamExtractor.getStreamUrl(videoId, allowFormatChoice = false)
+        // Audio-only extraction: StreamInfo's related-video and uploader collection is one extra
+        // round trip that playback never uses, so the tap path skips it.
+        val fastNewPipeAttempt: suspend () -> String? = {
+            NewPipeStreamExtractor.getFastAudioStreamUrl(videoId)
         }
         val nativeInnerTubeAttempt: suspend () -> String? = {
-            val parsed = InnerTubeParser.parsePlayerResponse(InnerTubeClient.player(videoId))
+            val playerJson = InnerTubeClient.player(videoId)
+            val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
+            // The payload is already in memory: warm video qualities for free so switching to
+            // video mode later needs no extraction at all.
+            offerPlayerResponseToVideoCache(videoId, playerJson)
             pickInnerTubeAudioUrl(parsed)
         }
         val webRemixAttempt: suspend () -> String? = {
             // The same client the SubhuMusic Web Player uses to start a song.
-            val parsed = InnerTubeParser.parsePlayerResponse(InnerTubeClient.playerWebRemix(videoId))
+            val playerJson = InnerTubeClient.playerWebRemix(videoId)
+            val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
+            offerPlayerResponseToVideoCache(videoId, playerJson)
             pickInnerTubeAudioUrl(parsed)
         }
 
         val startedAtMs = System.currentTimeMillis()
         val resolved = StreamRace.firstSuccess(
-            attempts = listOf(newPipeAttempt, nativeInnerTubeAttempt, webRemixAttempt),
+            attempts = listOf(fastNewPipeAttempt, nativeInnerTubeAttempt, webRemixAttempt),
             deadlineMs = STREAM_RACE_DEADLINE_MS
         )
         Log.d(
@@ -470,6 +576,22 @@ object YouTubeMusic {
                 "in ${System.currentTimeMillis() - startedAtMs}ms"
         )
         return resolved
+    }
+
+    /**
+     * Parses video qualities from a player payload the audio path already downloaded. This runs on
+     * the background scope so the video-mode cache fills without adding work to the tap-to-play
+     * request.
+     */
+    private fun offerPlayerResponseToVideoCache(videoId: String, playerJson: com.google.gson.JsonObject) {
+        if (playerJson.entrySet().isEmpty()) return
+        appScope.launch {
+            try {
+                NewPipeStreamExtractor.cacheVideoOptionsFromPlayerResponse(videoId, playerJson)
+            } catch (_: Exception) {
+                // Video qualities are optional; audio playback must never depend on them.
+            }
+        }
     }
 
     /**
@@ -628,6 +750,9 @@ object YouTubeMusic {
     fun invalidateStreamUrl(videoId: String?) {
         if (videoId.isNullOrBlank()) return
         streamUrlCache.remove(videoId)
+        streamUrlPrefs()?.let { prefs ->
+            prefs.edit().remove(PERSISTED_URL_PREFIX + videoId).apply()
+        }
         NewPipeStreamExtractor.clearVideoCache(videoId)
     }
 
@@ -640,6 +765,7 @@ object YouTubeMusic {
         synchronized(activeStreamRequests) {
             activeStreamRequests.clear()
         }
+        clearPersistedUrls()
         NewPipeStreamExtractor.clearCache()
     }
 
