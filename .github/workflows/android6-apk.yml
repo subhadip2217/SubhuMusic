@@ -28,7 +28,7 @@ on:
         default: SubhuMusic
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: subhumusic-arm64-apk-${{ github.ref }}-${{ github.sha }}
@@ -66,30 +66,7 @@ jobs:
         run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Run Android unit tests
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set +e
-          timeout 8m ./gradlew --no-daemon --stacktrace --console=plain :app:testDebugUnitTest > gradle-output.txt 2>&1
-          STATUS=$?
-          tail -n 150 gradle-output.txt
-          if [ "$STATUS" -ne 0 ]; then
-            {
-              echo "Unit tests failed on ${GITHUB_SHA}."
-              echo ""
-              echo '```'
-              tail -c 30000 gradle-output.txt
-              echo '```'
-            } > failure.md
-            jq -Rs '{body: .}' failure.md > payload.json
-            curl -sS -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" \
-              -d @payload.json > /dev/null
-            exit 1
-          fi
+        run: timeout 8m ./gradlew --no-daemon --stacktrace --console=plain :app:testDebugUnitTest
 
       - name: Compile ARM64-v8a release APK
         run: timeout 20m ./gradlew --no-daemon --warning-mode all --console=plain assembleRelease
