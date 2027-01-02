@@ -511,6 +511,7 @@ function AppMain() {
   // is bound once (stale closures otherwise).
   const preloadNextRef = useRef<() => void>(() => {});
   const recoverAnalyserRef = useRef<() => void>(() => {});
+  const embedAudioRecoveryRef = useRef<string | null>(null);
   // Last time the draw-loop watchdog rebuilt the analyser graph, so a
   // genuinely silent intro/outro can't trigger rebuild churn.
   const visualizerRecoverAtRef = useRef(0);
@@ -2279,6 +2280,86 @@ function AppMain() {
       setPlaybackUi(false);
     }
   }
+  // The YouTube iframe is cross-origin, so its audio cannot feed the canvas
+  // analyser. While it keeps playing normally, try to resolve a CORS-readable
+  // mirror in the background. Switch only after the replacement audio element
+  // has loaded metadata and play() succeeds; otherwise leave the iframe alone.
+  async function recoverAnalyserFromEmbed(videoId: string) {
+    if (embedAudioRecoveryRef.current === videoId) return;
+    embedAudioRecoveryRef.current = videoId;
+    const token = playbackGenerationRef.current;
+    try {
+      const entry = await resolveDirectNow(videoId, qualityRef.current, { requireCors: true }).catch(() => null);
+      if (!entry?.direct || !entry.cors) return;
+      if (!embedModeRef.current || !playIntentRef.current || currentRef.current?.videoId !== videoId
+        || token !== playbackGenerationRef.current) return;
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      const resumeAt = Math.max(0, embedTimeRef.current);
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        let timer = 0;
+        const stillCurrent = () =>
+          embedModeRef.current && playIntentRef.current
+          && currentRef.current?.videoId === videoId
+          && token === playbackGenerationRef.current
+          && audio === audioRef.current;
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          audio.removeEventListener("loadedmetadata", onMetadata);
+          audio.removeEventListener("error", onError);
+        };
+        const finish = (started: boolean) => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          if (started && stillCurrent() && !audio.paused) {
+            // The analyser can now read the same audio that the user hears.
+            stopEmbed();
+            embedTriedRef.current = false;
+            setPlaybackUi(true);
+            setCurTime(audio.currentTime);
+            if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration);
+            ensureAnalyserRef.current();
+          } else {
+            audio.pause();
+            audio.removeAttribute("src");
+            audio.load();
+            // The iframe has been muted only while we tested the replacement.
+            // Restore its sound if the hand-off did not complete.
+            if (stillCurrent()) {
+              embedSend("unMute");
+              embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+              embedSend("playVideo");
+            }
+          }
+          resolve();
+        };
+        const onError = () => finish(false);
+        const onMetadata = () => {
+          if (!stillCurrent()) { finish(false); return; }
+          if (resumeAt > 0 && Number.isFinite(audio.duration) && resumeAt < audio.duration) {
+            try { audio.currentTime = resumeAt; } catch { /* optional seek */ }
+          }
+          // Mute the iframe immediately before trying the already-prepared
+          // audio source, avoiding a double-audio overlap.
+          embedSend("mute");
+          embedSend("setVolume", [0]);
+          void audio.play().then(() => finish(true), () => finish(false));
+        };
+        audio.addEventListener("loadedmetadata", onMetadata, { once: true });
+        audio.addEventListener("error", onError, { once: true });
+        timer = window.setTimeout(() => finish(false), 12000);
+        audio.crossOrigin = "anonymous";
+        audio.src = entry.url;
+        audio.load();
+      });
+    } finally {
+      if (embedAudioRecoveryRef.current === videoId) embedAudioRecoveryRef.current = null;
+    }
+  }
+
   function startEmbed(videoId: string, options: { autoplay?: boolean; videoView?: boolean } = {}) {
     const autoplay = options.autoplay ?? true;
     if (options.videoView) {
@@ -2337,6 +2418,7 @@ function AppMain() {
     if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
     setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=0&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+    if (autoplay && settings.visualizer) void recoverAnalyserFromEmbed(videoId);
   }
   function toggleVideoMode() {
     const track = currentRef.current;
