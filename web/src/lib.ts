@@ -288,7 +288,14 @@ export async function clientResolveStream(videoId: string, onProbe?: (label: str
   }
 
   type Candidate = { url: string; bitrate: number; host: string; kind: "piped" | "invidious"; proxy: boolean };
-  const attempts = hosts.map(async ([host, kind]): Promise<Candidate> => {
+  // Large public registries can return dozens of instances. Keep the browser
+  // fallback bounded: local Invidious proxies are the most useful for CORS,
+  // with a few Piped instances retained as alternates.
+  const checkedHosts: typeof hosts = [
+    ...hosts.filter(([, kind]) => kind === "invidious").slice(0, 8),
+    ...hosts.filter(([, kind]) => kind === "piped").slice(0, 4),
+  ];
+  const attempts = checkedHosts.map(async ([host, kind]): Promise<Candidate> => {
     const label = `${kind}:${new URL(host).host}`;
     const endpoint = kind === "piped" ? `/streams/${videoId}` : `/api/v1/videos/${videoId}?local=true`;
     try {
