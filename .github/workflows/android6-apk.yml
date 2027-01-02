@@ -7,9 +7,9 @@ on:
         description: SubhuMusic branch, tag, or commit to build
         required: false
         type: string
-        default: master
+        default: SubhuMusic
   push:
-    branches: [ master, 'fix/download-metadata-cache-playback' ]
+    branches: [ SubhuMusic, master, 'fix/download-metadata-cache-playback', 'arena/03f6b788-subhumusic' ]
     paths:
       - 'app/**'
       - 'gradle/**'
@@ -25,13 +25,13 @@ on:
         description: SubhuMusic branch, tag, or commit to build
         required: true
         type: string
-        default: master
+        default: SubhuMusic
 
 permissions:
   contents: read
 
 concurrency:
-  group: subhumusic-arm64-apk-${{ github.ref }}
+  group: subhumusic-arm64-apk-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -65,8 +65,11 @@ jobs:
       - name: Install Android 17 SDK and Build Tools
         run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
 
+      - name: Run Android unit tests
+        run: timeout 8m ./gradlew --no-daemon --stacktrace --console=plain :app:testDebugUnitTest
+
       - name: Compile ARM64-v8a release APK
-        run: gradle --no-daemon --warning-mode all assembleRelease
+        run: timeout 20m ./gradlew --no-daemon --warning-mode all --console=plain assembleRelease
 
       - name: Sign with the SubhuMusic release key and compress APK
         env:

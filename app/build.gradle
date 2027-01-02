@@ -10,18 +10,18 @@ plugins {
 
 // Versioned release workflows pass these properties so the installed APK can be updated
 // in place. Local/debug builds keep the current fallback version.
-def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.39').toString()
-def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008039').toString().toInteger()
+def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.40').toString()
+def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008040').toString().toInteger()
 
 android {
-    namespace 'com.dsann.music'
+    namespace 'com.subhadip.subhumusic'
     compileSdk 37
 
     // Fix for "App not installed" errors when sharing debug APKs
     project.ext.set("android.injected.testOnly", "false")
 
     defaultConfig {
-        applicationId "com.dsann.music"
+        applicationId "com.subhadip.subhumusic"
         // Android 6.0 Marshmallow is API 23; keep APIs newer than 23 guarded at runtime.
         minSdk 23
         targetSdk 37
