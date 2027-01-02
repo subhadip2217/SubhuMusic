@@ -1519,7 +1519,7 @@ function AppMain() {
         // URL if it arrives before the proxy produces audio. A deck that is
         // already buffering bytes is never disturbed. This tap still starts
         // synchronously, so nothing waits on the prefetch.
-        if ((!resolvedSource.direct || !resolvedSource.cors) && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+        if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(selected, audio);
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
           // event. If this song was pre-buffered, keep its existing media
@@ -1661,7 +1661,7 @@ function AppMain() {
       directCorsAttemptRef.current = !!resolvedSource.direct;
       directNoCorsTriedRef.current = false;
     }
-    if ((!resolvedSource.direct || !resolvedSource.cors) && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(selected, audio);
 
     if (!sourceUrl) {
       gestureStartedTrackRef.current = null;
