@@ -94,18 +94,23 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.41
+### Latest release — v1.8.42
 
-Playback is now instant. Tapping a song starts sound in a fraction of a second instead of waiting
-for a full extraction chain: resolved stream URLs are remembered across restarts, a lightweight
-extraction joins the resolver race, and the player starts after ~400 ms of buffered audio. YouTube's
-stream throttling is undone only for the format that actually plays, so the CDN delivers at full
-speed. Video mode reuses the video qualities from the payload the audio path already downloaded and
-warms them in the background, so switching to video no longer waits for a second extraction.
+Studio-to-speaker latency no longer comes from the app. The tap path never runs YouTube's player
+script any more: the signed stream URL starts playing exactly as a browser's audio element would,
+and the unthrottled variant is resolved in the background once the song is already audible and
+stored for the next play. The watch-page extractor joins the resolver race 350 ms late so its
+multi-megabyte download cannot compete with the audio bytes you are waiting for.
+
+This release also fixes two things that made playback feel broken: a tap that arrived before the
+playback service finished binding was silently dropped (the song showed as selected and buffered
+forever), and every tap on a streamed track ran eight MediaStore queries plus eight folder probes
+before the stream was even requested. Both are gone, and the repository no longer ships stray
+Kotlin error logs or scratch files.
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.41** |
+| Version | **1.8.42** |
 | Package | `com.subhadip.subhumusic` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |
