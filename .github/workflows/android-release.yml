@@ -6,7 +6,7 @@ on:
   # Publish SubhuMusic Android v1.8.39 when this release workflow is updated on master.
   # Keep the release source in sync with the concurrent stream resolver and fast-start player.
   push:
-    branches: [master]
+    branches: [SubhuMusic, master]
     paths:
       - '.github/workflows/android-release.yml'
   workflow_dispatch:
@@ -19,7 +19,7 @@ on:
       source_ref:
         description: "Android source branch, tag, or commit to build"
         required: true
-        default: master
+        default: SubhuMusic
         type: string
       prerelease:
         description: "Publish as a prerelease"
