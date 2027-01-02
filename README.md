@@ -94,15 +94,18 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.39
+### Latest release — v1.8.41
 
-Video mode now has a dedicated full-screen, aspect-fit player with play/pause, seeking, quality,
-and immersive fullscreen controls. The muted preview stays synchronized with the audio player,
-and the floating and in-player visualizers have a more polished glass, gradient, and glow treatment.
+Playback is now instant. Tapping a song starts sound in a fraction of a second instead of waiting
+for a full extraction chain: resolved stream URLs are remembered across restarts, a lightweight
+extraction joins the resolver race, and the player starts after ~400 ms of buffered audio. YouTube's
+stream throttling is undone only for the format that actually plays, so the CDN delivers at full
+speed. Video mode reuses the video qualities from the payload the audio path already downloaded and
+warms them in the background, so switching to video no longer waits for a second extraction.
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.39** |
+| Version | **1.8.41** |
 | Package | `com.subhadip.subhumusic` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |
