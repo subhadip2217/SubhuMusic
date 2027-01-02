@@ -9,7 +9,7 @@ on:
         type: string
         default: master
   push:
-    branches: [ master, 'fix/download-metadata-cache-playback' ]
+    branches: [ master, 'fix/download-metadata-cache-playback', 'arena/03f6b788-subhumusic' ]
     paths:
       - 'app/**'
       - 'gradle/**'
