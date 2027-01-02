@@ -2300,11 +2300,12 @@ function AppMain() {
       await new Promise<void>((resolve) => {
         let finished = false;
         let timer = 0;
-        const stillCurrent = () =>
-          embedModeRef.current && playIntentRef.current
+        const sameEmbedTrack = () =>
+          embedModeRef.current
           && currentRef.current?.videoId === videoId
           && token === playbackGenerationRef.current
           && audio === audioRef.current;
+        const stillCurrent = () => sameEmbedTrack() && playIntentRef.current;
         const cleanup = () => {
           window.clearTimeout(timer);
           audio.removeEventListener("loadedmetadata", onMetadata);
@@ -2323,11 +2324,16 @@ function AppMain() {
             if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration);
             ensureAnalyserRef.current();
           } else {
-            audio.pause();
-            audio.removeAttribute("src");
-            audio.load();
+            // Never clear the shared audio deck after the user has moved to
+            // another song: a slow mirror attempt belongs only to this iframe
+            // generation and must not pause the next track.
+            if (sameEmbedTrack()) {
+              audio.pause();
+              audio.removeAttribute("src");
+              audio.load();
+            }
             // The iframe has been muted only while we tested the replacement.
-            // Restore its sound if the hand-off did not complete.
+            // Restore its sound if the same track is still active and playing.
             if (stillCurrent()) {
               embedSend("unMute");
               embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
