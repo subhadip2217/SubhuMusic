@@ -1314,7 +1314,7 @@ function AppMain() {
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => { /* retry loop owns failures */ });
     }).catch(() => null);
-  }, [deckIsWebAudioRouted, proxyUsable, settings.visualizer]);
+  }, [deckIsWebAudioRouted, proxyUsable, retryAudioPlayback, settings.visualizer]);
 
   // Is the audio path already prepared for this track (a downloaded blob, or a
   // deck that can start immediately)? Used to break out of the YouTube-iframe
@@ -1661,7 +1661,7 @@ function AppMain() {
       directCorsAttemptRef.current = !!resolvedSource.direct;
       directNoCorsTriedRef.current = false;
     }
-    if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+    if ((!resolvedSource.direct || !resolvedSource.cors) && !deck?.preloaded) upgradeToDirectSource(selected, audio);
 
     if (!sourceUrl) {
       gestureStartedTrackRef.current = null;
