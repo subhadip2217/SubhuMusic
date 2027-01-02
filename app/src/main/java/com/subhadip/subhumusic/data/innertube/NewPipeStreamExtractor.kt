@@ -690,10 +690,14 @@ object NewPipeStreamExtractor {
                             extractNewPipeVideoStreamOptions(videoId).ifEmpty { null }
                         }
                     )
-                    val winner = StreamRace.firstSuccess(
+                    val raced = StreamRace.firstSuccess(
                         attempts = attempts,
                         deadlineMs = VIDEO_OPTIONS_RACE_DEADLINE_MS
-                    ) ?: return@async emptyList()
+                    )
+                    // Both sources overran the race deadline (a very slow connection). Fall back to
+                    // the exhaustive NewPipe extraction so video mode still works.
+                    val winner = raced ?: extractNewPipeVideoStreamOptions(videoId)
+                    if (winner.isEmpty()) return@async emptyList()
 
                     val urlExpiry = winner.mapNotNull { option ->
                         StreamUrlCachePolicy.expiryFor(option.url)
