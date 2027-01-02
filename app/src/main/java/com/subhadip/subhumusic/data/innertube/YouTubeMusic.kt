@@ -40,7 +40,7 @@ object YouTubeMusic {
     // Safety net for the concurrent resolver. Each source already bounds itself (InnerTube uses a
     // short-deadline HTTP client, NewPipe has its own downloader timeouts), so this only stops a
     // wedged source from holding the player forever.
-    private const val STREAM_RACE_DEADLINE_MS = 30_000L
+    private const val STREAM_RACE_DEADLINE_MS = 15_000L
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -79,43 +79,67 @@ object YouTubeMusic {
      * Search YouTube Music for songs, albums, artists, playlists.
      * Returns mixed results (all types) when no filter is specified.
      */
-    suspend fun search(query: String, filter: SearchFilter? = null): Result<SearchResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            // Live broadcasts come from standard YouTube search; every other category comes from YouTube Music.
-            kotlinx.coroutines.withTimeout(15000L.milliseconds) {
-                val response = if (filter == SearchFilter.LIVE) {
-                    InnerTubeClient.liveSearch(query.trim(), anonymous = true)
-                } else {
-                    InnerTubeClient.search(query.trim(), filter?.value, anonymous = true)
-                }
-                if (response.entrySet().isEmpty()) {
-                    throw IllegalStateException(
-                        "YouTube Music search returned an empty response; check InnerTubeClient HTTP/network logs"
-                    )
-                }
-                val parsed = if (filter == SearchFilter.LIVE) {
-                    InnerTubeParser.parseLiveSearchResponse(response)
-                } else {
-                    InnerTubeParser.parseSearchResponse(response)
-                }
-                val typedItems = when (filter) {
-                    SearchFilter.VIDEOS -> parsed.items.map { item ->
-                        if (item is SearchItem.Song) SearchItem.Song(item.song.copy(isVideo = true)) else item
+    suspend fun search(query: String, filter: SearchFilter? = null): Result<SearchResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                kotlinx.coroutines.withTimeout(15000L.milliseconds) {
+                    val parsed = when (filter) {
+                        SearchFilter.LIVE -> InnerTubeParser.parseLiveSearchResponse(
+                            InnerTubeClient.liveSearch(query.trim(), anonymous = true)
+                        )
+                        SearchFilter.VIDEOS -> searchVideos(query.trim())
+                            ?: throw IllegalStateException("YouTube video search returned no results.")
+                        else -> InnerTubeParser.parseSearchResponse(
+                            InnerTubeClient.search(query.trim(), filter?.value, anonymous = true)
+                        )
                     }
-                    SearchFilter.EPISODES -> parsed.items.map { item ->
-                        if (item is SearchItem.Song) SearchItem.Song(item.song.copy(isEpisode = true)) else item
+
+                    val typedItems = when (filter) {
+                        SearchFilter.VIDEOS -> parsed.items.map { item ->
+                            if (item is SearchItem.Song) SearchItem.Song(item.song.copy(isVideo = true)) else item
+                        }
+                        SearchFilter.EPISODES -> parsed.items.map { item ->
+                            if (item is SearchItem.Song) SearchItem.Song(item.song.copy(isEpisode = true)) else item
+                        }
+                        SearchFilter.PODCASTS -> parsed.items.map { item ->
+                            if (item is SearchItem.Playlist) SearchItem.Playlist(item.playlist.copy(isPodcast = true)) else item
+                        }
+                        else -> parsed.items
                     }
-                    SearchFilter.PODCASTS -> parsed.items.map { item ->
-                        if (item is SearchItem.Playlist) SearchItem.Playlist(item.playlist.copy(isPodcast = true)) else item
+                    if (typedItems.isEmpty()) {
+                        Log.w(TAG, "Search returned a response but no parsed items for query: $query filter=$filter")
                     }
-                    else -> parsed.items
+                    parsed.copy(items = typedItems)
                 }
-                if (typedItems.isEmpty()) {
-                    Log.w(TAG, "Search returned a response but no parsed items for query: $query filter=$filter")
-                }
-                parsed.copy(items = typedItems)
             }
         }
+
+    /**
+     * Race standard YouTube video search against the previous YouTube Music Videos filter.
+     * Whichever source returns usable results first wins; the slower request is cancelled.
+     */
+    private suspend fun searchVideos(query: String, continuation: String? = null): SearchResult? {
+        val attempts: List<suspend () -> SearchResult?> = listOf(
+            {
+                InnerTubeParser.parseVideosSearchResponse(
+                    InnerTubeClient.videoSearch(query, continuation)
+                ).takeIf { it.items.isNotEmpty() }
+            },
+            {
+                val response = InnerTubeClient.search(
+                    query,
+                    SearchFilter.VIDEOS.value,
+                    continuation,
+                    anonymous = true
+                )
+                val parsed = InnerTubeParser.parseSearchResponse(response)
+                val videos = parsed.items.mapNotNull { item ->
+                    (item as? SearchItem.Song)?.let { SearchItem.Song(it.song.copy(isVideo = true)) }
+                }
+                parsed.copy(items = videos).takeIf { it.items.isNotEmpty() }
+            }
+        )
+        return StreamRace.firstSuccess(attempts = attempts, deadlineMs = 9_500L)
     }
 
     /**
@@ -180,11 +204,16 @@ object YouTubeMusic {
     ): Result<SearchResult> = withContext(Dispatchers.IO) {
         runCatching {
             kotlinx.coroutines.withTimeout(9000L.milliseconds) {
-                if (filter == SearchFilter.LIVE) {
-                    InnerTubeParser.parseLiveSearchResponse(InnerTubeClient.liveSearch("", continuation))
-                } else {
-                    val response = InnerTubeClient.search("", filter?.value, continuation)
-                    InnerTubeParser.parseSearchResponse(response)
+                when (filter) {
+                    SearchFilter.LIVE -> InnerTubeParser.parseLiveSearchResponse(
+                        InnerTubeClient.liveSearch("", continuation)
+                    )
+                    SearchFilter.VIDEOS -> searchVideos("", continuation)
+                        ?: throw IllegalStateException("No more video results were returned.")
+                    else -> {
+                        val response = InnerTubeClient.search("", filter?.value, continuation)
+                        InnerTubeParser.parseSearchResponse(response)
+                    }
                 }
             }
         }
@@ -533,6 +562,33 @@ object YouTubeMusic {
                     ?.url
                     ?.takeIf { it.startsWith("http", ignoreCase = true) }
                     ?: throw IllegalStateException("InnerTube returned no usable audio stream for $id")
+            }
+        }
+
+    /**
+     * Fast recovery after Media3 rejects a stream URL. WEB_REMIX and the native Android/iOS
+     * InnerTube player clients are independent, so race them and use the first playable stream
+     * rather than serially waiting for each client. Bypasses the URL cache that just failed.
+     */
+    suspend fun getFastRecoveryStreamUrl(videoId: String?): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val id = videoId?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("Video ID is blank")
+                val attempts: List<suspend () -> String?> = listOf(
+                    {
+                        pickInnerTubeAudioUrl(
+                            InnerTubeParser.parsePlayerResponse(InnerTubeClient.player(id))
+                        )
+                    },
+                    {
+                        pickInnerTubeAudioUrl(
+                            InnerTubeParser.parsePlayerResponse(InnerTubeClient.playerWebRemix(id))
+                        )
+                    }
+                )
+                StreamRace.firstSuccess(attempts = attempts, deadlineMs = 9_500L)
+                    ?: throw IllegalStateException("No fast recovery stream was available for $id")
             }
         }
 
