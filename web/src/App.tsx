@@ -1240,7 +1240,8 @@ function AppMain() {
   // immediately (no proxy hop). A warm/playing proxy load is never disturbed.
   const upgradeToDirectSource = useCallback((track: Track, audio: HTMLAudioElement) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
-    if (getCachedStreamUrl(track.videoId, qualityRef.current)?.direct) return;
+    const cachedSource = getCachedStreamUrl(track.videoId, qualityRef.current);
+    if (cachedSource?.direct && (cachedSource.cors || !settings.visualizer)) return;
     const token = playbackGenerationRef.current;
     const videoId = track.videoId;
     // A cached server entry resolves to itself instantly, so the plain
@@ -1269,15 +1270,46 @@ function AppMain() {
       if (!entry?.direct) return;
       if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id) return;
       if (!entry.cors && deckIsWebAudioRouted(audio)) return;
-      // Once the proxy has delivered any data, leave it alone: swapping src
-      // restarts the fetch and pushes first sound later, not earlier.
-      if (audio.readyState > 0 || audio.currentTime > 0) return;
       if (audio.src === entry.url) return;
-      if (entry.cors) audio.crossOrigin = "anonymous";
-      else audio.removeAttribute("crossorigin");
+
+      const activeTrack = audio === audioRef.current && currentRef.current?.id === track.id;
+      const activeSrc = audio.currentSrc || audio.src || "";
+      const activeSourceIsUnreadable = !!activeSrc
+        && !activeSrc.startsWith(window.location.origin)
+        && !activeSrc.startsWith("blob:")
+        && audio.crossOrigin !== "anonymous";
+      const promotePlayingSource = !!entry.cors && activeTrack && activeSourceIsUnreadable;
+
+      // Keep the fast no-CORS source for instant first sound. If it is already
+      // playing, however, promote it to the CORS-readable mirror once one is
+      // found, preserving the current position so the spectrum can start
+      // sampling the real audio instead of staying flat for the whole track.
+      if ((audio.readyState > 0 || audio.currentTime > 0) && !promotePlayingSource) return;
       directAudioUrlRef.current = entry.url;
       directCorsAttemptRef.current = entry.cors;
       directNoCorsTriedRef.current = !entry.cors;
+      if (promotePlayingSource) {
+        const resumeAt = audio.currentTime;
+        const shouldResume = !audio.paused && playIntentRef.current;
+        audio.crossOrigin = "anonymous";
+        audio.addEventListener("loadedmetadata", () => {
+          if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id || audio !== audioRef.current) return;
+          if (resumeAt > 0 && Number.isFinite(audio.duration) && resumeAt < audio.duration) {
+            try { audio.currentTime = resumeAt; } catch { /* seek may not be ready yet */ }
+          }
+          if (shouldResume && playIntentRef.current) {
+            void audio.play().catch(() => {
+              if (token === playbackGenerationRef.current && currentRef.current?.id === track.id) retryAudioPlayback(track.id);
+            });
+          }
+        }, { once: true });
+        audio.src = entry.url;
+        audio.load();
+        if (track.videoId) armEmbedWatchdog(track.videoId);
+        return;
+      }
+      if (entry.cors) audio.crossOrigin = "anonymous";
+      else audio.removeAttribute("crossorigin");
       audio.src = entry.url;
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => { /* retry loop owns failures */ });
@@ -1487,7 +1519,7 @@ function AppMain() {
         // URL if it arrives before the proxy produces audio. A deck that is
         // already buffering bytes is never disturbed. This tap still starts
         // synchronously, so nothing waits on the prefetch.
-        if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+        if ((!resolvedSource.direct || !resolvedSource.cors) && !deck?.preloaded) upgradeToDirectSource(selected, audio);
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
           // event. If this song was pre-buffered, keep its existing media
@@ -1756,7 +1788,7 @@ function AppMain() {
     }
     if (resolvedSource.url) audio.src = resolvedSource.url;
     else audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
-    if (!resolvedSource.direct) upgradeToDirectSource(resolved, audio);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(resolved, audio);
     audio.load();
     if (playIntentRef.current) {
       void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
@@ -2233,7 +2265,7 @@ function AppMain() {
     }
     a.src = resolvedSource.url
       || `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
-    if (!resolvedSource.direct) upgradeToDirectSource(cur, a);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(cur, a);
     a.load();
     if (autoplay) {
       // Keep intent alive across rejection; the retry loop keeps trying
