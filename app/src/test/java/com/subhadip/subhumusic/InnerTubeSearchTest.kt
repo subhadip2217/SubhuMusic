@@ -87,4 +87,58 @@ class InnerTubeSearchTest {
         assertEquals("Taylor Swift", song.song.artist)
         assertEquals(200_000L, song.song.durationMs)
     }
+
+    @Test
+    fun parsesStandardYouTubeVideoSearchResults() {
+        val response = JsonParser.parseString(
+            """
+            {
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "itemSectionRenderer": {
+                        "contents": [
+                          {
+                            "videoRenderer": {
+                              "videoId": "fixture-video-123",
+                              "title": { "runs": [{ "text": "A test video" }] },
+                              "ownerText": { "runs": [{ "text": "Test channel" }] },
+                              "lengthText": { "simpleText": "4:32" },
+                              "thumbnail": {
+                                "thumbnails": [
+                                  { "url": "https://i.ytimg.com/vi/fixture-video-123/hqdefault.jpg" }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                          "continuationCommand": { "token": "video-next-page-token" }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """.trimIndent()
+        ).asJsonObject
+
+        val parsed = InnerTubeParser.parseVideosSearchResponse(response)
+
+        assertEquals(1, parsed.items.size)
+        val video = parsed.items.single() as SearchItem.Song
+        assertEquals("fixture-video-123", video.song.videoId)
+        assertEquals("A test video", video.song.title)
+        assertEquals("Test channel", video.song.artist)
+        assertEquals(272_000L, video.song.durationMs)
+        assertTrue(video.song.isVideo)
+        assertEquals("video-next-page-token", parsed.continuation)
+    }
+
 }
