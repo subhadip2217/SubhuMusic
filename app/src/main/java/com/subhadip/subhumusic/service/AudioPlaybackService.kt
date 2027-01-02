@@ -1519,13 +1519,15 @@ class AudioPlaybackService : MediaSessionService() {
                     if (downloadedUri != null) {
                         ensureActive()
                         if (resolveTargetSongId != videoId) return@launch
-                        viewModel?.refreshCurrentSongSource(
-                            activeSong.withPlaybackSource(
-                                downloadedUri,
-                                cached = false,
-                                downloaded = true
+                        activeSong?.let { song ->
+                            viewModel?.refreshCurrentSongSource(
+                                song.withPlaybackSource(
+                                    downloadedUri,
+                                    cached = false,
+                                    downloaded = true
+                                )
                             )
-                        )
+                        }
                         Log.i(TAG, "Using downloaded offline audio for $videoId: $downloadedUri")
                         originalSourceUri = downloadedUri
                         loadAudioInternal(downloadedUri, keepPlayingUntilReady = true)
