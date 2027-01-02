@@ -79,6 +79,19 @@ object InnerTubeClient {
     private var playerHttpClient: OkHttpClient = derivePlayerClient(httpClient)
 
     /**
+     * Search requests should fail over quickly instead of inheriting the general 20-second read
+     * timeout. The WEB video endpoint uses this client; metadata and playback keep their own
+     * timeout policies.
+     */
+    private val fastSearchHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
      * Binds runtime context to initialize core HTTP disk caching and shared state hooks.
      * Recommended execution target: Application.onCreate().
      */
@@ -264,6 +277,30 @@ object InnerTubeClient {
         }
         post("$YOUTUBE_BASE_URL/search", body, ClientType.WEB, anonymous = anonymous)
     }
+
+    /**
+     * Search standard YouTube for uploaded videos. Its WEB client exposes a dedicated Videos
+     * filter and usually returns videoRenderer items directly, unlike the music shelves.
+     */
+    suspend fun videoSearch(query: String, continuation: String? = null): JsonObject =
+        withContext(Dispatchers.IO) {
+            val body = JsonObject().apply {
+                add("context", webContext())
+                if (continuation != null) {
+                    addProperty("continuation", continuation)
+                } else {
+                    addProperty("query", query)
+                    addProperty("params", "EgIQAQ==")
+                }
+            }
+            post(
+                "$YOUTUBE_BASE_URL/search",
+                body,
+                ClientType.WEB,
+                anonymous = true,
+                requestClient = fastSearchHttpClient
+            )
+        }
 
     /**
      * Get search suggestions
@@ -665,7 +702,8 @@ object InnerTubeClient {
         url: String,
         body: JsonObject,
         clientType: ClientType,
-        anonymous: Boolean = false
+        anonymous: Boolean = false,
+        requestClient: OkHttpClient = httpClient
     ): JsonObject = withContext(Dispatchers.IO) {
         val mediaType = JSON_MEDIA_TYPE.toMediaType()
         val requestBody = gson.toJson(body).toRequestBody(mediaType)
@@ -686,7 +724,7 @@ object InnerTubeClient {
         val request = requestBuilder.build()
  
         return@withContext try {
-            val response = httpClient.executeSuspended(request)
+            val response = requestClient.executeSuspended(request)
             val responseBody = response.body.string()
  
             if (!response.isSuccessful) {
