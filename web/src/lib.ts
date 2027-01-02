@@ -270,7 +270,7 @@ const CLIENT_STREAM_HOSTS: [string, "piped" | "invidious"][] = [
   ["https://invidious.tiekoetter.com", "invidious"],
 ];
 
-export async function clientResolveStream(videoId: string, onProbe?: (label: string, ok: boolean, detail: string) => void): Promise<string | null> {
+export async function clientResolveStream(videoId: string, onProbe?: (label: string, ok: boolean, detail: string) => void, requireCors = false): Promise<string | null> {
   // Discover live instances through our own API (registries are reachable
   // from Vercel; individual instances often aren't). Prefer Invidious' local
   // playback proxy URLs: direct googlevideo URLs frequently play without CORS,
@@ -288,7 +288,14 @@ export async function clientResolveStream(videoId: string, onProbe?: (label: str
   }
 
   type Candidate = { url: string; bitrate: number; host: string; kind: "piped" | "invidious"; proxy: boolean };
-  const attempts = hosts.map(async ([host, kind]): Promise<Candidate> => {
+  // Large public registries can return dozens of instances. Keep the browser
+  // fallback bounded: local Invidious proxies are the most useful for CORS,
+  // with a few Piped instances retained as alternates.
+  const checkedHosts: typeof hosts = [
+    ...hosts.filter(([, kind]) => kind === "invidious").slice(0, 8),
+    ...hosts.filter(([, kind]) => kind === "piped").slice(0, 4),
+  ];
+  const attempts = checkedHosts.map(async ([host, kind]): Promise<Candidate> => {
     const label = `${kind}:${new URL(host).host}`;
     const endpoint = kind === "piped" ? `/streams/${videoId}` : `/api/v1/videos/${videoId}?local=true`;
     try {
@@ -322,12 +329,28 @@ export async function clientResolveStream(videoId: string, onProbe?: (label: str
     });
   if (!candidates.length) return null;
 
-  // Return the best candidate immediately. The previous implementation
-  // blocked playback on up to 8 sequential CORS Range probes (2.8s each)
-  // to pick an analyser-readable URL — that alone added seconds of silence
-  // to every mirror fallback. Playback now starts on the best candidate
-  // right away; the player's onError handler already retries CORS vs
-  // no-CORS for the analyser, so probing here only delayed the music.
+  // Normal playback returns the best stream immediately: CORS probing must
+  // never add latency to the user's Play gesture. The visualizer recovery
+  // path opts into a separate parallel check and only returns a stream that
+  // Web Audio can actually sample. Invidious local-proxy URLs are preferred
+  // by the sort above, but we still verify CORS instead of assuming it.
+  if (requireCors) {
+    const checked = await Promise.all(candidates.map(async (candidate) => ({
+      candidate,
+      cors: await probeCorsSupport(candidate.url).catch(() => false),
+    })));
+    for (const item of checked) {
+      onProbe?.(
+        `mirror:${new URL(item.candidate.url).host}`,
+        item.cors,
+        item.cors ? "CORS-readable audio stream" : "stream plays, but CORS blocks the analyser"
+      );
+    }
+    const readable = checked.find((item) => item.cors)?.candidate;
+    if (!readable) return null;
+    return readable.url;
+  }
+
   const best = candidates[0];
   onProbe?.(`mirror:${new URL(best.url).host}`, true, `bitrate ${(best.bitrate / 1000).toFixed(0)}kbps${best.proxy ? " · local proxy" : ""}`);
   return best.url;
@@ -857,10 +880,22 @@ export async function resolveDirectNow(
     const entry = await pending.catch(() => null);
     if (entry?.direct && (entry.cors || !opts?.requireCors)) return entry;
   }
-  const candidates = [fastDirectResolve(videoId), browserResolveStream(videoId)].map((probe) =>
+  const urlProbes: Promise<string | null>[] = [
+    fastDirectResolve(videoId),
+    browserResolveStream(videoId),
+  ];
+  // YouTube's own CDN URLs frequently have no CORS headers. When the caller
+  // needs a live spectrum, include the existing browser-side Invidious/Piped
+  // local-proxy resolver as an analyser-only candidate. It is not on the
+  // normal Play path, so the instant-start behaviour stays unchanged.
+  if (opts?.requireCors) {
+    urlProbes.push(clientResolveStream(videoId, undefined, true));
+  }
+  const candidates = urlProbes.map((probe) =>
     probe.then(async (url) => {
       if (!url) throw new Error("no url");
       const cors = await probeCorsSupport(url).catch(() => false);
+      if (opts?.requireCors && !cors) throw new Error("stream is not CORS-readable");
       return { url, cors };
     })
   );

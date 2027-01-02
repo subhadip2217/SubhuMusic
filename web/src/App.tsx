@@ -511,6 +511,7 @@ function AppMain() {
   // is bound once (stale closures otherwise).
   const preloadNextRef = useRef<() => void>(() => {});
   const recoverAnalyserRef = useRef<() => void>(() => {});
+  const embedAudioRecoveryRef = useRef<string | null>(null);
   // Last time the draw-loop watchdog rebuilt the analyser graph, so a
   // genuinely silent intro/outro can't trigger rebuild churn.
   const visualizerRecoverAtRef = useRef(0);
@@ -1240,7 +1241,8 @@ function AppMain() {
   // immediately (no proxy hop). A warm/playing proxy load is never disturbed.
   const upgradeToDirectSource = useCallback((track: Track, audio: HTMLAudioElement) => {
     if (embedModeRef.current || track.source !== "online" || !track.videoId) return;
-    if (getCachedStreamUrl(track.videoId, qualityRef.current)?.direct) return;
+    const cachedSource = getCachedStreamUrl(track.videoId, qualityRef.current);
+    if (cachedSource?.direct && (cachedSource.cors || !settings.visualizer)) return;
     const token = playbackGenerationRef.current;
     const videoId = track.videoId;
     // A cached server entry resolves to itself instantly, so the plain
@@ -1269,20 +1271,51 @@ function AppMain() {
       if (!entry?.direct) return;
       if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id) return;
       if (!entry.cors && deckIsWebAudioRouted(audio)) return;
-      // Once the proxy has delivered any data, leave it alone: swapping src
-      // restarts the fetch and pushes first sound later, not earlier.
-      if (audio.readyState > 0 || audio.currentTime > 0) return;
       if (audio.src === entry.url) return;
-      if (entry.cors) audio.crossOrigin = "anonymous";
-      else audio.removeAttribute("crossorigin");
+
+      const activeTrack = audio === audioRef.current && currentRef.current?.id === track.id;
+      const activeSrc = audio.currentSrc || audio.src || "";
+      const activeSourceIsUnreadable = !!activeSrc
+        && !activeSrc.startsWith(window.location.origin)
+        && !activeSrc.startsWith("blob:")
+        && audio.crossOrigin !== "anonymous";
+      const promotePlayingSource = !!entry.cors && activeTrack && activeSourceIsUnreadable;
+
+      // Keep the fast no-CORS source for instant first sound. If it is already
+      // playing, however, promote it to the CORS-readable mirror once one is
+      // found, preserving the current position so the spectrum can start
+      // sampling the real audio instead of staying flat for the whole track.
+      if ((audio.readyState > 0 || audio.currentTime > 0) && !promotePlayingSource) return;
       directAudioUrlRef.current = entry.url;
       directCorsAttemptRef.current = entry.cors;
       directNoCorsTriedRef.current = !entry.cors;
+      if (promotePlayingSource) {
+        const resumeAt = audio.currentTime;
+        const shouldResume = !audio.paused && playIntentRef.current;
+        audio.crossOrigin = "anonymous";
+        audio.addEventListener("loadedmetadata", () => {
+          if (token !== playbackGenerationRef.current || currentRef.current?.id !== track.id || audio !== audioRef.current) return;
+          if (resumeAt > 0 && Number.isFinite(audio.duration) && resumeAt < audio.duration) {
+            try { audio.currentTime = resumeAt; } catch { /* seek may not be ready yet */ }
+          }
+          if (shouldResume && playIntentRef.current) {
+            void audio.play().catch(() => {
+              if (token === playbackGenerationRef.current && currentRef.current?.id === track.id) retryAudioPlayback(track.id);
+            });
+          }
+        }, { once: true });
+        audio.src = entry.url;
+        audio.load();
+        if (track.videoId) armEmbedWatchdog(track.videoId);
+        return;
+      }
+      if (entry.cors) audio.crossOrigin = "anonymous";
+      else audio.removeAttribute("crossorigin");
       audio.src = entry.url;
       audio.load();
       if (playIntentRef.current) audio.play().catch(() => { /* retry loop owns failures */ });
     }).catch(() => null);
-  }, [deckIsWebAudioRouted, proxyUsable, settings.visualizer]);
+  }, [deckIsWebAudioRouted, proxyUsable, retryAudioPlayback, settings.visualizer]);
 
   // Is the audio path already prepared for this track (a downloaded blob, or a
   // deck that can start immediately)? Used to break out of the YouTube-iframe
@@ -1487,7 +1520,7 @@ function AppMain() {
         // URL if it arrives before the proxy produces audio. A deck that is
         // already buffering bytes is never disturbed. This tap still starts
         // synchronously, so nothing waits on the prefetch.
-        if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+        if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(selected, audio);
         if (sourceUrl) {
           // Crucially, play() is invoked synchronously in the user's click
           // event. If this song was pre-buffered, keep its existing media
@@ -1629,7 +1662,7 @@ function AppMain() {
       directCorsAttemptRef.current = !!resolvedSource.direct;
       directNoCorsTriedRef.current = false;
     }
-    if (!resolvedSource.direct && !deck?.preloaded) upgradeToDirectSource(selected, audio);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(selected, audio);
 
     if (!sourceUrl) {
       gestureStartedTrackRef.current = null;
@@ -1756,7 +1789,7 @@ function AppMain() {
     }
     if (resolvedSource.url) audio.src = resolvedSource.url;
     else audio.src = `/api/audio?videoId=${encodeURIComponent(videoId)}&quality=${settings.quality}`;
-    if (!resolvedSource.direct) upgradeToDirectSource(resolved, audio);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(resolved, audio);
     audio.load();
     if (playIntentRef.current) {
       void audio.play().catch(() => { /* retryAudioPlayback owns transient play failures */ });
@@ -2233,7 +2266,7 @@ function AppMain() {
     }
     a.src = resolvedSource.url
       || `/api/audio?videoId=${encodeURIComponent(cur.videoId)}&quality=${qualityRef.current}`;
-    if (!resolvedSource.direct) upgradeToDirectSource(cur, a);
+    if (!resolvedSource.direct || !resolvedSource.cors) upgradeToDirectSource(cur, a);
     a.load();
     if (autoplay) {
       // Keep intent alive across rejection; the retry loop keeps trying
@@ -2247,6 +2280,92 @@ function AppMain() {
       setPlaybackUi(false);
     }
   }
+  // The YouTube iframe is cross-origin, so its audio cannot feed the canvas
+  // analyser. While it keeps playing normally, try to resolve a CORS-readable
+  // mirror in the background. Switch only after the replacement audio element
+  // has loaded metadata and play() succeeds; otherwise leave the iframe alone.
+  async function recoverAnalyserFromEmbed(videoId: string) {
+    if (embedAudioRecoveryRef.current === videoId) return;
+    embedAudioRecoveryRef.current = videoId;
+    const token = playbackGenerationRef.current;
+    try {
+      const entry = await resolveDirectNow(videoId, qualityRef.current, { requireCors: true }).catch(() => null);
+      if (!entry?.direct || !entry.cors) return;
+      if (!embedModeRef.current || !playIntentRef.current || currentRef.current?.videoId !== videoId
+        || token !== playbackGenerationRef.current) return;
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      const resumeAt = Math.max(0, embedTimeRef.current);
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        let timer = 0;
+        const sameEmbedTrack = () =>
+          embedModeRef.current
+          && currentRef.current?.videoId === videoId
+          && token === playbackGenerationRef.current
+          && audio === audioRef.current;
+        const stillCurrent = () => sameEmbedTrack() && playIntentRef.current;
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          audio.removeEventListener("loadedmetadata", onMetadata);
+          audio.removeEventListener("error", onError);
+        };
+        const finish = (started: boolean) => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          if (started && stillCurrent() && !audio.paused) {
+            // The analyser can now read the same audio that the user hears.
+            stopEmbed();
+            embedTriedRef.current = false;
+            setPlaybackUi(true);
+            setCurTime(audio.currentTime);
+            if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration);
+            ensureAnalyserRef.current();
+          } else {
+            // Never clear the shared audio deck after the user has moved to
+            // another song: a slow mirror attempt belongs only to this iframe
+            // generation and must not pause the next track.
+            if (sameEmbedTrack()) {
+              audio.pause();
+              audio.removeAttribute("src");
+              audio.load();
+            }
+            // The iframe has been muted only while we tested the replacement.
+            // Restore its sound if the same track is still active and playing.
+            if (stillCurrent()) {
+              embedSend("unMute");
+              embedSend("setVolume", [Math.round((mutedRef.current ? 0 : volumeRef.current) * 100)]);
+              embedSend("playVideo");
+            }
+          }
+          resolve();
+        };
+        const onError = () => finish(false);
+        const onMetadata = () => {
+          if (!stillCurrent()) { finish(false); return; }
+          if (resumeAt > 0 && Number.isFinite(audio.duration) && resumeAt < audio.duration) {
+            try { audio.currentTime = resumeAt; } catch { /* optional seek */ }
+          }
+          // Mute the iframe immediately before trying the already-prepared
+          // audio source, avoiding a double-audio overlap.
+          embedSend("mute");
+          embedSend("setVolume", [0]);
+          void audio.play().then(() => finish(true), () => finish(false));
+        };
+        audio.addEventListener("loadedmetadata", onMetadata, { once: true });
+        audio.addEventListener("error", onError, { once: true });
+        timer = window.setTimeout(() => finish(false), 12000);
+        audio.crossOrigin = "anonymous";
+        audio.src = entry.url;
+        audio.load();
+      });
+    } finally {
+      if (embedAudioRecoveryRef.current === videoId) embedAudioRecoveryRef.current = null;
+    }
+  }
+
   function startEmbed(videoId: string, options: { autoplay?: boolean; videoView?: boolean } = {}) {
     const autoplay = options.autoplay ?? true;
     if (options.videoView) {
@@ -2305,6 +2424,7 @@ function AppMain() {
     if (a) { try { a.pause(); a.removeAttribute("src"); a.load(); } catch { /* already stopped */ } }
     setIsPlaying(false);
     setEmbedSrc(`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&controls=0&origin=${encodeURIComponent(window.location.origin)}&playsinline=1&modestbranding=1&rel=0`);
+    if (autoplay && settings.visualizer) void recoverAnalyserFromEmbed(videoId);
   }
   function toggleVideoMode() {
     const track = currentRef.current;
