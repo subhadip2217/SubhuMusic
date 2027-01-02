@@ -63,6 +63,12 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    testOptions {
+        // Parsing code logs with android.util.Log. Without this, the un-mocked stub throws in JVM
+        // unit tests and hides the assertion being exercised.
+        unitTests.returnDefaultValues = true
+    }
 }
 
 
