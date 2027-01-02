@@ -28,7 +28,62 @@ export default async function handler(req, res) {
     // media request that follows is answered from this cache in a few ms
     // instead of paying a full InnerTube player round trip on the tap path.
     if (params.get("resolve") === "1") {
-      const s = await resolveStream(videoId, quality);
+      let s = await resolveStream(videoId, quality);
+
+      // A resolver can return a signed googlevideo URL even when YouTube will
+      // refuse the bytes from this function's egress IP. Returning that URL as
+      // a successful prefetch makes the player choose /api/audio, wait for a
+      // media error, and only then fall back to the browser-side resolver.
+      // Verify a tiny range now, while this work is still on the background
+      // prefetch path, so a blocked server stream is never advertised as ready.
+      const verifyBytes = async (candidate) => {
+        let reader = null;
+        try {
+          const response = await fetch(candidate.url, {
+            headers: {
+              "User-Agent": candidate.ua,
+              Referer: "https://music.youtube.com/",
+              Range: "bytes=0-2047",
+            },
+            redirect: "follow",
+            signal: AbortSignal.timeout(7000),
+          });
+          const type = response.headers.get("content-type") || "";
+          const validType = !type || type.startsWith("audio/") || type.startsWith("video/")
+            || type === "application/octet-stream";
+          if (!response.ok || !validType || !response.body) {
+            if (response.body) await response.body.cancel().catch(() => {});
+            return { ok: false, status: response.status, bytes: 0 };
+          }
+          reader = response.body.getReader();
+          const first = await reader.read();
+          const bytes = first.value?.byteLength || 0;
+          await reader.cancel().catch(() => {});
+          return { ok: bytes > 0, status: response.status, bytes };
+        } catch (error) {
+          if (reader) await reader.cancel().catch(() => {});
+          return { ok: false, status: null, bytes: 0, error: String(error?.message || error) };
+        }
+      };
+
+      let check = await verifyBytes(s);
+      // A URL can be stale or tied to a different function instance's egress.
+      // Resolve once afresh and validate that candidate before giving up.
+      if (!check.ok && (check.status === 403 || check.status === 410 || check.bytes === 0)) {
+        s = await resolveStream(videoId, quality, { fresh: true });
+        check = await verifyBytes(s);
+      }
+      if (!check.ok) {
+        let host = null;
+        try { host = new URL(s.url).host; } catch { /* opaque URL */ }
+        return sendJson(res, 502, {
+          error: "server audio stream is not readable from this deployment",
+          stage: "resolve-byte-check",
+          upstreamStatus: check.status,
+          host,
+        }, "private, no-store");
+      }
+
       const ttl = Math.min(240, Math.floor(Math.max(0, s.expiresAt - Date.now()) / 1000) - 60);
       return sendJson(res, 200, { url: s.url, mimeType: s.mimeType, bitrate: s.bitrate, expiresAt: s.expiresAt },
         ttl > 30 ? EDGE_CACHE_STREAM : "private, no-store");
