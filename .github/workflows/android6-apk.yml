@@ -66,10 +66,10 @@ jobs:
         run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Run Android unit tests
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+        run: timeout 8m ./gradlew --no-daemon --stacktrace --console=plain :app:testDebugUnitTest
 
       - name: Compile ARM64-v8a release APK
-        run: gradle --no-daemon --warning-mode all assembleRelease
+        run: timeout 20m ./gradlew --no-daemon --warning-mode all --console=plain assembleRelease
 
       - name: Sign with the SubhuMusic release key and compress APK
         env:
