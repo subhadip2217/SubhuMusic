@@ -841,12 +841,12 @@ class AudioPlaybackService : MediaSessionService() {
                     playbackRecoveryStage = 1
                     forceWebRemixOnNextResolveVideoId = videoId
                     Log.w(TAG, "Playback recovery 1/2: retrying $videoId with a fresh WEB_REMIX URL")
-                    com.subhadip.subhumusic.ui.SnackbarController.showMessage("Trying an alternate song stream…")
+                    com.subhadip.subhumusic.ui.SnackbarController.showMessage("Restoring playback…")
                 } else {
                     playbackRecoveryStage = 2
                     forceCompatibleFallbackOnNextResolveVideoId = videoId
                     Log.w(TAG, "Playback recovery 2/2: retrying $videoId with an AAC-compatible stream")
-                    com.subhadip.subhumusic.ui.SnackbarController.showMessage("Trying a more compatible audio stream…")
+                    com.subhadip.subhumusic.ui.SnackbarController.showMessage("Switching to a compatible audio stream…")
                 }
 
                 val resumePosition = player.currentPosition.coerceAtLeast(0L)
@@ -1454,7 +1454,7 @@ class AudioPlaybackService : MediaSessionService() {
                 var formatChoiceCancelled = false
                 var streamUrl = async(Dispatchers.IO) {
                     when {
-                        useWebRemixRetry -> YouTubeMusic.getStreamUrlFromWebRemix(videoId).getOrNull()
+                        useWebRemixRetry -> YouTubeMusic.getFastRecoveryStreamUrl(videoId).getOrNull()
                         useCompatibleFallbackRetry -> YouTubeMusic.getCompatibleFallbackStreamUrl(videoId).getOrNull()
                         else -> {
                             val result = YouTubeMusic.getStreamUrl(videoId, promptForFormatChoice = true)
@@ -1478,15 +1478,10 @@ class AudioPlaybackService : MediaSessionService() {
                 if (streamUrl.isNullOrEmpty()) {
                     when {
                         useWebRemixRetry -> {
-                            Log.w(TAG, "WEB_REMIX recovery URL unavailable for $videoId; trying Android/iOS InnerTube")
+                            Log.w(TAG, "Fast WEB_REMIX/InnerTube recovery unavailable for $videoId; trying the full resolver")
                             streamUrl = async(Dispatchers.IO) {
-                                YouTubeMusic.getStreamUrlFromInnerTube(videoId).getOrNull()
+                                YouTubeMusic.getStreamUrl(videoId).getOrNull()
                             }.await()
-                            if (streamUrl.isNullOrEmpty()) {
-                                streamUrl = async(Dispatchers.IO) {
-                                    YouTubeMusic.getStreamUrl(videoId).getOrNull()
-                                }.await()
-                            }
                         }
                         useCompatibleFallbackRetry -> {
                             Log.e(TAG, "Compatible fallback stream resolution failed for $videoId")
@@ -2481,7 +2476,7 @@ class AudioPlaybackService : MediaSessionService() {
         } else {
             forceCompatibleFallbackOnNextResolveVideoId = videoId
             Log.w(TAG, "Buffering watchdog recovery 2/2: switching to a compatible AAC stream for $videoId")
-            com.subhadip.subhumusic.ui.SnackbarController.showMessage("Trying a more reliable audio stream…")
+            com.subhadip.subhumusic.ui.SnackbarController.showMessage("Switching to a compatible audio stream…")
         }
 
         YouTubeMusic.invalidateStreamUrl(videoId)
