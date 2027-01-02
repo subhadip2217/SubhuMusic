@@ -121,6 +121,45 @@ object SongDownloader {
     private const val PREF_DOWNLOADED_TRACK_URIS = "spatialflow_downloaded_track_uris"
 
     /**
+     * Tracks this session already proved are not downloaded. The filename fallback below runs up to
+     * eight MediaStore queries plus eight folder probes, and it ran on every tap before the stream
+     * request was even made. Remembering the misses keeps a repeat tap free.
+     */
+    private val knownMissingDownloads = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Whether this install holds any download at all. When it holds none the MediaStore scan can
+     * never succeed, so it is skipped entirely until the first download is published.
+     */
+    @Volatile
+    private var downloadedTracksPresent: Boolean? = null
+
+    /** Drop the cached "this track is not downloaded" knowledge, e.g. after a delete. */
+    fun invalidateDownloadIndex() {
+        downloadedTracksPresent = null
+        knownMissingDownloads.clear()
+    }
+
+    private fun hasDownloadedTracks(context: Context): Boolean {
+        downloadedTracksPresent?.let { return it }
+        val present = runCatching {
+            val prefs = context.getSharedPreferences(PREF_DOWNLOADED_TRACK_URIS, Context.MODE_PRIVATE)
+            prefs.all.keys.any { key -> key.startsWith("uri_") } || legacyDownloadFolderHasFiles()
+        }.getOrDefault(true)
+        downloadedTracksPresent = present
+        return present
+    }
+
+    private fun legacyDownloadFolderHasFiles(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return false
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return listOf("SubhuMusic", "D.S Music", "SpatialFlow").any { folder ->
+            val files = File(downloads, folder).listFiles()
+            files != null && files.any { it.isFile }
+        }
+    }
+
+    /**
      * Resolve an app-downloaded audio file before trying Media3's online stream resolver.
      * Video-ID mappings are preferred; the SubhuMusic folder and legacy folder names from earlier installs
      * provide a migration path for downloads created before mappings were recorded.
@@ -132,6 +171,7 @@ object SongDownloader {
         artist: String
     ): Uri? {
         if (videoId.isNullOrBlank()) return null
+        if (videoId in knownMissingDownloads) return null
         val prefs = context.getSharedPreferences(PREF_DOWNLOADED_TRACK_URIS, Context.MODE_PRIVATE)
         val mappingKey = "uri_$videoId"
         val mapped = prefs.getString(mappingKey, null)?.let { raw ->
@@ -139,6 +179,11 @@ object SongDownloader {
         }
         if (mapped != null && isUriReadable(context, mapped)) return mapped
         if (mapped != null) prefs.edit().remove(mappingKey).apply()
+
+        if (!hasDownloadedTracks(context)) {
+            knownMissingDownloads.add(videoId)
+            return null
+        }
 
         val baseName = "${cleanTitle(title)} - ${cleanArtist(artist)}"
             .replace(Regex("[^a-zA-Z0-9._\\s()\\[\\]-]"), "_")
@@ -149,9 +194,11 @@ object SongDownloader {
                 ?: findLegacyDownloadedFile(filename)
             if (found != null && isUriReadable(context, found)) {
                 prefs.edit().putString(mappingKey, found.toString()).apply()
+                knownMissingDownloads.remove(videoId)
                 return found
             }
         }
+        knownMissingDownloads.add(videoId)
         return null
     }
 
@@ -168,6 +215,10 @@ object SongDownloader {
                 .putString("uri_$videoId", uri.toString())
                 .putString("name_$videoId", outputFile.name)
                 .apply()
+            // A download now exists, so previously skipped filename probes become meaningful
+            // again for every song in the library.
+            downloadedTracksPresent = true
+            knownMissingDownloads.clear()
         } else {
             Log.w(TAG, "Download completed but permanent MediaStore URI was not found for $videoId")
         }

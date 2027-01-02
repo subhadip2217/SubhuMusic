@@ -701,7 +701,10 @@ object InnerTubeParser {
      * it instead of running a second, much slower NewPipe extraction. Progressive (muxed) formats
      * are preferred; adaptive video-only formats reuse the best audio-only URL of the same payload.
      */
-    fun parseVideoStreamOptions(json: JsonObject): List<VideoStreamOption> {
+    fun parseVideoStreamOptions(
+        json: JsonObject,
+        unthrottleVideoStreams: Boolean = true
+    ): List<VideoStreamOption> {
         return try {
             if (json.getAsJsonObject("playabilityStatus")?.get("status")?.asString != "OK") {
                 return emptyList()
@@ -812,7 +815,8 @@ object InnerTubeParser {
                 }
 
             // Only the qualities a listener reaches first (the data-saver default is the lowest
-            // resolution) pay for the player-script work.
+            // resolution) pay for the player-script work, and only when the caller asked for it.
+            if (!unthrottleVideoStreams) return options
             val videoId = videoDetails.get("videoId")?.asString.orEmpty()
             val earlyHeights = options.map { it.height }.sorted().take(THROTTLE_FIX_CANDIDATES).toSet()
             options.map { option ->
@@ -828,10 +832,18 @@ object InnerTubeParser {
         }
     }
 
+    /**
+     * @param unthrottleAudioStreams when false the URLs are returned exactly as YouTube signed
+     * them, so nothing here touches the player script. The tap path passes false: a browser
+     * starts the audio element on the signed URL and never blocks on deobfuscation, and doing the
+     * same removes the last multi-second step in front of the first sample. YouTubeMusic warms
+     * the unthrottled variant in the background and stores it in the URL cache.
+     */
     fun parsePlayerResponse(
         json: JsonObject,
         preferredAudioFormatOverride: String? = null,
-        targetBitrateKbpsOverride: Int? = null
+        targetBitrateKbpsOverride: Int? = null,
+        unthrottleAudioStreams: Boolean = true
     ): PlayerResult? {
         try {
             val playabilityStatus = json.getAsJsonObject("playabilityStatus")
@@ -934,12 +946,13 @@ object InnerTubeParser {
                 }
             )
 
-            // Only the formats the player will actually reach pay for the JavaScript evaluation.
-            // Deobfuscating every candidate used to add hundreds of milliseconds to each tap, and
-            // the listener only ever hears the first playable one.
+            // Only the formats the player will actually reach pay for the JavaScript evaluation,
+            // and only when the caller wants it. Deobfuscating every candidate used to add
+            // hundreds of milliseconds to each tap, and the listener only ever hears the first
+            // playable one.
             val streams = rankedCandidates.mapIndexed { index, candidate ->
                 StreamData(
-                    url = if (index < THROTTLE_FIX_CANDIDATES) {
+                    url = if (unthrottleAudioStreams && index < THROTTLE_FIX_CANDIDATES) {
                         unthrottleStreamUrl(videoId, candidate.url)
                     } else {
                         candidate.url

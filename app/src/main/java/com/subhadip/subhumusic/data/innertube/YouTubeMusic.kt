@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -36,6 +37,9 @@ object YouTubeMusic {
     private val streamSelectionGeneration = AtomicLong(0L)
     // Signed googlevideo URLs are short-lived; cache only until the provider expiry (with a margin).
     private const val CACHE_TTL = StreamUrlCachePolicy.MAX_CACHE_TTL_MS
+
+    /** Head start for the InnerTube JSON clients before the watch-page extractor joins the race. */
+    private const val NEWPIPE_RACE_HEAD_START_MS = 350L
 
     // Safety net for the concurrent resolver. Each source already bounds itself (InnerTube uses a
     // short-deadline HTTP client, NewPipe has its own downloader timeouts), so this only stops a
@@ -506,6 +510,7 @@ object YouTubeMusic {
                             )
                             streamUrlCache[id] = bestUrl to expiresAt
                             persistUrl(id, bestUrl, expiresAt)
+                            warmUnthrottledUrl(id, bestUrl, requestGeneration)
                         }
                         Result.success(bestUrl)
                     } else {
@@ -547,20 +552,35 @@ object YouTubeMusic {
         // Audio-only extraction: StreamInfo's related-video and uploader collection is one extra
         // round trip that playback never uses, so the tap path skips it.
         val fastNewPipeAttempt: suspend () -> String? = {
+            // Give the JSON clients a short head start. A NewPipe extraction has to download the
+            // whole watch page, and on a mobile connection those megabytes compete with the audio
+            // bytes the tap is waiting for. When the fast clients answer (the normal case) this
+            // attempt is cancelled before it touches the network; when they are blocked or
+            // rate-limited it still runs, an eighth of a second later.
+            delay(NEWPIPE_RACE_HEAD_START_MS)
             NewPipeStreamExtractor.getFastAudioStreamUrl(videoId)
         }
         val nativeInnerTubeAttempt: suspend () -> String? = {
             val playerJson = InnerTubeClient.player(videoId)
-            val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
+            // No player-script evaluation here: the signed URL is playable as-is, exactly like a
+            // browser would use it. That is what keeps the tap path free of multi-second work.
+            val parsed = InnerTubeParser.parsePlayerResponse(
+                playerJson,
+                unthrottleAudioStreams = false
+            )
             // The payload is already in memory: warm video qualities for free so switching to
             // video mode later needs no extraction at all.
             offerPlayerResponseToVideoCache(videoId, playerJson)
             pickInnerTubeAudioUrl(parsed)
         }
         val webRemixAttempt: suspend () -> String? = {
-            // The same client the SubhuMusic Web Player uses to start a song.
+            // WEB_REMIX is the same client family a browser session uses, and it is an
+            // independent route when the native clients get blocked or rate-limited.
             val playerJson = InnerTubeClient.playerWebRemix(videoId)
-            val parsed = InnerTubeParser.parsePlayerResponse(playerJson)
+            val parsed = InnerTubeParser.parsePlayerResponse(
+                playerJson,
+                unthrottleAudioStreams = false
+            )
             offerPlayerResponseToVideoCache(videoId, playerJson)
             pickInnerTubeAudioUrl(parsed)
         }
@@ -576,6 +596,42 @@ object YouTubeMusic {
                 "in ${System.currentTimeMillis() - startedAtMs}ms"
         )
         return resolved
+    }
+
+    /**
+     * Resolve YouTube's `n` throttling parameter for an already-resolved URL, in the background,
+     * and replace the cached entry with the result.
+     *
+     * The tap path plays the signed URL untouched so the first sample arrives immediately. That
+     * URL is throttled to a fraction of the CDN's throughput, which is fine for music bitrates but
+     * leaves less headroom for a long track. Once the song is actually playing, this upgrades the
+     * cache so replays, prefetched queue entries and the next app session start from the
+     * unthrottled URL. The delay keeps the player-script download from competing with the audio
+     * bytes the tap is waiting for.
+     */
+    private fun warmUnthrottledUrl(videoId: String, url: String, generation: Long) {
+        if (!url.contains("n=")) return
+        appScope.launch {
+            try {
+                delay(4_000L)
+                if (streamSelectionGeneration.get() != generation) return@launch
+                val warmed = InnerTubeParser.unthrottleStreamUrl(videoId, url)
+                if (warmed.isBlank() || warmed == url) return@launch
+                if (streamSelectionGeneration.get() != generation) return@launch
+                val expiresAt = minOf(
+                    System.currentTimeMillis() + CACHE_TTL,
+                    StreamUrlCachePolicy.expiryFor(warmed)
+                )
+                streamUrlCache[videoId] = warmed to expiresAt
+                persistUrl(videoId, warmed, expiresAt)
+                Log.d(TAG, "Cached an unthrottled stream URL for $videoId")
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                // A throttled but playable URL is better than none; never raise this to playback.
+                Log.d(TAG, "Throttle warm-up skipped for $videoId: ${error.message}")
+            }
+        }
     }
 
     /**

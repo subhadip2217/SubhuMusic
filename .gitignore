@@ -19,3 +19,11 @@ spatialflow.jks.b64
 /app/release/
 build_log.txt
 build_errors*.txt
+
+# Kotlin compiler scratch output
+.kotlin/
+
+# Local debugging captures
+log_dump.txt
+response.json
+scratch.kts
