@@ -1491,8 +1491,12 @@ class AudioPlaybackService : MediaSessionService() {
                     // A real downloaded audio file is the highest-priority offline source.
                     // Resolve it by video ID first so even non-default format/bitrate downloads
                     // are used rather than extracting a fresh URL for another online stream.
-                    val downloadedUri = activeSong?.let { song ->
-                        withContext(Dispatchers.IO) {
+                    val cacheSongId = activeSong?.id?.toString()
+                        ?: videoId.hashCode().toLong().toString()
+                    // One IO hop for both local probes: each withContext on the tap path costs a
+                    // dispatch, and these two answers are always needed together.
+                    val (downloadedUri, cachedUri) = withContext(Dispatchers.IO) {
+                        val downloaded = activeSong?.let { song ->
                             com.subhadip.subhumusic.util.SongDownloader.findDownloadedUri(
                                 applicationContext,
                                 videoId,
@@ -1500,6 +1504,17 @@ class AudioPlaybackService : MediaSessionService() {
                                 song.artist
                             )
                         }
+                        val cached = if (downloaded != null) {
+                            null
+                        } else {
+                            getCachedPlaybackUri(
+                                applicationContext,
+                                cacheSongId,
+                                videoId,
+                                requireComplete = true
+                            )
+                        }
+                        downloaded to cached
                     }
                     if (downloadedUri != null) {
                         ensureActive()
@@ -1517,16 +1532,6 @@ class AudioPlaybackService : MediaSessionService() {
                         return@launch
                     }
 
-                    val cacheSongId = activeSong?.id?.toString()
-                        ?: videoId.hashCode().toLong().toString()
-                    val cachedUri = withContext(Dispatchers.IO) {
-                        getCachedPlaybackUri(
-                            applicationContext,
-                            cacheSongId,
-                            videoId,
-                            requireComplete = true
-                        )
-                    }
                     if (cachedUri != null) {
                         ensureActive()
                         if (resolveTargetSongId != videoId) return@launch
