@@ -144,6 +144,46 @@ object InnerTubeParser {
         return SearchResult(songs.map { SearchItem.Song(it) }, continuation)
     }
 
+    /**
+     * Parse standard YouTube WEB search results. Video search responses use videoRenderer,
+     * not musicResponsiveListItemRenderer, so sharing the music-search parser drops valid hits.
+     */
+    fun parseVideosSearchResponse(json: JsonObject): SearchResult {
+        val songs = findObjects(json, "videoRenderer").mapNotNull { renderer ->
+            runCatching {
+                val videoId = renderer.get("videoId")?.asString
+                    ?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                val title = renderer.path("title.runs.0.text")?.asString
+                    ?: renderer.path("title.simpleText")?.asString
+                    ?: return@runCatching null
+                val artist = renderer.path("ownerText.runs.0.text")?.asString
+                    ?: renderer.path("longBylineText.runs.0.text")?.asString
+                    ?: renderer.path("shortBylineText.runs.0.text")?.asString
+                    ?: "YouTube"
+                val duration = renderer.path("lengthText.simpleText")?.asString
+                    ?: renderer.path("lengthText.accessibility.accessibilityData.label")?.asString
+                val thumbnail = getHighResThumbnailUrl(
+                    renderer.path("thumbnail.thumbnails")?.asJsonArray
+                        ?.lastOrNull()?.asJsonObject?.get("url")?.asString
+                ) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+                OnlineSong(
+                    videoId = videoId,
+                    title = title,
+                    artist = artist,
+                    duration = duration,
+                    durationMs = parseDuration(duration),
+                    thumbnailUrl = thumbnail,
+                    isVideo = true
+                )
+            }.getOrNull()
+        }.distinctBy { it.videoId }
+
+        val continuation = findObjects(json, "continuationItemRenderer").firstOrNull()
+            ?.path("continuationEndpoint.continuationCommand.token")?.asString
+        return SearchResult(songs.map { SearchItem.Song(it) }, continuation)
+    }
+
     fun parsePodcastEpisodes(json: JsonObject): List<OnlineSong> {
         return findObjects(json, "musicMultiRowListItemRenderer").mapNotNull { renderer ->
             runCatching {
