@@ -303,6 +303,28 @@ class PlayerSharedViewModel @Inject constructor(
 
     private val shuffleRandom = Random()
     private var favoritesManager: FavoritesManager? = null
+
+    /**
+     * A tap that lands before the playback service is bound used to be dropped on the floor: the
+     * UI selected the song and showed a spinner, but nothing was ever asked to play it. Holding the
+     * request here means the first tap after a cold start always starts audio as soon as the binder
+     * arrives, which is the difference between "instant" and "nothing happened".
+     */
+    private var pendingColdStartSong: SongItem? = null
+
+    private fun handPendingTapToService(service: AudioPlaybackService) {
+        val song = pendingColdStartSong ?: return
+        pendingColdStartSong = null
+        val uri = song.contentUri ?: return
+        Log.d(TAG, "Handing the queued cold-start tap for '${song.title}' to the service")
+        service.loadAndPlay(uri)
+        if (song.thumbnailUrl != null) {
+            service.setSongMetadataByUrl(song.title, song.thumbnailUrl)
+        } else {
+            service.setSongMetadataById(song.title, song.albumId)
+        }
+    }
+
     @SuppressLint("StaticFieldLeak")
     var audioService: AudioPlaybackService? = null
         set(value) {
@@ -314,6 +336,12 @@ class PlayerSharedViewModel @Inject constructor(
             // Service binding can complete before its asynchronous cache/player initialization.
             // Never dereference service.player until the service announces readiness.
             service.runWhenPlayerReady {
+                if (pendingColdStartSong != null) {
+                    // The listener already chose a song; play that instead of restoring the
+                    // previous session's track.
+                    handPendingTapToService(service)
+                    return@runWhenPlayerReady
+                }
                 val activeMediaItem = service.player.currentMediaItem
                 if (activeMediaItem != null) {
                     val activeSongId = activeMediaItem.mediaId.toLongOrNull()
@@ -1495,6 +1523,9 @@ class PlayerSharedViewModel @Inject constructor(
 
 
         audioService?.let {
+            // A service that is already bound owns this tap, so any stale queued request is done.
+            pendingColdStartSong = null
+
             // 1. Start playback immediately
             it.loadAndPlay(song.contentUri)
             
@@ -1508,8 +1539,10 @@ class PlayerSharedViewModel @Inject constructor(
             // Personalization history
             updateRecentArtists(song.artist)
         } ?: run {
-            // Service not yet bound — queue for when it connects
-            Log.w(TAG, "AudioService not bound yet, song queued for cold-start loading")
+            // The service is still binding (typical right after a cold start). Remember the tap so
+            // the binder hands it to the player instead of losing it.
+            pendingColdStartSong = song
+            Log.w(TAG, "AudioService not bound yet; queued '${song.title}' for the cold-start handoff")
         }
         
         savePlaybackState()

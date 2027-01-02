@@ -121,6 +121,9 @@ class AudioPlaybackService : MediaSessionService() {
         val CMD_TOGGLE_FAV = SessionCommand(ACTION_TOGGLE_FAV, Bundle.EMPTY)
 
         private const val KEY_MEDIA_CACHE_ENABLED = "media_cache_enabled"
+        // Set the first time the listener opens video mode; from then on the current track's video
+        // qualities are warmed in the background so the switch is instant.
+        private const val KEY_VIDEO_PREWARM_ENABLED = "video_preview_prewarm_enabled"
         private const val KEY_MEDIA_CACHE_LIMIT_GB = "media_cache_limit_gb"
         private const val DEFAULT_MEDIA_CACHE_LIMIT_GB = 1
         private const val BYTES_PER_GB = 1024L * 1024L * 1024L
@@ -128,6 +131,21 @@ class AudioPlaybackService : MediaSessionService() {
         // Do not let background full-track caching consume bandwidth needed by the live player.
         private const val CACHE_START_BUFFER_AHEAD_MS = 24_000L
         private const val CACHE_MIN_BUFFER_AHEAD_MS = 10_000L
+
+        // Fast-start buffering. A tap should produce sound as soon as the first media segment
+        // arrives instead of waiting for Media3's 2.5-second default; the forward buffer still
+        // fills in the background, which is exactly how the YouTube Music client behaves.
+        private const val START_BUFFER_MIN_MS = 15_000
+        private const val START_BUFFER_MAX_MS = 60_000
+        private const val START_BUFFER_FOR_PLAYBACK_MS = 400
+        private const val START_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 400
+
+        // Video previews need only a couple of frames before they can be displayed, and they are
+        // always started against an audible audio track, so they can start sooner than audio.
+        private const val VIDEO_START_BUFFER_MIN_MS = 6_000
+        private const val VIDEO_START_BUFFER_MAX_MS = 45_000
+        private const val VIDEO_START_BUFFER_FOR_PLAYBACK_MS = 300
+        private const val VIDEO_START_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 800
 
         // Recover a remote song when Media3 stays buffering without making forward progress.
         // Stream resolution and re-resolution are now concurrent, so the watchdog can act sooner
@@ -140,6 +158,70 @@ class AudioPlaybackService : MediaSessionService() {
 
         private var cache: SimpleCache? = null
         private var cacheEvictor: AdjustableCacheEvictor? = null
+
+        // Reverse index over the media cache. A tap used to walk every cached span on disk (one
+        // preference read and one database query per cache key) before it could even ask for a
+        // stream URL. The index is built once in the background and kept current on writes, so a
+        // cached track is found with two map lookups.
+        private data class CacheKeyIndex(
+            val bySongId: Map<String, List<String>>,
+            val byVideoId: Map<String, List<String>>
+        )
+
+        @Volatile private var cacheKeyIndex: CacheKeyIndex? = null
+
+        private fun buildCacheKeyIndex(context: Context, currentCache: SimpleCache): CacheKeyIndex {
+            val appContext = context.applicationContext
+            val bySongId = HashMap<String, MutableList<String>>()
+            val byVideoId = HashMap<String, MutableList<String>>()
+            for (key in currentCache.keys) {
+                val metadata = getCachedMediaMetadata(appContext, key) ?: continue
+                if (metadata.songId.isNotBlank()) {
+                    bySongId.getOrPut(metadata.songId) { mutableListOf() }.add(key)
+                }
+                if (metadata.videoId.isNotBlank()) {
+                    byVideoId.getOrPut(metadata.videoId) { mutableListOf() }.add(key)
+                }
+            }
+            return CacheKeyIndex(bySongId, byVideoId)
+        }
+
+        /** Rebuilds the reverse index. Call from a background thread after cache initialization. */
+        @Synchronized
+        fun refreshCacheKeyIndex(context: Context) {
+            val currentCache = getCache(context.applicationContext)
+            cacheKeyIndex = buildCacheKeyIndex(context, currentCache)
+        }
+
+        @Synchronized
+        private fun addToCacheKeyIndex(context: Context, cacheKey: String, songId: String, videoId: String) {
+            val current = cacheKeyIndex ?: return
+            val bySongId = HashMap(current.bySongId)
+            val byVideoId = HashMap(current.byVideoId)
+            if (songId.isNotBlank()) {
+                bySongId[songId] = (bySongId[songId].orEmpty() + cacheKey).distinct()
+            }
+            if (videoId.isNotBlank()) {
+                byVideoId[videoId] = (byVideoId[videoId].orEmpty() + cacheKey).distinct()
+            }
+            cacheKeyIndex = CacheKeyIndex(bySongId, byVideoId)
+        }
+
+        /** Cache keys that could hold this track, or null when the index is not ready yet. */
+        private fun indexedKeysFor(
+            currentCache: SimpleCache,
+            songId: String,
+            videoId: String?
+        ): List<String>? {
+            val index = cacheKeyIndex ?: return null
+            val matched = LinkedHashSet<String>()
+            if (songId.isNotBlank()) matched.addAll(index.bySongId[songId].orEmpty())
+            if (!videoId.isNullOrBlank()) matched.addAll(index.byVideoId[videoId].orEmpty())
+            if (matched.isEmpty()) return emptyList()
+            // A cache key must still exist; evictions can race an index update.
+            val existingKeys = currentCache.keys
+            return matched.filter { key -> existingKeys.contains(key) }
+        }
 
         @Synchronized
         fun getCache(context: Context): SimpleCache {
@@ -205,7 +287,10 @@ class AudioPlaybackService : MediaSessionService() {
             requireComplete: Boolean = true
         ): Uri? {
             val currentCache = getCache(context.applicationContext)
-            val candidates = currentCache.keys.mapNotNull { key ->
+            val keys: Collection<String> =
+                indexedKeysFor(currentCache, songId, videoId) ?: currentCache.keys
+            if (keys.isEmpty()) return null
+            val candidates = keys.mapNotNull { key ->
                 val metadata = getCachedMediaMetadata(context, key) ?: return@mapNotNull null
                 val matchesSong = songId.isNotBlank() && metadata.songId == songId
                 val matchesVideo = !videoId.isNullOrBlank() && metadata.videoId == videoId
@@ -296,16 +381,19 @@ class AudioPlaybackService : MediaSessionService() {
             // Keep the video ID when a cache playlist later reopens a track using its direct
             // cached URL (that offline queue intentionally has no online resolver ID).
             val previousMetadata = getCachedMediaMetadata(context, cacheKey)
+            val resolvedVideoId = videoId.ifBlank { previousMetadata?.videoId.orEmpty() }
             val payload = org.json.JSONObject()
                 .put("title", title)
                 .put("artist", artist)
                 .put("songId", songId)
                 .put("durationMs", durationMs)
-                .put("videoId", videoId.ifBlank { previousMetadata?.videoId.orEmpty() })
+                .put("videoId", resolvedVideoId)
                 .put("mimeType", mimeType.ifBlank { previousMetadata?.mimeType.orEmpty() })
                 .toString()
             context.getSharedPreferences(PREF_MEDIA_CACHE_METADATA, Context.MODE_PRIVATE)
                 .edit().putString(digestKey, payload).apply()
+            // Keep the reverse index in step so the next tap does not have to scan the cache.
+            addToCacheKeyIndex(context, cacheKey, songId, resolvedVideoId)
         }
 
         @JvmStatic
@@ -410,6 +498,9 @@ class AudioPlaybackService : MediaSessionService() {
                 getCachedMediaArtworkFile(appContext, songId).delete()
             }
             cacheEvictor?.refresh(currentCache)
+            // Entries just disappeared, so the reverse index has to be rebuilt once here rather
+            // than being discovered as stale by the next tap.
+            runCatching { refreshCacheKeyIndex(appContext) }
             return removedResources
         }
 
@@ -450,6 +541,7 @@ class AudioPlaybackService : MediaSessionService() {
             metadataEditor.apply()
             // SimpleCache reports each removed span to AdjustableCacheEvictor.onSpanRemoved.
             // Avoid refresh(), which would rescan every cache key on disk.
+            runCatching { refreshCacheKeyIndex(appContext) }
             return removedResources
         }
 
@@ -467,6 +559,7 @@ class AudioPlaybackService : MediaSessionService() {
                 catch (error: Exception) { Log.w(TAG, "Could not clear one cached resource", error) }
             }
             cacheEvictor?.refresh(currentCache)
+            runCatching { refreshCacheKeyIndex(context) }
         }
     }
 
@@ -575,6 +668,7 @@ class AudioPlaybackService : MediaSessionService() {
     private var videoPlayer: ExoPlayer? = null
     private var activeVideoPlayerSongId: Long? = null
     private var lastVideoSeekAtMs = 0L
+    private var videoPrewarmVideoId: String? = null
 
     private val videoSyncRunnable = object : Runnable {
         override fun run() {
@@ -656,10 +750,10 @@ class AudioPlaybackService : MediaSessionService() {
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBufferDurationsMs(
-                /* minBufferMs = */ 8_000,
-                /* maxBufferMs = */ 30_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 500
+                /* minBufferMs = */ VIDEO_START_BUFFER_MIN_MS,
+                /* maxBufferMs = */ VIDEO_START_BUFFER_MAX_MS,
+                /* bufferForPlaybackMs = */ VIDEO_START_BUFFER_FOR_PLAYBACK_MS,
+                /* bufferForPlaybackAfterRebufferMs = */ VIDEO_START_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
             .build()
         val sourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
@@ -716,6 +810,7 @@ class AudioPlaybackService : MediaSessionService() {
             if (isPlaying) {
                 ensureCurrentTrackCacheAssets()
                 startCurrentTrackCache()
+                scheduleVideoPrewarm()
             }
         }
 
@@ -1018,6 +1113,8 @@ class AudioPlaybackService : MediaSessionService() {
             try {
                 withContext(Dispatchers.IO) {
                     getCache(applicationContext)
+                    // Build the reverse index once, off the tap path.
+                    runCatching { refreshCacheKeyIndex(applicationContext) }
                 }
 
                 initializePlayer()
@@ -1225,15 +1322,16 @@ class AudioPlaybackService : MediaSessionService() {
         // Media3's default waits for 2.5 seconds of buffered audio before it lets a song start.
         // That is the single biggest reason a tap felt slow compared with the web player, which
         // starts as soon as a fraction of a second of audio is available and keeps filling ahead.
-        // Start after ~1 second, resume sooner after a rebuffer, and keep a generous forward buffer
-        // so the sooner start does not turn into mid-song stalls.
+        // Start after ~0.4 seconds (roughly the first AAC frame group the CDN delivers), resume
+        // just as fast after a rebuffer, and keep a generous forward buffer so the sooner start
+        // does not turn into mid-song stalls.
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 500
+                /* minBufferMs = */ START_BUFFER_MIN_MS,
+                /* maxBufferMs = */ START_BUFFER_MAX_MS,
+                /* bufferForPlaybackMs = */ START_BUFFER_FOR_PLAYBACK_MS,
+                /* bufferForPlaybackAfterRebufferMs = */ START_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
             .build()
 
@@ -1393,8 +1491,12 @@ class AudioPlaybackService : MediaSessionService() {
                     // A real downloaded audio file is the highest-priority offline source.
                     // Resolve it by video ID first so even non-default format/bitrate downloads
                     // are used rather than extracting a fresh URL for another online stream.
-                    val downloadedUri = activeSong?.let { song ->
-                        withContext(Dispatchers.IO) {
+                    val cacheSongId = activeSong?.id?.toString()
+                        ?: videoId.hashCode().toLong().toString()
+                    // One IO hop for both local probes: each withContext on the tap path costs a
+                    // dispatch, and these two answers are always needed together.
+                    val (downloadedUri, cachedUri) = withContext(Dispatchers.IO) {
+                        val downloaded = activeSong?.let { song ->
                             com.subhadip.subhumusic.util.SongDownloader.findDownloadedUri(
                                 applicationContext,
                                 videoId,
@@ -1402,33 +1504,36 @@ class AudioPlaybackService : MediaSessionService() {
                                 song.artist
                             )
                         }
+                        val cached = if (downloaded != null) {
+                            null
+                        } else {
+                            getCachedPlaybackUri(
+                                applicationContext,
+                                cacheSongId,
+                                videoId,
+                                requireComplete = true
+                            )
+                        }
+                        downloaded to cached
                     }
                     if (downloadedUri != null) {
                         ensureActive()
                         if (resolveTargetSongId != videoId) return@launch
-                        viewModel?.refreshCurrentSongSource(
-                            activeSong.withPlaybackSource(
-                                downloadedUri,
-                                cached = false,
-                                downloaded = true
+                        activeSong?.let { song ->
+                            viewModel?.refreshCurrentSongSource(
+                                song.withPlaybackSource(
+                                    downloadedUri,
+                                    cached = false,
+                                    downloaded = true
+                                )
                             )
-                        )
+                        }
                         Log.i(TAG, "Using downloaded offline audio for $videoId: $downloadedUri")
                         originalSourceUri = downloadedUri
                         loadAudioInternal(downloadedUri, keepPlayingUntilReady = true)
                         return@launch
                     }
 
-                    val cacheSongId = activeSong?.id?.toString()
-                        ?: videoId.hashCode().toLong().toString()
-                    val cachedUri = withContext(Dispatchers.IO) {
-                        getCachedPlaybackUri(
-                            applicationContext,
-                            cacheSongId,
-                            videoId,
-                            requireComplete = true
-                        )
-                    }
                     if (cachedUri != null) {
                         ensureActive()
                         if (resolveTargetSongId != videoId) return@launch
@@ -1662,6 +1767,46 @@ class AudioPlaybackService : MediaSessionService() {
         preloadNextSongIntoQueue()
     }
 
+
+    /**
+     * Makes entering video mode instant for listeners who actually use it.
+     *
+     * The qualities of the current song are resolved in the background right after audio starts,
+     * and the muted preview player is built in advance. Both are skipped for listeners who have
+     * not opened video mode recently, so nobody pays for a request they never use.
+     */
+    private fun scheduleVideoPrewarm() {
+        if (!isPlayerInitialized) return
+        if (viewModel?.isVideoMode?.value == true) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_VIDEO_PREWARM_ENABLED, false)) return
+        val videoId = viewModel?.currentSong?.value?.videoId?.takeIf { it.isNotBlank() } ?: return
+        if (videoPrewarmVideoId == videoId) return
+        videoPrewarmVideoId = videoId
+
+        serviceScope.launch {
+            // Let the first seconds of audio settle before spending a request on video qualities.
+            delay(1_500L)
+            withContext(Dispatchers.IO) {
+                com.subhadip.subhumusic.data.innertube.NewPipeStreamExtractor
+                    .prewarmVideoOptions(videoId)
+            }
+            withContext(Dispatchers.Main) {
+                if (viewModel?.currentSong?.value?.videoId != videoId) return@withContext
+                if (viewModel?.isVideoMode?.value == true) return@withContext
+                // Building the player (renderers, audio attributes) is main-thread work that used
+                // to happen while the listener was already waiting for the video.
+                runCatching { getOrCreateVideoPlayer() }
+            }
+        }
+    }
+
+    private fun markVideoModeUsed() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VIDEO_PREWARM_ENABLED, true)
+            .apply()
+    }
 
     /**
      * Prepare the non-audio requirements of a Cache playlist item. The cache folder deliberately
@@ -3166,6 +3311,7 @@ class AudioPlaybackService : MediaSessionService() {
         }
 
         if (vm.isVideoMode.value) return
+        markVideoModeUsed()
         val songId = song.id
         isResolvingVideoMode = true
         vm.setLoading(true)

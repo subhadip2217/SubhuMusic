@@ -438,17 +438,16 @@ object NewPipeStreamExtractor {
     }
 
     /**
-     * Resolve a muxed video+audio stream for the current song. Separate video-only streams are
-     * deliberately excluded: this player mode uses one Media3 item and must keep its audio track.
-     * The existing StreamInfo cache is reused so entering video mode does not repeat extraction.
-     */
-    /**
      * Collect both progressive/muxed streams and adaptive video-only streams.
      * YouTube increasingly omits muxed formats; in that case pair a video-only MP4
      * with the lowest compatible audio-only format and let Media3 merge the sources.
+     *
+     * NewPipe-based video extraction. Kept separate from [getVideoStreamOptions] so the public
+     * entry point can serve a cached or InnerTube-derived answer without paying for a full
+     * StreamInfo extraction (related items, uploader details, description) every time video mode
+     * opens.
      */
-    suspend fun getVideoStreamOptions(videoId: String?): List<VideoStreamOption> = withContext(Dispatchers.IO) {
-        if (videoId.isNullOrBlank()) return@withContext emptyList()
+    private suspend fun extractNewPipeVideoStreamOptions(videoId: String): List<VideoStreamOption> = withContext(Dispatchers.IO) {
         val info = fetchStreamInfo(videoId) ?: return@withContext emptyList()
 
         // A YouTube Music song can resolve to an audio-only upload. Reject it explicitly
@@ -552,6 +551,174 @@ object NewPipeStreamExtractor {
             .sortedByDescending { it.height }
 
         combined
+    }
+
+    /**
+     * Audio-only extraction that deliberately skips [StreamInfo].
+     *
+     * StreamInfo also collects related videos and uploader details, which is an extra network
+     * round trip plus parsing work that a tap-to-play request never uses. This is the fast path
+     * used inside the playback race; the full [fetchStreamInfo] result still backs metadata and
+     * video mode.
+     */
+    suspend fun getFastAudioStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext null
+        try {
+            // Application startup initializes NewPipe on a background thread. A tap can arrive
+            // first, so make sure the downloader exists before the very first extraction.
+            if (!isInitialized) {
+                val context = appContext
+                    ?: com.subhadip.subhumusic.SpatialFlowApplication.instance.applicationContext
+                init(context)
+            }
+            val startedAt = System.currentTimeMillis()
+            val extractor = ServiceList.YouTube.getStreamExtractor(
+                "https://www.youtube.com/watch?v=$videoId"
+            )
+            extractor.fetchPage()
+            val audioStreams = extractor.audioStreams
+                .filter { it.content.startsWith("https://", ignoreCase = true) }
+            if (audioStreams.isEmpty()) return@withContext null
+
+            val selected = selectStreamForOperation(
+                videoId = videoId,
+                title = runCatching { extractor.name }.getOrNull() ?: videoId,
+                audioStreams = audioStreams,
+                preferredFormat = getPlaybackAudioFormat(),
+                targetKbps = getTargetBitrateKbps(),
+                purpose = AudioFormatPurpose.PLAYBACK,
+                allowFormatChoice = false
+            ) ?: return@withContext null
+
+            Log.d(
+                TAG,
+                "Fast audio extraction for $videoId took ${System.currentTimeMillis() - startedAt}ms"
+            )
+            selected.content
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Fast audio extraction failed for $videoId: ${error.message}")
+            null
+        }
+    }
+
+    // ==== Video options fast path ====
+    // Entering video mode used to wait for NewPipe's complete StreamInfo (related items, uploader,
+    // description) before a single frame appeared. Video qualities live in the player response the
+    // audio resolver already downloads, so that payload warms this cache and the answer is reused.
+    private data class CachedVideoOptions(
+        val options: List<VideoStreamOption>,
+        val expiresAtMs: Long
+    )
+
+    private val videoOptionsCache = LruCache<String, CachedVideoOptions>(60)
+    private val inFlightVideoOptions = ConcurrentHashMap<String, Deferred<List<VideoStreamOption>>>()
+    private const val VIDEO_OPTIONS_TTL_MS = 5 * 60 * 1_000L
+    private const val VIDEO_OPTIONS_RACE_DEADLINE_MS = 9_000L
+
+    /**
+     * Fills the video-quality cache from a player response another code path already downloaded.
+     * Returns the parsed qualities so the caller can reuse them immediately.
+     */
+    fun cacheVideoOptionsFromPlayerResponse(
+        videoId: String?,
+        playerJson: com.google.gson.JsonObject?
+    ): List<VideoStreamOption> {
+        if (videoId.isNullOrBlank() || playerJson == null) return emptyList()
+        val existing = synchronized(cacheLock) { videoOptionsCache.get(videoId) }
+        if (existing != null && StreamUrlCachePolicy.isFresh(existing.expiresAtMs)) {
+            return existing.options
+        }
+        val parsed = runCatching { InnerTubeParser.parseVideoStreamOptions(playerJson) }
+            .getOrDefault(emptyList())
+        if (parsed.isEmpty()) return emptyList()
+
+        val urlExpiry = parsed.mapNotNull { option ->
+            StreamUrlCachePolicy.expiryFor(option.url)
+        }.minOrNull() ?: Long.MAX_VALUE
+        val expiry = minOf(urlExpiry, System.currentTimeMillis() + VIDEO_OPTIONS_TTL_MS)
+        if (StreamUrlCachePolicy.isFresh(expiry)) {
+            synchronized(cacheLock) {
+                videoOptionsCache.put(videoId, CachedVideoOptions(parsed, expiry))
+            }
+        }
+        return parsed
+    }
+
+    /** Warm video qualities in the background so entering video mode needs no extraction. */
+    fun prewarmVideoOptions(videoId: String?) {
+        if (videoId.isNullOrBlank()) return
+        val cached = synchronized(cacheLock) { videoOptionsCache.get(videoId) }
+        if (cached != null && StreamUrlCachePolicy.isFresh(cached.expiresAtMs)) return
+        extractorScope.launch {
+            try {
+                getVideoStreamOptions(videoId)
+            } catch (_: Exception) {
+                // Prewarming is best-effort; video mode resolves normally when it misses.
+            }
+        }
+    }
+
+    /**
+     * Selectable video qualities for a video ID.
+     *
+     * A fresh request races the InnerTube player payload against NewPipe extraction, so the first
+     * source that can describe the video wins instead of paying both.
+     */
+    suspend fun getVideoStreamOptions(videoId: String?): List<VideoStreamOption> {
+        if (videoId.isNullOrBlank()) return emptyList()
+
+        val cached = synchronized(cacheLock) { videoOptionsCache.get(videoId) }
+        if (cached != null && StreamUrlCachePolicy.isFresh(cached.expiresAtMs)) {
+            Log.d(TAG, "Cache HIT (video options) for $videoId")
+            return cached.options
+        }
+        if (cached != null) synchronized(cacheLock) { videoOptionsCache.remove(videoId) }
+
+        val deferred = synchronized(inFlightVideoOptions) {
+            inFlightVideoOptions[videoId] ?: extractorScope.async(
+                start = kotlinx.coroutines.CoroutineStart.LAZY
+            ) {
+                try {
+                    val attempts: List<suspend () -> List<VideoStreamOption>?> = listOf(
+                        {
+                            InnerTubeParser.parseVideoStreamOptions(InnerTubeClient.player(videoId))
+                                .ifEmpty { null }
+                        },
+                        {
+                            extractNewPipeVideoStreamOptions(videoId).ifEmpty { null }
+                        }
+                    )
+                    val raced = StreamRace.firstSuccess(
+                        attempts = attempts,
+                        deadlineMs = VIDEO_OPTIONS_RACE_DEADLINE_MS
+                    )
+                    // Both sources overran the race deadline (a very slow connection). Fall back to
+                    // the exhaustive NewPipe extraction so video mode still works.
+                    val winner = raced ?: extractNewPipeVideoStreamOptions(videoId)
+                    if (winner.isEmpty()) return@async emptyList()
+
+                    val urlExpiry = winner.mapNotNull { option ->
+                        StreamUrlCachePolicy.expiryFor(option.url)
+                    }.minOrNull() ?: Long.MAX_VALUE
+                    val expiry = minOf(urlExpiry, System.currentTimeMillis() + VIDEO_OPTIONS_TTL_MS)
+                    if (StreamUrlCachePolicy.isFresh(expiry)) {
+                        synchronized(cacheLock) {
+                            videoOptionsCache.put(videoId, CachedVideoOptions(winner, expiry))
+                        }
+                    }
+                    winner
+                } finally {
+                    inFlightVideoOptions.remove(videoId)
+                }
+            }.also {
+                inFlightVideoOptions[videoId] = it
+                it.start()
+            }
+        }
+
+        return deferred.await()
     }
 
     /**

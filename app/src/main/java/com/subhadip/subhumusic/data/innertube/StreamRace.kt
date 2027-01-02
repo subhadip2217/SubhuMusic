@@ -12,11 +12,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Runs stream resolvers concurrently and returns the first usable result.
  *
- * The SubhuMusic Web Player resolves a track by firing every InnerTube client at once
- * (`Promise.any`) instead of waiting through a sequential fallback chain. The Android app used to
- * do the opposite: a slow NewPipe extraction first, then ANDROID, then IOS — so one slow or
- * bot-checked client added its whole timeout to the tap-to-play delay, and a stalled extractor
- * could leave the UI buffering until the watchdog fired.
+ * Browser players start an audio element on the first usable URL and never wait for a fallback
+ * chain to finish. The Android app used to do the opposite: a slow NewPipe extraction first, then
+ * ANDROID, then IOS — so one slow or bot-checked client added its whole timeout to the tap-to-play
+ * delay, and a stalled extractor could leave the UI buffering until the watchdog fired.
  *
  * Every attempt here runs in parallel, the fastest one wins, and the losers are cancelled.
  * This file deliberately stays free of Android and network types so the scheduling behaviour is

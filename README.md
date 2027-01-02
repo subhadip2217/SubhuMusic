@@ -94,15 +94,23 @@ Take a look around SubhuMusic. These screenshots are from the app itself.
 4. If Android asks, allow your browser or file manager to install apps from that source.
 5. Follow the installation prompts and open SubhuMusic.
 
-### Latest release — v1.8.39
+### Latest release — v1.8.42
 
-Video mode now has a dedicated full-screen, aspect-fit player with play/pause, seeking, quality,
-and immersive fullscreen controls. The muted preview stays synchronized with the audio player,
-and the floating and in-player visualizers have a more polished glass, gradient, and glow treatment.
+Studio-to-speaker latency no longer comes from the app. The tap path never runs YouTube's player
+script any more: the signed stream URL starts playing exactly as a browser's audio element would,
+and the unthrottled variant is resolved in the background once the song is already audible and
+stored for the next play. The watch-page extractor joins the resolver race 350 ms late so its
+multi-megabyte download cannot compete with the audio bytes you are waiting for.
+
+This release also fixes two things that made playback feel broken: a tap that arrived before the
+playback service finished binding was silently dropped (the song showed as selected and buffered
+forever), and every tap on a streamed track ran eight MediaStore queries plus eight folder probes
+before the stream was even requested. Both are gone, and the repository no longer ships stray
+Kotlin error logs or scratch files.
 
 | Detail | Value |
 |---|---|
-| Version | **1.8.39** |
+| Version | **1.8.42** |
 | Package | `com.subhadip.subhumusic` |
 | Platform | Android |
 | Minimum Android version | Android 6.0 (Marshmallow) |

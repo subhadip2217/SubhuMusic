@@ -10,8 +10,8 @@ plugins {
 
 // Versioned release workflows pass these properties so the installed APK can be updated
 // in place. Local/debug builds keep the current fallback version.
-def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.40').toString()
-def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008040').toString().toInteger()
+def appVersionName = (project.findProperty('APP_VERSION_NAME') ?: '1.8.42').toString()
+def appVersionCode = (project.findProperty('APP_VERSION_CODE') ?: '1008042').toString().toInteger()
 
 android {
     namespace 'com.subhadip.subhumusic'
@@ -62,6 +62,12 @@ android {
         coreLibraryDesugaringEnabled true
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        // Parsing code logs with android.util.Log. Without this, the un-mocked stub throws in JVM
+        // unit tests and hides the assertion being exercised.
+        unitTests.returnDefaultValues = true
     }
 }
 
