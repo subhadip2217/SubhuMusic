@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: subhumusic-arm64-apk-${{ github.ref }}
+  group: subhumusic-arm64-apk-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
